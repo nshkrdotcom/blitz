@@ -437,9 +437,25 @@ defmodule Blitz.Runner do
   defp maybe_put_option(options, _key, []), do: options
   defp maybe_put_option(options, key, value), do: Keyword.put(options, key, value)
 
+  defp command_invocation(%Command{command: "mix", args: args}, %{emit_output?: true}) do
+    if IO.ANSI.enabled?() and "--no-color" not in args and
+         System.find_executable("mix") != nil and System.find_executable("elixir") != nil do
+      # The Mix launcher is an Elixir script calling Mix.CLI.main/0. Call that
+      # entry point directly to avoid trying to evaluate a PATH shim via -S mix.
+      # Set ANSI at VM startup, before compilation or ExUnit configuration.
+      {"elixir", ["--erl", "-elixir ansi_enabled true", "-e", "Mix.CLI.main()", "--" | args]}
+    else
+      {"mix", args}
+    end
+  end
+
+  defp command_invocation(command, _output_buffer), do: {command.command, command.args}
+
   defp execute_command(command, output_buffer) do
+    {executable, args} = command_invocation(command, output_buffer)
+
     {output_buffer, exit_code} =
-      System.cmd(command.command, command.args, system_cmd_options(command, output_buffer))
+      System.cmd(executable, args, system_cmd_options(command, output_buffer))
 
     {:ok, output_buffer, exit_code}
   rescue

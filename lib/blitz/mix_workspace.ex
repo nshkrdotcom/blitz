@@ -512,8 +512,8 @@ defmodule Blitz.MixWorkspace do
 
   defp maybe_color_args(%{color: false}, _extra_args), do: []
 
-  defp maybe_color_args(%{color: true}, extra_args) do
-    if Enum.any?(extra_args, &(&1 in ["--color", "--no-color"])) do
+  defp maybe_color_args(%{color: true, args: args}, extra_args) do
+    if Enum.any?(args ++ extra_args, &(&1 in ["--color", "--no-color"])) do
       []
     else
       ["--color"]

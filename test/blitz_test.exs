@@ -389,16 +389,18 @@ defmodule BlitzTest do
 
   test "reports timed out workers distinctly from command exits" do
     bash = System.find_executable("bash")
+    # Allow time for process startup and output delivery on slower hosts.
+    timeout = 1_000
 
     command =
       Blitz.command(
         id: "sleepy",
         command: bash,
-        args: ["-lc", "echo starting; sleep 1"]
+        args: ["-c", "echo starting; exec sleep 3"]
       )
 
     capture_io(fn ->
-      assert {:error, %Error{} = error} = Blitz.run([command], announce?: false, timeout: 50)
+      assert {:error, %Error{} = error} = Blitz.run([command], announce?: false, timeout: timeout)
       assert [failure] = error.failures
       assert failure.failure_kind == :timeout
       assert failure.exit_code == nil
@@ -409,7 +411,7 @@ defmodule BlitzTest do
       assert message =~ "parallel command run failed:"
       assert message =~ "failure: timed out"
       assert message =~ "cmd: #{bash}"
-      assert message =~ "reason: timeout after 50ms"
+      assert message =~ "reason: timeout after #{timeout}ms"
       assert message =~ "starting"
     end)
   end

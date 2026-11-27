@@ -89,6 +89,18 @@ defmodule Blitz.MixWorkspaceTest do
            ]
   end
 
+  @tag :ansi_regression
+  test "does not inject a color flag over a configured color flag" do
+    for flag <- ["--color", "--no-color"] do
+      workspace =
+        workspace_config("/tmp/workspace",
+          tasks: [test: [args: ["test", flag], color: true]]
+        )
+
+      assert MixWorkspace.task_args(workspace, :test, []) == ["test", flag]
+    end
+  end
+
   test "builds isolated command env and merges task-specific env" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, "apps/demo")
@@ -339,6 +351,75 @@ defmodule Blitz.MixWorkspaceTest do
     end)
   end
 
+  @tag :ansi_regression
+  test "inherits ANSI colors for workspace mix test without a color flag" do
+    with_tmp_workspace(fn root ->
+      workspace = ansi_workspace(root)
+
+      with_ansi(true, fn ->
+        output = capture_io(fn -> assert :ok = MixWorkspace.run!(workspace, :test, []) end)
+
+        assert output =~ "==> .: mix test\n"
+        assert output =~ ". | \e[33mansi probe\e[0m"
+        assert output =~ ". | \e[32m."
+      end)
+    end)
+  end
+
+  @tag :ansi_regression
+  test "retains inherited ANSI in streamed mix output, result tails and logs" do
+    with_tmp_workspace(fn root ->
+      workspace = ansi_workspace(root)
+      [%{commands: [command]}] = MixWorkspace.plan(workspace, :test)
+      output_path = Path.join(root, "command.log")
+      command = %{command | output_path: output_path}
+
+      with_ansi(true, fn ->
+        output =
+          capture_io(fn ->
+            assert [result] = Blitz.run!([command], prefix_output?: false)
+            assert result.command == "mix"
+            assert result.args == ["test"]
+            assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
+          end)
+
+        assert output =~ "\e[33mansi probe\e[0m"
+        assert output =~ "\e[32m."
+        assert File.read!(output_path) =~ "\e[33mansi probe\e[0m"
+        assert File.read!(output_path) =~ "\e[32m."
+      end)
+    end)
+  end
+
+  @tag :ansi_regression
+  test "does not force ANSI for non-ANSI parents, no-color flags or quiet runs" do
+    with_tmp_workspace(fn root ->
+      workspace = ansi_workspace(root)
+
+      cases = [{false, [], true}, {true, ["--no-color"], true}, {true, [], false}]
+
+      for {ansi?, args, emit?} <- cases do
+        [%{commands: [command]}] = MixWorkspace.plan(workspace, :test, args)
+
+        with_ansi(ansi?, fn ->
+          output =
+            capture_io(fn ->
+              assert [result] = Blitz.run!([command], announce?: false, emit_output?: emit?)
+              assert "ansi probe" in result.output_tail
+              refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
+            end)
+
+          if emit? do
+            assert output =~ ". | ansi probe"
+            refute output =~ "\e["
+          else
+            assert output == ""
+          end
+        end)
+      end
+    end)
+  end
+
   test "generic mix task can run multiple workspace stages in one process" do
     with_tmp_workspace(fn root ->
       File.mkdir_p!(Path.join(root, "lib"))
@@ -422,6 +503,32 @@ defmodule Blitz.MixWorkspaceTest do
     ]
 
     Keyword.merge(config, overrides)
+  end
+
+  defp ansi_workspace(root) do
+    create_mix_project!(root, ".", tests?: true)
+
+    File.write!(
+      Path.join(root, "mix.exs"),
+      ~s|\nIO.puts(:stderr, IO.ANSI.format([:yellow, "ansi probe"]))\n|,
+      [:append]
+    )
+
+    workspace_config(root,
+      projects: ["."],
+      tasks: [test: [args: ["test"], mix_env: "test"]]
+    )
+  end
+
+  defp with_ansi(enabled?, fun) do
+    previous = IO.ANSI.enabled?()
+    Application.put_env(:elixir, :ansi_enabled, enabled?)
+
+    try do
+      fun.()
+    after
+      Application.put_env(:elixir, :ansi_enabled, previous)
+    end
   end
 
   defp test_database_env(%{project_path: project_path}) do

@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.2] - Unreleased
+## [0.4.3] - 2026-11-26
 
 ### Added
 - Added `emit_output?: false` to command and staged runs. Child output remains
@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output while the in-memory result remains bounded to its tail.
 
 ### Fixed
+- Preserved the parent CLI's ANSI colors for streamed Mix commands, including
+  ExUnit progress dots and compiler diagnostics, when child output is captured
+  through pipes (including WSL). Quiet runs and explicit `--no-color` flags do
+  not enable automatic coloring; command logs and result tails retain the
+  output emitted by the child.
+- Respected explicit `--color` and `--no-color` flags in configured task args
+  as well as extra args when deciding whether to inject `--color`.
 - Fixed impact fingerprints for workspace projects in sibling repositories.
   Project files are now discovered from each project's own Git worktree, so an
   external source edit changes that project's task state instead of being

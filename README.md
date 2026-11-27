@@ -55,7 +55,7 @@ Default install:
 ```elixir
 def deps do
   [
-    {:blitz, "~> 0.4.1"}
+    {:blitz, "~> 0.4.3"}
   ]
 end
 ```
@@ -68,7 +68,7 @@ helpers:
 ```elixir
 def deps do
   [
-    {:blitz, "~> 0.4.1", runtime: false}
+    {:blitz, "~> 0.4.3", runtime: false}
   ]
 end
 ```
@@ -128,7 +128,7 @@ end
 
 defp deps do
   [
-    {:blitz, "~> 0.4.1", runtime: false}
+    {:blitz, "~> 0.4.3", runtime: false}
   ]
 end
 
@@ -166,6 +166,14 @@ Blitz.run!(commands, max_concurrency: 2)
 
 Each command streams output with a stable `id | ...` prefix and `run!/2` raises
 with an actionable failure summary if any command fails.
+
+When the parent Elixir CLI has ANSI enabled, streamed commands named `mix`
+inherit that setting even though Blitz captures their output through pipes.
+This preserves compiler highlighting and the normal ExUnit colors. Automatic
+color inheritance is skipped for `--no-color`, quiet runs (`emit_output?: false`),
+and non-ANSI parents. Other executables, including explicit paths to custom
+Mix launchers, are invoked unchanged. Any ANSI sequences a child emits are
+preserved in streamed output, result tails, and durable logs.
 
 For multi-stage work, `Blitz.run_stages/2` and `Blitz.run_stages!/2` run each
 stage's commands under that stage's `max_concurrency` without a barrier between
@@ -251,13 +259,15 @@ mix monorepo.test --seed 0
 mix monorepo.test -j 6
 ```
 
-`color: true` injects `--color` for tasks that support it, which restores ANSI
-output such as the normal ExUnit colors from `mix test`.
+Streamed Mix tasks inherit the parent CLI's ANSI setting automatically.
+`color: true` additionally injects the task-specific `--color` flag for tasks
+that support it, even when the parent has ANSI disabled. Explicit `--color`
+and `--no-color` flags in the configured or extra task args take precedence.
 
 For tooling-root workspaces, the most common dependency shape is:
 
 ```elixir
-{:blitz, "~> 0.4.1", runtime: false}
+{:blitz, "~> 0.4.3", runtime: false}
 ```
 
 If that project also keeps a narrow Dialyzer PLT, add `:blitz` to
@@ -488,7 +498,8 @@ Task config keys:
 - `mix_env` selects the isolated build-path suffix used for the task. Use
   `:inherit` to derive it from the current `Mix.env()`.
 - `color: true` injects `--color` unless `--color` or `--no-color` is already
-  present in the extra args.
+  present in the configured or extra args. `color: false` skips flag injection;
+  it does not disable automatic ANSI inheritance for streamed Mix commands.
 - `preflight?` controls whether the task first runs `deps.get` for projects that
   have a `mix.lock` but no `deps` directory. It defaults to `true` for normal
   tasks and `false` for `deps_get`.
