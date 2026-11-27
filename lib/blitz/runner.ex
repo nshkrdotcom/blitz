@@ -3,6 +3,8 @@ defmodule Blitz.Runner do
 
   alias Blitz.{Command, Error, OutputBuffer, Resources, Result}
 
+  @memory_retry_ms 5_000
+
   @spec run([Blitz.stage()], [Blitz.option()]) ::
           {:ok, [[Result.t()]]} | {:error, Error.t(), [[Result.t()]]}
   def run(stages, opts) do
@@ -14,7 +16,7 @@ defmodule Blitz.Runner do
     if options.announce? do
       IO.puts(
         "Blitz: #{budget.cpu} CPUs, #{budget.memory_mib || "unknown"} MiB available, " <>
-          "#{length(items)} commands; affinity=#{if budget.taskset, do: "on", else: "advisory"}"
+          "#{length(items)} commands; admission=advisory"
       )
     end
 
@@ -70,7 +72,18 @@ defmodule Blitz.Runner do
         else: System.find_executable("timeout")
 
     kill = System.find_executable("kill")
-    if group_tool && kill && match?({:unix, _}, :os.type()), do: {group_tool, kill}
+
+    if group_tool && kill && match?({:unix, _}, :os.type()) && gnu_timeout?(group_tool),
+      do: {group_tool, kill}
+  end
+
+  defp gnu_timeout?(executable) do
+    match?(
+      {_, 0},
+      System.cmd(executable, ["--kill-after=1s", "0", "true"], stderr_to_stdout: true)
+    )
+  rescue
+    ErlangError -> false
   end
 
   defp items!(stages) do
@@ -106,7 +119,7 @@ defmodule Blitz.Runner do
       running: %{},
       results: %{},
       blocked: MapSet.new(),
-      free: budget.ids,
+      free_cpu: budget.cpu,
       reserved: 0,
       budget: budget,
       options: options,
@@ -114,14 +127,15 @@ defmodule Blitz.Runner do
       monitor: monitor,
       started: started,
       heartbeat: started,
+      memory_wait_at: nil,
       total: length(items)
     }
 
-    loop(state)
+    state |> admit() |> loop()
   end
 
   defp loop(state) do
-    state = state |> heartbeat() |> admit()
+    state = heartbeat(state)
 
     cond do
       map_size(state.running) > 0 ->
@@ -135,20 +149,25 @@ defmodule Blitz.Runner do
         # rather than silently waiting forever or exceeding the detected budget.
         [item | _] = Enum.filter(state.pending, &ready?(&1, state))
 
-        result =
-          Result.startup_error(
-            item.command,
-            0,
-            [],
-            "insufficient available memory for declared demand"
-          )
+        reason =
+          admission_failure_reason(item.command.resources.memory_mib, state.budget.memory_mib)
 
+        result = Result.startup_error(item.command, 0, [], reason)
         announce_completion(result, state.options)
-        state |> complete(item, result) |> loop()
+        state |> complete(item, result) |> admit() |> loop()
     end
   end
 
-  defp admit(%{pending: []} = state), do: state
+  defp admission_failure_reason(demand_mib, budget_mib)
+       when is_integer(budget_mib) and demand_mib > budget_mib do
+    "declared memory demand (#{demand_mib} MiB) exceeds budget (#{budget_mib} MiB)"
+  end
+
+  defp admission_failure_reason(_demand_mib, _budget_mib) do
+    "insufficient available memory for declared demand"
+  end
+
+  defp admit(%{pending: []} = state), do: %{state | memory_wait_at: nil}
 
   defp admit(state) do
     pending = Enum.reject(state.pending, &MapSet.member?(state.blocked, &1.command.id))
@@ -156,11 +175,11 @@ defmodule Blitz.Runner do
     pending =
       if state.options.fail_fast? and MapSet.size(state.blocked) > 0, do: [], else: pending
 
-    admit_ready(%{state | pending: pending})
+    admit_ready(%{state | pending: pending, memory_wait_at: nil})
   end
 
   defp admit_ready(%{pending: []} = state), do: state
-  defp admit_ready(%{free: []} = state), do: state
+  defp admit_ready(%{free_cpu: 0} = state), do: state
 
   defp admit_ready(state) do
     headroom = Resources.headroom(state.budget)
@@ -174,51 +193,42 @@ defmodule Blitz.Runner do
           ),
         else: nil
 
-    chains =
-      Enum.map(state.pending, & &1.command.id) ++
-        Enum.map(state.running, fn {_ref, job} -> job.item.command.id end)
+    {state, kept, _available, memory_blocked?} =
+      Enum.reduce(state.pending, {state, [], available, false}, &admit_item/2)
 
-    shares =
-      if is_nil(available),
-        do: state.budget.cpu,
-        else: max(1, div(state.budget.cpu, max(length(Enum.uniq(chains)), 1)))
-
-    {state, kept, _available} =
-      Enum.reduce(state.pending, {state, [], available}, fn item, acc ->
-        admit_item(item, acc, shares)
-      end)
-
-    %{state | pending: Enum.reverse(kept)}
+    wait_at = if memory_blocked? and map_size(state.running) > 0, do: now(), else: nil
+    %{state | pending: Enum.reverse(kept), memory_wait_at: wait_at}
   end
 
-  defp admit_item(item, {state, kept, memory}, shares) do
+  defp admit_item(item, {state, kept, memory, memory_blocked?}) do
     demand = item.command.resources
-    minimum_cpu = min(demand.cpu, state.budget.cpu)
-    cpu = max(minimum_cpu, min(shares, length(state.free)))
+    cpu = min(demand.cpu, state.budget.cpu)
+    ready_now? = ready?(item, state)
+    cpu_ok? = cpu <= state.free_cpu
 
     memory_ok? =
       if is_nil(memory), do: map_size(state.running) == 0, else: demand.memory_mib <= memory
 
-    if ready?(item, state) and cpu <= length(state.free) and memory_ok? do
-      {launch(state, item, cpu), kept, if(memory, do: memory - demand.memory_mib, else: nil)}
+    if ready_now? and cpu_ok? and memory_ok? do
+      {launch(state, item, cpu), kept, if(memory, do: memory - demand.memory_mib, else: nil),
+       memory_blocked?}
     else
-      {state, [item | kept], memory}
+      blocked_by_mem? = memory_blocked? or (ready_now? and cpu_ok? and not memory_ok?)
+      {state, [item | kept], memory, blocked_by_mem?}
     end
   end
 
   defp launch(state, item, cpu) do
-    {ids, remaining} = Enum.split(state.free, cpu)
-    budget = state.budget
     options = state.options
     store = state.tail_store
-    task = Task.async(fn -> execute(item.command, item.index, ids, budget, options, store) end)
+    task = Task.async(fn -> execute(item.command, item.index, options, store) end)
     memory = item.command.resources.memory_mib
-    job = %{item: item, ids: ids, memory: memory, started: now()}
+    job = %{item: item, cpu: cpu, memory: memory, started: now()}
 
     %{
       state
       | running: Map.put(state.running, task.ref, job),
-        free: remaining,
+        free_cpu: state.free_cpu - cpu,
         reserved: state.reserved + memory
     }
   end
@@ -230,7 +240,7 @@ defmodule Blitz.Runner do
     receive do
       {ref, result} when is_map_key(state.running, ref) ->
         Process.demonitor(ref, [:flush])
-        state |> finish(ref, result) |> loop()
+        state |> finish(ref, result) |> admit() |> loop()
 
       {:DOWN, ref, :process, _pid, reason} when is_map_key(state.running, ref) ->
         job = Map.fetch!(state.running, ref)
@@ -244,7 +254,7 @@ defmodule Blitz.Runner do
           )
 
         announce_completion(result, state.options)
-        state |> finish(ref, result) |> loop()
+        state |> finish(ref, result) |> admit() |> loop()
 
       {:DOWN, ref, :process, _pid, _reason} when ref == state.monitor ->
         exit(:shutdown)
@@ -252,8 +262,15 @@ defmodule Blitz.Runner do
       {:EXIT, _pid, _reason} ->
         await(state)
     after
-      1_000 -> loop(state)
+      1_000 ->
+        state |> maybe_retry_memory_admission() |> loop()
     end
+  end
+
+  defp maybe_retry_memory_admission(%{memory_wait_at: nil} = state), do: state
+
+  defp maybe_retry_memory_admission(%{memory_wait_at: wait_at} = state) do
+    if now() - wait_at >= @memory_retry_ms, do: admit(state), else: state
   end
 
   defp finish(state, ref, result) do
@@ -262,7 +279,7 @@ defmodule Blitz.Runner do
     state = %{
       state
       | running: running,
-        free: Enum.sort(state.free ++ job.ids),
+        free_cpu: state.free_cpu + job.cpu,
         reserved: state.reserved - job.memory
     }
 
@@ -294,7 +311,7 @@ defmodule Blitz.Runner do
     end
   end
 
-  defp execute(command, index, ids, budget, options, store) do
+  defp execute(command, index, options, store) do
     if options.announce?,
       do: IO.puts("==> #{command.id}: #{Enum.join([command.command | command.args], " ")}")
 
@@ -312,7 +329,7 @@ defmodule Blitz.Runner do
           )
 
         try do
-          {outcome, buffer} = collect_command(command, ids, budget, options, buffer)
+          {outcome, buffer} = collect_command(command, options, buffer)
           tail = buffer |> OutputBuffer.flush() |> OutputBuffer.tail()
 
           case outcome do
@@ -336,15 +353,14 @@ defmodule Blitz.Runner do
     result
   end
 
-  defp collect_command(command, ids, budget, options, buffer) do
+  defp collect_command(command, options, buffer) do
     {executable, args} = invocation(command, options)
 
     executable =
       System.find_executable(executable) ||
         raise(ArgumentError, "executable unavailable: #{executable}")
 
-    {executable, args} =
-      {executable, args} |> with_affinity(ids, budget.taskset) |> with_watchdog(options)
+    {executable, args} = with_watchdog({executable, args}, options)
 
     port = Port.open({:spawn_executable, executable}, port_options(command, args))
     guard = guard_owner(port, options.group)
@@ -357,11 +373,6 @@ defmodule Blitz.Runner do
       if guard, do: send(guard, :finished)
     end
   end
-
-  defp with_affinity(invocation, _ids, nil), do: invocation
-
-  defp with_affinity({executable, args}, ids, taskset),
-    do: {taskset, ["-c", Enum.join(ids, ","), executable | args]}
 
   defp with_watchdog(invocation, %{group: nil}), do: invocation
 

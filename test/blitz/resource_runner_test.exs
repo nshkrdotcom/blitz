@@ -52,6 +52,44 @@ defmodule Blitz.ResourceRunnerTest do
     end)
   end
 
+  test "a command declaring more CPUs than the budget is clamped and still runs" do
+    command =
+      Blitz.command(
+        id: "wide",
+        command: "sh",
+        args: ["-c", "printf 'ok\\n'"],
+        resources: [cpu: 16, memory_mib: 64]
+      )
+
+    assert {:ok, [[%{id: "wide", exit_code: 0, output_tail: ["ok"]}]]} =
+             Blitz.run([%{commands: [command]}],
+               budget: [cpu: 1, memory_mib: 256],
+               announce?: false,
+               emit_output?: false
+             )
+  end
+
+  @tag skip: is_nil(@capacity.memory_mib)
+  test "declared memory demand exceeding the budget reports an admission error" do
+    command =
+      Blitz.command(
+        id: "huge",
+        command: "sh",
+        args: ["-c", "printf 'never\\n'"],
+        resources: [cpu: 1, memory_mib: 512]
+      )
+
+    assert {:error, %Error{}, [[result]]} =
+             Blitz.run([%{commands: [command]}],
+               budget: [cpu: 1, memory_mib: 256],
+               announce?: false,
+               emit_output?: false
+             )
+
+    assert result.failure_kind == :startup_error
+    assert result.failure_reason =~ "exceeds budget"
+  end
+
   test "failed project blocks only its own downstream commands by default" do
     capture_io(fn ->
       stages = [
@@ -65,6 +103,18 @@ defmodule Blitz.ResourceRunnerTest do
     end)
   end
 
+  test "fail_fast? stops admitting new independent commands after a failure" do
+    capture_io(fn ->
+      stages = [
+        %{commands: [Gate.command("a", "a1", 2), Gate.command("b", "b1")]},
+        %{commands: [Gate.command("c", "c1")]}
+      ]
+
+      assert {:error, %Error{}, [[%{id: "a", exit_code: 2}], []]} =
+               Blitz.run(stages, budget: [cpu: 1], fail_fast?: true)
+    end)
+  end
+
   test "rejects obsolete worker-count controls and ambiguous stage ids" do
     command = Gate.command("a", "a")
     assert_raise ArgumentError, fn -> Blitz.run([%{commands: [command]}], max_concurrency: 1) end
@@ -72,15 +122,15 @@ defmodule Blitz.ResourceRunnerTest do
     assert_raise ArgumentError, fn -> Blitz.run([%{commands: [command, command]}]) end
   end
 
-  test "inherited Linux CPU mask reaches nested commands" do
-    capacity = Resources.detect()
+  test "advisory admission preserves the caller's inherited Linux affinity mask" do
+    if :os.type() == {:unix, :linux} do
+      expected = Resources.affinity_ids(File.read!("/proc/self/status"))
 
-    if capacity.taskset do
       command =
         Blitz.command(
-          id: "nested",
+          id: "advisory",
           command: "sh",
-          args: ["-c", "sh -c 'grep Cpus_allowed_list /proc/self/status'"]
+          args: ["-c", "grep Cpus_allowed_list /proc/self/status"]
         )
 
       [[result]] =
@@ -90,31 +140,7 @@ defmodule Blitz.ResourceRunnerTest do
           emit_output?: false
         )
 
-      assert Resources.affinity_ids(Enum.join(result.output_tail, "\n")) ==
-               Enum.take(capacity.ids, 1)
-    end
-  end
-
-  test "a single command receives spare CPU capacity rather than a fixed one-core slot" do
-    capacity = Resources.detect()
-
-    if capacity.taskset && capacity.cpu >= 2 do
-      command =
-        Blitz.command(
-          id: "elastic",
-          command: "sh",
-          args: ["-c", "grep Cpus_allowed_list /proc/self/status"]
-        )
-
-      [[result]] =
-        Blitz.run!([%{commands: [command]}],
-          budget: [cpu: 2],
-          announce?: false,
-          emit_output?: false
-        )
-
-      assert Resources.affinity_ids(Enum.join(result.output_tail, "\n")) ==
-               Enum.take(capacity.ids, 2)
+      assert Resources.affinity_ids(Enum.join(result.output_tail, "\n")) == expected
     end
   end
 

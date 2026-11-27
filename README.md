@@ -78,10 +78,13 @@ Blitz.command(
 )
 ```
 
-Linux supports inherited CPU masks with `taskset`, visible cgroup v1/v2 limits,
-and live memory admission. Darwin uses scheduler capacity and available-page
-estimates; CPU reservations there are advisory. An explicit budget such as
-`budget: [cpu: 2, memory_mib: 2048]` lowers available resources when necessary.
+Linux detects inherited CPU affinity, visible cgroup v1/v2 CPU quotas, and
+live memory headroom (accounting for reclaimable `inactive_file` cache).
+Darwin uses scheduler capacity and available-page estimates. CPU and memory
+reservations are advisory admission budgets across all platforms: children
+inherit the caller's OS constraints and the kernel schedules runnable threads
+across available CPUs without pinning. An explicit budget such as
+`budget: [cpu: 2, memory_mib: 2048]` lowers admission capacity when necessary.
 See [Resource scheduling](guides/resource_scheduling.md) for the precise
 contract and limitations, including timeouts and process groups.
 

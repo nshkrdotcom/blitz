@@ -13,10 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces separate flat and staged executors. Even one batch is a stage;
   results are grouped by stage. Independent commands continue after a failure
   unless `fail_fast?: true` is selected; failed project chains remain blocked.
-- Schedule CPU and estimated memory demand against one machine budget, honor
-  Linux affinity and visible cgroup v1/v2 limits, and resample available memory
-  before admitting work. On Linux with `taskset`, worker CPU masks are disjoint
-  and inherited by ordinary descendants. Other hosts use advisory CPU accounting.
+- Schedule CPU and estimated memory demand against one machine budget using
+  advisory weighted admission, honoring Linux inherited affinity and visible
+  cgroup v1/v2 limits (including reclaimable `inactive_file` memory accounting)
+  and checking available memory on event-driven admission. Children inherit the
+  caller's OS constraints without `taskset` core pinning.
 - Use workload estimates and optional priority in command/task `resources`,
   rather than per-developer worker counts. Unknown memory defaults to serial
   admission; optional budget ceilings can only lower detected capacity.

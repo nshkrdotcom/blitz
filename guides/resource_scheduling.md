@@ -13,12 +13,15 @@ CPU capacity is the minimum of known online schedulers, available logical
 processors, the Linux affinity mask, visible cgroup CPU quotas, and an optional
 explicit CPU ceiling. Fractional cgroup quotas round down to whole CPUs with a
 one-CPU minimum. Linux cgroup discovery resolves the process's memberships and
-mount roots and examines visible ancestor limits; inaccessible host ancestors
-cannot be inferred. On Linux, available memory is based on `MemAvailable` and
-visible cgroup memory limit minus usage. On macOS, free, inactive and speculative
-pages from `vm_stat` provide an estimate. Blitz reserves 15% of detected memory
-headroom for non-job activity. A supplied memory ceiling can lower that budget;
-if detection is unavailable, an explicit ceiling is a caller-provided estimate,
+mount roots (including namespace-relative root mounts while ignoring unrelated
+sibling subtree mounts) and examines visible ancestor limits; inaccessible host
+ancestors cannot be inferred. On Linux, available memory is based on
+`MemAvailable` and visible cgroup memory limits minus conservative effective
+usage (deducting reclaimable `inactive_file` / `total_inactive_file` when
+reported in `memory.stat`). On macOS, free, inactive and speculative pages from
+`vm_stat` provide an estimate. Blitz reserves 15% of detected memory headroom
+for non-job activity. A supplied memory ceiling can lower that budget; if
+detection is unavailable, an explicit ceiling is a caller-provided estimate,
 otherwise admission is serial.
 
 The default per-command estimates are:
@@ -31,13 +34,14 @@ The default per-command estimates are:
 
 These are workload defaults, not measured RSS or host-specific counts. Set
 `resources: [cpu: n, memory_mib: m, priority: p]` for known heavier tasks.
-A CPU request larger than the machine is clamped to available CPU capacity.
-When few independent command chains remain, a newly admitted command receives
-at least its fair share of otherwise available CPUs, up to the total budget.
-Reservations are returned on completion; running masks are not resized.
-Memory admission checks both remaining estimated reservations and currently
-observed headroom. A job that cannot fit when nothing is running reports an
-admission error rather than hanging or silently exceeding the budget.
+A CPU request larger than the machine is clamped to available CPU capacity so
+single heavy commands still run on small hosts. Reservations are returned on
+completion. Memory admission checks both remaining estimated reservations and
+currently observed headroom; admission is event-driven on start and completion
+(with a bounded 5-second retry only while work is waiting on memory headroom)
+so progress heartbeats do not poll OS memory telemetry. A job that cannot fit
+when nothing is running reports an admission error rather than hanging or
+silently exceeding the budget.
 
 ```elixir
 Blitz.run!(stages)                             # normal automatic policy
@@ -45,14 +49,16 @@ Blitz.run!(stages, budget: [cpu: 2])           # deliberate CPU ceiling
 Blitz.run!(stages, budget: [memory_mib: 2048]) # deliberate memory ceiling
 ```
 
-On Linux with `taskset`, disjoint masks are assigned at launch and inherited by
-ordinary descendants, including nested Mix and native compiler processes. The
-scheduler does not read or rewrite callers' `ERL_FLAGS`, `MAKEFLAGS`, or global
-environment. On hosts without affinity tooling, CPU reservations regulate launch
-admission but the OS may schedule a child on more CPUs. A mask is not a thread
-count limit, hard memory limit, or security boundary. Independently launched
-Blitz runs have independent budgets; child processes that explicitly change
-affinity or detach are outside this contract.
+CPU and memory reservations are **advisory admission budgets**, not kernel CPU
+partitions or hard RSS limits. Admitted commands inherit the caller's existing
+OS affinity and cgroup constraints, and the OS kernel schedules their runnable
+threads across all permitted CPUs without artificial core stranding. The
+scheduler does not pin children with `taskset` and does not read or rewrite
+callers' `ERL_FLAGS`, `MAKEFLAGS`, or global environment. An explicit
+`budget: [cpu: n]` limits total admitted CPU weight, not a child VM's internal
+thread count. Independently launched Blitz runs have independent budgets, and
+independent project IDs in `Blitz.MixWorkspace` pipelines must be safe to
+overlap (they do not share a global stage barrier).
 
 ## Failure and deadlines
 

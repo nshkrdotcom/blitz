@@ -51,4 +51,4 @@ consumer workload. Record wall time and memory pressure when comparing schedulin
 policies. Do not infer speedup from the configured CPU count. A single actual
 consumer run after integration is more useful than repeated synthetic release
 qualifications. See [Resource scheduling](resource_scheduling.md) for limitations
-on descendant affinity, timeouts and estimated memory.
+on advisory admission, timeouts and estimated memory.

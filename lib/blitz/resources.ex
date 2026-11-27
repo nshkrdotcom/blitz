@@ -1,11 +1,11 @@
 defmodule Blitz.Resources do
   @moduledoc """
-  Host resource discovery and admission arithmetic for one Blitz run.
+  Host resource discovery and advisory admission arithmetic for one Blitz run.
 
-  CPU reservations use the current affinity mask, online schedulers and cgroup
-  quotas. Linux workers inherit disjoint CPU masks when taskset is available.
-  Memory reservations are estimates, not kernel-enforced limits. Available
-  memory is checked again before admission. Unknown memory permits one worker.
+  CPU capacity honors the inherited OS affinity mask, online schedulers,
+  visible cgroup CPU quotas, and optional ceilings. CPU and memory reservations
+  are advisory admission budgets, not kernel-enforced core masks or RSS limits.
+  Available memory is checked before admission; unknown memory permits one worker.
   """
 
   @mib 1_048_576
@@ -29,11 +29,9 @@ defmodule Blitz.Resources do
 
     %{
       cpu: cpu,
-      ids: if(ids == [], do: Enum.to_list(0..(cpu - 1)), else: Enum.take(ids, cpu)),
       memory_mib: memory,
       groups: groups,
-      linux?: linux?,
-      taskset: if(linux? and ids != [], do: System.find_executable("taskset"), else: nil)
+      linux?: linux?
     }
   end
 
@@ -63,7 +61,6 @@ defmodule Blitz.Resources do
   end
 
   @doc false
-
   def cgroups(membership, mountinfo) do
     entries =
       for line <- String.split(membership, "\n", trim: true),
@@ -77,7 +74,9 @@ defmodule Blitz.Resources do
         kind in ["cgroup", "cgroup2"],
         {controllers, path} <- entries,
         group_matches?(kind, controllers, options),
-        directory <- ancestors(mount_path(root, mount, path), unescape(mount)),
+        resolved = mount_path(root, mount, path),
+        not is_nil(resolved),
+        directory <- ancestors(resolved, unescape(mount)),
         do: {kind, controllers, directory}
   end
 
@@ -90,17 +89,19 @@ defmodule Blitz.Resources do
     root = unescape(root)
     mount = unescape(mount)
     path = unescape(path)
-    relative = Path.relative_to(path, root)
 
     cond do
-      path == root ->
+      path == root or path == "/" ->
         mount
 
-      Path.type(relative) == :relative and not String.starts_with?(relative, "..") ->
-        Path.join(mount, relative)
+      root == "/" ->
+        Path.join(mount, String.trim_leading(path, "/"))
+
+      String.starts_with?(path, root <> "/") ->
+        Path.join(mount, String.replace_prefix(path, root <> "/", ""))
 
       true ->
-        mount
+        nil
     end
   end
 
@@ -153,11 +154,17 @@ defmodule Blitz.Resources do
     headroom =
       Enum.map(groups, fn
         {"cgroup2", _, dir} ->
-          remaining(dir, "memory.max", "memory.current")
+          remaining(dir, "memory.max", "memory.current", "inactive_file")
 
         {"cgroup", controllers, dir} ->
           if "memory" in controllers,
-            do: remaining(dir, "memory.limit_in_bytes", "memory.usage_in_bytes")
+            do:
+              remaining(
+                dir,
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+                "total_inactive_file"
+              )
       end)
 
     reserve(minimum([host | headroom]))
@@ -179,7 +186,6 @@ defmodule Blitz.Resources do
   end
 
   @doc false
-
   def darwin_available(text) do
     with [size] <- Regex.run(~r/page size of (\d+) bytes/, text, capture: :all_but_first),
          [_ | _] = pages <-
@@ -193,12 +199,31 @@ defmodule Blitz.Resources do
     end
   end
 
-  defp remaining(dir, limit_file, usage_file) do
-    with limit when is_integer(limit) and limit >= 0 <- integer(read(Path.join(dir, limit_file))),
-         usage when is_integer(usage) and usage >= 0 <- integer(read(Path.join(dir, usage_file))) do
-      max(0, limit - usage)
+  defp remaining(dir, limit_file, usage_file, stat_key) do
+    remaining_bytes(
+      read(Path.join(dir, limit_file)),
+      read(Path.join(dir, usage_file)),
+      read(Path.join(dir, "memory.stat")),
+      stat_key
+    )
+  end
+
+  @doc false
+  def remaining_bytes(limit_text, usage_text, stat_text, stat_key) do
+    with limit when is_integer(limit) and limit >= 0 <- integer(limit_text),
+         usage when is_integer(usage) and usage >= 0 <- integer(usage_text) do
+      reclaimable = min(usage, stat_value(stat_text, stat_key))
+      effective_usage = max(0, usage - reclaimable)
+      max(0, limit - effective_usage)
     else
       _ -> nil
+    end
+  end
+
+  defp stat_value(stat_text, key) do
+    case Regex.run(~r/^#{Regex.escape(key)}\s+(\d+)\s*$/m, stat_text, capture: :all_but_first) do
+      [value] -> String.to_integer(value)
+      _ -> 0
     end
   end
 

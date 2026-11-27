@@ -36,6 +36,33 @@ defmodule Blitz.ResourcesTest do
            ]
   end
 
+  test "ignores unrelated sibling subtree mounts and honors namespace-relative root" do
+    membership = "0::/jobs/ci/child\n"
+
+    mount =
+      "33 22 0:28 /jobs/ci2 /cg/sibling rw - cgroup2 cgroup rw\n" <>
+        "34 22 0:28 /other /cg/unrelated rw - cgroup2 cgroup rw\n"
+
+    assert Resources.cgroups(membership, mount) == []
+
+    ns_membership = "0::/\n"
+    ns_mount = "35 22 0:28 /docker/abc123 /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+
+    assert Resources.cgroups(ns_membership, ns_mount) == [
+             {"cgroup2", [], "/sys/fs/cgroup"}
+           ]
+  end
+
+  test "deducts reclaimable inactive_file from cgroup v2 and v1 memory usage" do
+    v2_stat = "anon 100\nfile 600\ninactive_file 400\n"
+    assert Resources.remaining_bytes("1000", "700", v2_stat, "inactive_file") == 700
+    assert Resources.remaining_bytes("max", "700", v2_stat, "inactive_file") == nil
+    assert Resources.remaining_bytes("1000", "700", "", "inactive_file") == 300
+
+    v1_stat = "cache 500\ntotal_inactive_file 350\n"
+    assert Resources.remaining_bytes("1000", "800", v1_stat, "total_inactive_file") == 550
+  end
+
   test "uses available Darwin pages, not total installed RAM" do
     text =
       "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" <>
@@ -48,8 +75,9 @@ defmodule Blitz.ResourcesTest do
   test "explicit budget options only lower the detected capacity" do
     budget = Resources.detect(cpu: 1, memory_mib: 256)
     assert budget.cpu == 1
-    assert length(budget.ids) == 1
     assert budget.memory_mib <= 256
+    refute Map.has_key?(budget, :taskset)
+    refute Map.has_key?(budget, :ids)
     assert_raise ArgumentError, fn -> Resources.detect(cpu: 0) end
     assert_raise ArgumentError, fn -> Resources.detect(workers: 5) end
   end
