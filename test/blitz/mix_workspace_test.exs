@@ -5,8 +5,6 @@ defmodule Blitz.MixWorkspaceTest do
 
   alias Blitz.MixWorkspace
 
-  @gib 1_073_741_824
-
   test "discovers projects in configured stable order" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".")
@@ -132,7 +130,7 @@ defmodule Blitz.MixWorkspaceTest do
     end)
   end
 
-  test "plans preflight deps and task stages with task-specific concurrency" do
+  test "plans isolated dependency preflight and task stages with resource demand" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".", mix_lock?: true)
       create_mix_project!(root, "apps/alpha", mix_lock?: true)
@@ -140,122 +138,24 @@ defmodule Blitz.MixWorkspaceTest do
 
       workspace =
         workspace_config(root,
-          parallelism: [
-            base: [deps_get: 3, test: 2],
-            multiplier: 2
+          tasks: [
+            deps_get: [
+              args: ["deps.get"],
+              preflight?: false,
+              resources: [cpu: 1, memory_mib: 128]
+            ],
+            test: [args: ["test"], resources: [cpu: 3, memory_mib: 1024]]
           ]
         )
 
-      assert [
-               %{task: :deps_get, max_concurrency: 6, commands: dep_commands},
-               %{task: :test, max_concurrency: 4, commands: test_commands}
-             ] = MixWorkspace.plan(workspace, :test, [])
+      assert [%{task: :deps_get, commands: deps}, %{task: :test, commands: tests}] =
+               MixWorkspace.plan(workspace, :test)
 
-      assert Enum.map(dep_commands, & &1.id) == [".", "apps/alpha"]
-      assert Enum.map(test_commands, & &1.id) == [".", "apps/alpha", "apps/bravo"]
+      assert Enum.map(deps, & &1.id) == [".", "apps/alpha"]
+      assert Enum.map(tests, & &1.id) == [".", "apps/alpha", "apps/bravo"]
+      assert Enum.all?(deps, &(&1.resources.cpu == 1))
+      assert Enum.all?(tests, &(&1.resources.cpu == 3 and &1.resources.memory_mib == 1024))
     end)
-  end
-
-  test "autodetects a machine-class multiplier from schedulers and memory" do
-    assert MixWorkspace.autodetect_multiplier(schedulers_online: 4, memory_bytes: 8 * @gib) == 1
-    assert MixWorkspace.autodetect_multiplier(schedulers_online: 16, memory_bytes: 32 * @gib) == 2
-
-    assert MixWorkspace.autodetect_multiplier(schedulers_online: 24, memory_bytes: 160 * @gib) ==
-             4
-
-    assert MixWorkspace.autodetect_multiplier(schedulers_online: 32, memory_bytes: 256 * @gib) ==
-             6
-
-    assert MixWorkspace.autodetect_multiplier(schedulers_online: 24, memory_bytes: nil) == 4
-  end
-
-  test "uses auto multiplier by default when none is configured" do
-    workspace =
-      workspace_config("/tmp/workspace",
-        parallelism: [
-          base: [test: 2],
-          overrides: []
-        ]
-      )
-
-    assert MixWorkspace.max_concurrency(workspace, :test) ==
-             2 * MixWorkspace.autodetect_multiplier()
-  end
-
-  test "falls back to 1 when a task has no configured base count" do
-    workspace =
-      workspace_config("/tmp/workspace",
-        parallelism: [
-          base: [test: 2],
-          overrides: []
-        ]
-      )
-
-    assert MixWorkspace.max_concurrency(workspace, :credo) == 1
-  end
-
-  test "cli runner override applies to every stage" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".", mix_lock?: true)
-      create_mix_project!(root, "apps/alpha", mix_lock?: true)
-
-      workspace = workspace_config(root)
-
-      assert [
-               %{max_concurrency: 7},
-               %{max_concurrency: 7}
-             ] = MixWorkspace.plan(workspace, :test, ["-j", "7"])
-    end)
-  end
-
-  test "workspace max_concurrency is a ceiling and default for task-specific limits" do
-    workspace =
-      workspace_config("/tmp/workspace",
-        parallelism: [
-          max_concurrency: 5,
-          base: [deps_get: 3, test: 2, credo: 2],
-          multiplier: 2,
-          overrides: [test: 9, credo: 1]
-        ]
-      )
-
-    assert MixWorkspace.max_concurrency(workspace, :test) == 5
-    assert MixWorkspace.max_concurrency(workspace, :credo) == 1
-    assert MixWorkspace.max_concurrency(workspace, :test, 7) == 7
-  end
-
-  test "legacy parallelism env config is rejected" do
-    workspace =
-      workspace_config("/tmp/workspace",
-        parallelism: [
-          env: "BLITZ_MAX_CONCURRENCY",
-          base: [test: 2],
-          multiplier: 1
-        ]
-      )
-
-    assert_raise Mix.Error, ~r/parallelism\.env is no longer supported/, fn ->
-      MixWorkspace.max_concurrency(workspace, :test)
-    end
-  end
-
-  test "unknown parallelism config keys are rejected" do
-    workspace =
-      workspace_config("/tmp/workspace",
-        parallelism: [
-          max_concurency: 8,
-          base: [test: 2],
-          multiplier: 1
-        ]
-      )
-
-    error =
-      assert_raise Mix.Error, fn ->
-        MixWorkspace.max_concurrency(workspace, :test)
-      end
-
-    assert error.message =~ "unknown parallelism config key :max_concurency"
-    assert error.message =~ "base, max_concurrency, multiplier, overrides"
   end
 
   test "unknown isolation config keys are rejected" do
@@ -266,7 +166,7 @@ defmodule Blitz.MixWorkspaceTest do
 
     error =
       assert_raise Mix.Error, fn ->
-        MixWorkspace.max_concurrency(workspace, :test)
+        MixWorkspace.load!(workspace)
       end
 
     assert error.message =~ "unknown isolation config key :deps_pathz"
@@ -283,11 +183,11 @@ defmodule Blitz.MixWorkspaceTest do
 
     error =
       assert_raise Mix.Error, fn ->
-        MixWorkspace.max_concurrency(workspace, :test)
+        MixWorkspace.load!(workspace)
       end
 
     assert error.message =~ "unknown tasks.test config key :argz"
-    assert error.message =~ "args, color, env, mix_env, preflight?"
+    assert error.message =~ "args, color, env, mix_env, preflight?, resources"
   end
 
   test "unknown top-level workspace config keys are rejected" do
@@ -295,17 +195,25 @@ defmodule Blitz.MixWorkspaceTest do
 
     error =
       assert_raise Mix.Error, fn ->
-        MixWorkspace.max_concurrency(workspace, :test)
+        MixWorkspace.load!(workspace)
       end
 
     assert error.message =~ "unknown workspace config key :paralelism"
-    assert error.message =~ "isolation, parallelism, projects, root, tasks"
+    assert error.message =~ "isolation, projects, root, tasks"
   end
 
   test "normalized workspace maps stay accepted on re-entry" do
     workspace = MixWorkspace.load!(blitz_workspace: workspace_config("/tmp/workspace"))
+    assert workspace == MixWorkspace.load!(workspace)
+    assert workspace.tasks.test.resources.cpu == 2
+  end
 
-    assert MixWorkspace.max_concurrency(workspace, :test) == 4
+  test "obsolete workspace scheduling configuration is rejected" do
+    workspace = workspace_config("/tmp/workspace", parallelism: [base: [test: 2]])
+
+    assert_raise Mix.Error, ~r/unknown workspace config key :parallelism/, fn ->
+      MixWorkspace.load!(workspace)
+    end
   end
 
   test "inherit mix_env uses current Mix env without reading OS env" do
@@ -333,11 +241,7 @@ defmodule Blitz.MixWorkspaceTest do
 
       workspace =
         workspace_config(root,
-          projects: [".", "apps/*"],
-          parallelism: [
-            base: [deps_get: 1, test: 1],
-            multiplier: 1
-          ]
+          projects: [".", "apps/*"]
         )
 
       output =
@@ -377,7 +281,7 @@ defmodule Blitz.MixWorkspaceTest do
       with_ansi(true, fn ->
         output =
           capture_io(fn ->
-            assert [result] = Blitz.run!([command], prefix_output?: false)
+            assert [[result]] = Blitz.run!([%{commands: [command]}], prefix_output?: false)
             assert result.command == "mix"
             assert result.args == ["test"]
             assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
@@ -404,7 +308,9 @@ defmodule Blitz.MixWorkspaceTest do
         with_ansi(ansi?, fn ->
           output =
             capture_io(fn ->
-              assert [result] = Blitz.run!([command], announce?: false, emit_output?: emit?)
+              assert [[result]] =
+                       Blitz.run!([%{commands: [command]}], announce?: false, emit_output?: emit?)
+
               assert "ansi probe" in result.output_tail
               refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
             end)
@@ -444,7 +350,6 @@ defmodule Blitz.MixWorkspaceTest do
               blitz_workspace: [
                 root: __DIR__,
                 projects: ["."],
-                parallelism: [base: [format: 1, compile: 1], multiplier: 1],
                 tasks: [
                   format: [args: ["format"]],
                   compile: [args: ["compile", "--warnings-as-errors"]]
@@ -486,11 +391,6 @@ defmodule Blitz.MixWorkspaceTest do
     config = [
       root: root,
       projects: [".", "apps/*"],
-      parallelism: [
-        base: [deps_get: 3, format: 4, compile: 2, test: 2, credo: 2, dialyzer: 1, docs: 1],
-        multiplier: 2,
-        overrides: []
-      ],
       tasks: [
         deps_get: [args: ["deps.get"], preflight?: false],
         format: [args: ["format"]],

@@ -1,523 +1,474 @@
 defmodule Blitz.Runner do
   @moduledoc false
 
-  alias Blitz.{Command, Error, OutputBuffer, Result}
+  alias Blitz.{Command, Error, OutputBuffer, Resources, Result}
 
-  @type option ::
-          {:announce?, boolean()}
-          | {:emit_output?, boolean()}
-          | {:max_concurrency, pos_integer()}
-          | {:prefix_output?, boolean()}
-          | {:timeout, timeout()}
+  @spec run([Blitz.stage()], [Blitz.option()]) ::
+          {:ok, [[Result.t()]]} | {:error, Error.t(), [[Result.t()]]}
+  def run(stages, opts) do
+    options = options!(opts)
+    items = items!(stages)
+    budget = Resources.detect(options.budget)
+    owner = self()
 
-  @spec run([Command.t()], [option()]) ::
-          {:ok, [Result.t()]} | {:error, Error.t()}
-  def run(commands, opts \\ []) do
-    options = normalize_options(opts)
-    output_tail_table = :ets.new(__MODULE__, [:set, :public])
-    started_at_table = :ets.new(__MODULE__, [:set, :public])
+    if options.announce? do
+      IO.puts(
+        "Blitz: #{budget.cpu} CPUs, #{budget.memory_mib || "unknown"} MiB available, " <>
+          "#{length(items)} commands; affinity=#{if budget.taskset, do: "on", else: "advisory"}"
+      )
+    end
 
     results =
-      try do
-        commands
-        |> Enum.map(&Command.new/1)
-        |> Enum.with_index()
-        |> Task.async_stream(&run_command(&1, options, output_tail_table, started_at_table),
-          max_concurrency: options.max_concurrency,
-          ordered: false,
-          on_timeout: :kill_task,
-          timeout: options.timeout,
-          zip_input_on_exit: true
-        )
-        |> Enum.map(&unwrap_stream_result(&1, options, output_tail_table, started_at_table))
-        |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.map(&elem(&1, 1))
-      after
-        :ets.delete(output_tail_table)
-        :ets.delete(started_at_table)
-      end
+      Task.async(fn -> schedule(items, budget, options, owner) end) |> Task.await(:infinity)
 
-    case Enum.any?(results, &Result.failed?/1) do
-      true -> {:error, Error.new(results)}
-      false -> {:ok, results}
-    end
+    grouped =
+      Enum.map(Enum.with_index(stages), fn {_stage, stage_index} ->
+        for item <- items, item.stage == stage_index, result = results[item.index], do: result
+      end)
+
+    if Enum.any?(List.flatten(grouped), &Result.failed?/1),
+      do: {:error, Error.new(List.flatten(grouped)), grouped},
+      else: {:ok, grouped}
   end
 
-  @spec run!([Command.t()], [option()]) :: [Result.t()]
-  def run!(commands, opts \\ []) do
-    case run(commands, opts) do
-      {:ok, results} -> results
-      {:error, error} -> raise error
-    end
-  end
-
-  @spec run_stages([Blitz.stage()], [option()]) ::
-          {:ok, [[Result.t()]]} | {:error, Error.t(), [[Result.t()]]}
-  def run_stages(stages, opts \\ []) do
-    stage_specs = normalize_stages!(stages)
-    options = normalize_stage_options(opts, stage_specs)
-    items = stage_items(stage_specs)
-    output_tail_table = :ets.new(__MODULE__, [:set, :public])
-    started_at_table = :ets.new(__MODULE__, [:set, :public])
-
-    results_by_index =
-      try do
-        scheduler =
-          Task.async(fn ->
-            Process.flag(:trap_exit, true)
-
-            %{
-              options: options,
-              caps: stage_caps(stage_specs),
-              output_tail_table: output_tail_table,
-              started_at_table: started_at_table,
-              pending: items,
-              running: %{},
-              running_counts: %{},
-              chain: initial_chain(items),
-              results: %{},
-              failed?: false
-            }
-            |> launch_ready()
-            |> stage_loop()
-          end)
-
-        Task.await(scheduler, :infinity)
-      after
-        :ets.delete(output_tail_table)
-        :ets.delete(started_at_table)
-      end
-
-    grouped = group_stage_results(stage_specs, items, results_by_index)
-    completed = for item <- items, result = results_by_index[item.global_index], do: result
-
-    case Enum.any?(completed, &Result.failed?/1) do
-      true -> {:error, Error.new(completed), grouped}
-      false -> {:ok, grouped}
-    end
-  end
-
-  @spec run_stages!([Blitz.stage()], [option()]) :: [[Result.t()]]
-  def run_stages!(stages, opts \\ []) do
-    case run_stages(stages, opts) do
-      {:ok, results} -> results
-      {:error, error, _results} -> raise error
-    end
-  end
-
-  defp normalize_stage_options(opts, stage_specs) do
-    %{
-      announce?: Keyword.get(opts, :announce?, true),
-      emit_output?: Keyword.get(opts, :emit_output?, true),
-      max_concurrency:
-        stage_specs
-        |> Enum.map(& &1.max_concurrency)
-        |> Enum.max(fn -> System.schedulers_online() end),
-      prefix_output?: Keyword.get(opts, :prefix_output?, true),
-      timeout: Keyword.get(opts, :timeout, :infinity)
-    }
-  end
-
-  defp normalize_stages!(stages) do
-    Enum.map(stages, fn stage ->
-      %{
-        commands: stage |> Map.fetch!(:commands) |> Enum.map(&Command.new/1),
-        max_concurrency:
-          stage
-          |> Map.get(:max_concurrency, System.schedulers_online())
-          |> normalize_max_concurrency!()
-      }
-    end)
-  end
-
-  defp stage_items(stage_specs) do
-    stage_specs
-    |> Enum.with_index()
-    |> Enum.flat_map(fn {stage, stage_index} ->
-      Enum.map(stage.commands, &%{stage_index: stage_index, command: &1})
-    end)
-    |> Enum.with_index()
-    |> Enum.map(fn {item, global_index} -> Map.put(item, :global_index, global_index) end)
-  end
-
-  defp stage_caps(stage_specs) do
-    stage_specs
-    |> Enum.with_index()
-    |> Map.new(fn {stage, stage_index} -> {stage_index, stage.max_concurrency} end)
-  end
-
-  defp initial_chain(items) do
-    Enum.reduce(items, %{}, fn item, chain ->
-      Map.update(
-        chain,
-        {item.stage_index, item.command.id},
-        %{expected: 1, ok: 0, failed: 0},
-        &%{&1 | expected: &1.expected + 1}
+  defp options!(opts) do
+    opts =
+      Keyword.validate!(opts,
+        budget: [],
+        timeout: :infinity,
+        fail_fast?: false,
+        announce?: true,
+        emit_output?: true,
+        prefix_output?: true
       )
+
+    timeout = opts[:timeout]
+    validate_timeout!(timeout)
+
+    Enum.each([:fail_fast?, :announce?, :emit_output?, :prefix_output?], fn key ->
+      unless is_boolean(opts[key]), do: raise(ArgumentError, "#{key} must be boolean")
     end)
+
+    group = group_tools()
+
+    if timeout != :infinity and is_nil(group),
+      do: raise(ArgumentError, "finite timeout requires GNU timeout and kill (gtimeout on macOS)")
+
+    Map.new(opts) |> Map.put(:group, group)
   end
 
-  defp upstream_status(chain, %{stage_index: stage_index, command: %Command{id: id}}) do
-    0..(stage_index - 1)//1
-    |> Enum.reduce_while(:ready, fn earlier_stage, _status ->
-      case Map.fetch(chain, {earlier_stage, id}) do
-        :error -> {:cont, :ready}
-        {:ok, %{failed: failed}} when failed > 0 -> {:halt, :blocked}
-        {:ok, %{expected: expected, ok: expected}} -> {:cont, :ready}
-        {:ok, _incomplete} -> {:halt, :waiting}
-      end
-    end)
+  defp validate_timeout!(:infinity), do: :ok
+  defp validate_timeout!(timeout) when is_integer(timeout) and timeout > 0, do: :ok
+
+  defp validate_timeout!(_),
+    do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
+
+  defp group_tools do
+    group_tool =
+      if :os.type() == {:unix, :darwin},
+        do: System.find_executable("gtimeout"),
+        else: System.find_executable("timeout")
+
+    kill = System.find_executable("kill")
+    if group_tool && kill && match?({:unix, _}, :os.type()), do: {group_tool, kill}
   end
 
-  defp launch_ready(%{failed?: true} = state), do: state
+  defp items!(stages) do
+    {items, _previous} =
+      stages
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {%{commands: commands} = stage, number} ->
+        unless Map.keys(stage) -- [:commands, :task] == [],
+          do: raise(ArgumentError, "stage accepts only :commands and optional :task")
 
-  defp launch_ready(state) do
-    {state, kept} =
-      Enum.reduce(state.pending, {state, []}, fn item, {state, kept} ->
-        case upstream_status(state.chain, item) do
-          :blocked ->
-            {state, kept}
+        commands = Enum.map(commands, &Command.new/1)
+        ids = Enum.map(commands, & &1.id)
+        if ids != Enum.uniq(ids), do: raise(ArgumentError, "duplicate id in stage #{number}")
+        Enum.map(commands, &{number, &1})
+      end)
+      |> Enum.with_index()
+      |> Enum.map_reduce(%{}, fn {{stage, command}, index}, previous ->
+        {%{stage: stage, index: index, command: command, predecessor: previous[command.id]},
+         Map.put(previous, command.id, index)}
+      end)
 
-          :waiting ->
-            {state, [item | kept]}
+    items
+  end
 
-          :ready ->
-            launch_if_capacity(state, item, kept)
-        end
+  defp schedule(items, budget, options, owner) do
+    Process.flag(:trap_exit, true)
+    monitor = Process.monitor(owner)
+    tail_store = :ets.new(__MODULE__, [:set, :public])
+    started = now()
+
+    state = %{
+      pending: Enum.sort_by(items, &{-&1.command.resources.priority, &1.index}),
+      running: %{},
+      results: %{},
+      blocked: MapSet.new(),
+      free: budget.ids,
+      reserved: 0,
+      budget: budget,
+      options: options,
+      tail_store: tail_store,
+      monitor: monitor,
+      started: started,
+      heartbeat: started,
+      total: length(items)
+    }
+
+    loop(state)
+  end
+
+  defp loop(state) do
+    state = state |> heartbeat() |> admit()
+
+    cond do
+      map_size(state.running) > 0 ->
+        await(state)
+
+      state.pending == [] ->
+        state.results
+
+      true ->
+        # No running command can free capacity. Report a real admission failure
+        # rather than silently waiting forever or exceeding the detected budget.
+        [item | _] = Enum.filter(state.pending, &ready?(&1, state))
+
+        result =
+          Result.startup_error(
+            item.command,
+            0,
+            [],
+            "insufficient available memory for declared demand"
+          )
+
+        announce_completion(result, state.options)
+        state |> complete(item, result) |> loop()
+    end
+  end
+
+  defp admit(%{pending: []} = state), do: state
+
+  defp admit(state) do
+    pending = Enum.reject(state.pending, &MapSet.member?(state.blocked, &1.command.id))
+
+    pending =
+      if state.options.fail_fast? and MapSet.size(state.blocked) > 0, do: [], else: pending
+
+    admit_ready(%{state | pending: pending})
+  end
+
+  defp admit_ready(%{pending: []} = state), do: state
+  defp admit_ready(%{free: []} = state), do: state
+
+  defp admit_ready(state) do
+    headroom = Resources.headroom(state.budget)
+
+    available =
+      if state.budget.memory_mib,
+        do:
+          min(
+            max(state.budget.memory_mib - state.reserved, 0),
+            headroom || state.budget.memory_mib
+          ),
+        else: nil
+
+    chains =
+      Enum.map(state.pending, & &1.command.id) ++
+        Enum.map(state.running, fn {_ref, job} -> job.item.command.id end)
+
+    shares =
+      if is_nil(available),
+        do: state.budget.cpu,
+        else: max(1, div(state.budget.cpu, max(length(Enum.uniq(chains)), 1)))
+
+    {state, kept, _available} =
+      Enum.reduce(state.pending, {state, [], available}, fn item, acc ->
+        admit_item(item, acc, shares)
       end)
 
     %{state | pending: Enum.reverse(kept)}
   end
 
-  defp launch_if_capacity(state, item, kept) do
-    stage_available? =
-      Map.get(state.running_counts, item.stage_index, 0) <
-        Map.fetch!(state.caps, item.stage_index)
+  defp admit_item(item, {state, kept, memory}, shares) do
+    demand = item.command.resources
+    minimum_cpu = min(demand.cpu, state.budget.cpu)
+    cpu = max(minimum_cpu, min(shares, length(state.free)))
 
-    aggregate_available? = map_size(state.running) < state.options.max_concurrency
+    memory_ok? =
+      if is_nil(memory), do: map_size(state.running) == 0, else: demand.memory_mib <= memory
 
-    if stage_available? and aggregate_available? do
-      {launch_item(state, item), kept}
+    if ready?(item, state) and cpu <= length(state.free) and memory_ok? do
+      {launch(state, item, cpu), kept, if(memory, do: memory - demand.memory_mib, else: nil)}
     else
-      {state, [item | kept]}
+      {state, [item | kept], memory}
     end
   end
 
-  defp launch_item(state, item) do
-    task =
-      Task.async(fn ->
-        run_command(
-          {item.command, item.global_index},
-          state.options,
-          state.output_tail_table,
-          state.started_at_table
-        )
-      end)
-
-    timer =
-      case state.options.timeout do
-        :infinity -> nil
-        timeout -> Process.send_after(self(), {:stage_timeout, task.ref}, timeout)
-      end
+  defp launch(state, item, cpu) do
+    {ids, remaining} = Enum.split(state.free, cpu)
+    budget = state.budget
+    options = state.options
+    store = state.tail_store
+    task = Task.async(fn -> execute(item.command, item.index, ids, budget, options, store) end)
+    memory = item.command.resources.memory_mib
+    job = %{item: item, ids: ids, memory: memory, started: now()}
 
     %{
       state
-      | running: Map.put(state.running, task.ref, %{item: item, task: task, timer: timer}),
-        running_counts: Map.update(state.running_counts, item.stage_index, 1, &(&1 + 1))
+      | running: Map.put(state.running, task.ref, job),
+        free: remaining,
+        reserved: state.reserved + memory
     }
   end
 
-  defp stage_loop(%{running: running} = state) when map_size(running) == 0 do
-    if state.pending == [] or state.failed? do
-      state.results
-    else
-      raise "Blitz.Runner staged scheduler stalled with pending commands"
-    end
-  end
+  defp ready?(%{predecessor: nil}, _state), do: true
+  defp ready?(item, state), do: Map.has_key?(state.results, item.predecessor)
 
-  defp stage_loop(state) do
+  defp await(state) do
     receive do
-      {ref, {_global_index, result}} when is_map_key(state.running, ref) ->
+      {ref, result} when is_map_key(state.running, ref) ->
         Process.demonitor(ref, [:flush])
-
-        state
-        |> complete_item(ref, result)
-        |> launch_ready()
-        |> stage_loop()
+        state |> finish(ref, result) |> loop()
 
       {:DOWN, ref, :process, _pid, reason} when is_map_key(state.running, ref) ->
-        %{item: item} = Map.fetch!(state.running, ref)
+        job = Map.fetch!(state.running, ref)
 
         result =
           Result.worker_crash(
-            item.command,
-            duration_ms(item.global_index, state.started_at_table),
-            OutputBuffer.tail_from_store(state.output_tail_table, item.global_index),
-            format_exit_reason(reason)
+            job.item.command,
+            now() - job.started,
+            OutputBuffer.tail_from_store(state.tail_store, job.item.index),
+            Exception.format_banner(:exit, reason)
           )
 
         announce_completion(result, state.options)
+        state |> finish(ref, result) |> loop()
 
-        state
-        |> complete_item(ref, result)
-        |> launch_ready()
-        |> stage_loop()
-
-      {:stage_timeout, ref} when is_map_key(state.running, ref) ->
-        %{item: item, task: task} = Map.fetch!(state.running, ref)
-        Task.shutdown(task, :brutal_kill)
-
-        result =
-          Result.timeout(
-            item.command,
-            duration_ms(item.global_index, state.started_at_table),
-            OutputBuffer.tail_from_store(state.output_tail_table, item.global_index),
-            state.options.timeout
-          )
-
-        announce_completion(result, state.options)
-
-        state
-        |> complete_item(ref, result)
-        |> launch_ready()
-        |> stage_loop()
-
-      {:stage_timeout, _stale_ref} ->
-        stage_loop(state)
+      {:DOWN, ref, :process, _pid, _reason} when ref == state.monitor ->
+        exit(:shutdown)
 
       {:EXIT, _pid, _reason} ->
-        stage_loop(state)
+        await(state)
+    after
+      1_000 -> loop(state)
     end
   end
 
-  defp complete_item(state, ref, result) do
-    %{item: item, timer: timer} = Map.fetch!(state.running, ref)
+  defp finish(state, ref, result) do
+    {job, running} = Map.pop!(state.running, ref)
 
-    if timer, do: Process.cancel_timer(timer)
-
-    chain_key = {item.stage_index, item.command.id}
-    outcome = if Result.failed?(result), do: :failed, else: :ok
-
-    %{
+    state = %{
       state
-      | running: Map.delete(state.running, ref),
-        running_counts: Map.update!(state.running_counts, item.stage_index, &(&1 - 1)),
-        results: Map.put(state.results, item.global_index, result),
-        chain: Map.update!(state.chain, chain_key, &Map.update!(&1, outcome, fn n -> n + 1 end)),
-        failed?: state.failed? or outcome == :failed
+      | running: running,
+        free: Enum.sort(state.free ++ job.ids),
+        reserved: state.reserved - job.memory
     }
+
+    complete(state, job.item, result)
   end
 
-  defp group_stage_results(stage_specs, items, results_by_index) do
-    stage_specs
-    |> Enum.with_index()
-    |> Enum.map(fn {_stage, stage_index} ->
-      for item <- items,
-          item.stage_index == stage_index,
-          result = results_by_index[item.global_index],
-          do: result
-    end)
+  defp complete(state, item, result) do
+    blocked =
+      if Result.failed?(result),
+        do: MapSet.put(state.blocked, item.command.id),
+        else: state.blocked
+
+    %{state | results: Map.put(state.results, item.index, result), blocked: blocked}
   end
 
-  defp run_command({command, index}, options, output_tail_table, started_at_table) do
-    started_at = System.monotonic_time(:millisecond)
-    :ets.insert(started_at_table, {index, started_at})
+  defp heartbeat(state) do
+    time = now()
 
-    announce_command(command, options)
+    if state.options.announce? and time - state.heartbeat >= 10_000 do
+      IO.puts(
+        "Blitz: #{map_size(state.results)}/#{state.total} finished, " <>
+          "#{map_size(state.running)} active, #{length(state.pending)} queued, " <>
+          "#{div(time - state.started, 1_000)}s elapsed"
+      )
+
+      %{state | heartbeat: time}
+    else
+      state
+    end
+  end
+
+  defp execute(command, index, ids, budget, options, store) do
+    if options.announce?,
+      do: IO.puts("==> #{command.id}: #{Enum.join([command.command | command.args], " ")}")
+
+    started = now()
 
     result =
       try do
-        output_buffer =
+        buffer =
           OutputBuffer.new(command.id,
             emit_output?: options.emit_output?,
             output_path: command.output_path,
             prefix_output?: options.prefix_output?,
-            tail_store: output_tail_table,
+            tail_store: store,
             tail_store_key: index
           )
 
-        command
-        |> execute_command(output_buffer)
-        |> build_result(command, started_at)
+        try do
+          {outcome, buffer} = collect_command(command, ids, budget, options, buffer)
+          tail = buffer |> OutputBuffer.flush() |> OutputBuffer.tail()
+
+          case outcome do
+            :timeout -> Result.timeout(command, now() - started, tail, options.timeout)
+            code -> Result.from_command(command, code, now() - started, tail)
+          end
+        after
+          OutputBuffer.close(buffer)
+        end
       rescue
         error ->
           Result.startup_error(
             command,
-            System.monotonic_time(:millisecond) - started_at,
-            [],
+            now() - started,
+            OutputBuffer.tail_from_store(store, index),
             Exception.format_banner(:error, error)
           )
       end
 
     announce_completion(result, options)
-
-    {index, result}
+    result
   end
 
-  defp unwrap_stream_result({:ok, result}, _options, _output_tail_table, _started_at_table),
-    do: result
+  defp collect_command(command, ids, budget, options, buffer) do
+    {executable, args} = invocation(command, options)
 
-  defp unwrap_stream_result(
-         {:exit, {{command, index}, reason}},
-         options,
-         output_tail_table,
-         started_at_table
-       ) do
-    duration_ms = duration_ms(index, started_at_table)
-    output_tail = OutputBuffer.tail_from_store(output_tail_table, index)
+    executable =
+      System.find_executable(executable) ||
+        raise(ArgumentError, "executable unavailable: #{executable}")
 
-    result =
-      case reason do
-        :timeout ->
-          Result.timeout(command, duration_ms, output_tail, options.timeout)
+    {executable, args} =
+      {executable, args} |> with_affinity(ids, budget.taskset) |> with_watchdog(options)
 
-        _reason ->
-          Result.worker_crash(command, duration_ms, output_tail, format_exit_reason(reason))
+    port = Port.open({:spawn_executable, executable}, port_options(command, args))
+    guard = guard_owner(port, options.group)
+    deadline = if options.timeout == :infinity, do: :infinity, else: now() + options.timeout
+
+    try do
+      collect(port, buffer, deadline, options.group)
+    after
+      if Port.info(port), do: terminate(port, options.group)
+      if guard, do: send(guard, :finished)
+    end
+  end
+
+  defp with_affinity(invocation, _ids, nil), do: invocation
+
+  defp with_affinity({executable, args}, ids, taskset),
+    do: {taskset, ["-c", Enum.join(ids, ","), executable | args]}
+
+  defp with_watchdog(invocation, %{group: nil}), do: invocation
+
+  defp with_watchdog({executable, args}, %{group: {timeout, _kill}, timeout: duration}),
+    do: {timeout, ["--kill-after=1s", watchdog_seconds(duration), executable | args]}
+
+  defp port_options(command, args) do
+    env =
+      Enum.map(command.env, fn {key, value} ->
+        {to_charlist(key), if(value, do: to_charlist(value), else: false)}
+      end)
+
+    options = [:binary, :exit_status, :stderr_to_stdout, :use_stdio, {:args, args}, {:env, env}]
+    if command.cd, do: [{:cd, command.cd} | options], else: options
+  end
+
+  defp collect(port, buffer, deadline, group) do
+    remaining = if deadline == :infinity, do: :infinity, else: max(deadline - now(), 0)
+
+    if remaining == 0 do
+      terminate(port, group)
+      {:timeout, buffer}
+    else
+      receive do
+        {^port, {:data, data}} -> collect(port, OutputBuffer.emit(buffer, data), deadline, group)
+        {^port, {:exit_status, code}} -> {code, buffer}
+      after
+        remaining ->
+          terminate(port, group)
+          {:timeout, buffer}
       end
-
-    announce_completion(result, options)
-
-    {index, result}
+    end
   end
 
-  defp announce_command(command, %{announce?: false}), do: command
+  defp watchdog_seconds(:infinity), do: "0"
+  defp watchdog_seconds(milliseconds), do: "#{div(milliseconds + 999, 1000) + 2}s"
 
-  defp announce_command(command, _options) do
-    rendered_args =
-      case Enum.join(command.args, " ") do
-        "" -> ""
-        args -> " #{args}"
-      end
-
-    IO.puts("==> #{command.id}: #{command.command}#{rendered_args}")
-  end
-
-  defp announce_completion(_result, %{announce?: false}), do: :ok
-
-  defp announce_completion(result, _options) do
-    status = completion_status(result)
-
-    IO.puts("<== #{result.id}: #{status} in #{result.duration_ms}ms")
-  end
-
-  defp normalize_options(opts) do
-    max_concurrency =
-      opts
-      |> Keyword.get(:max_concurrency, System.schedulers_online())
-      |> normalize_max_concurrency!()
-
-    %{
-      announce?: Keyword.get(opts, :announce?, true),
-      emit_output?: Keyword.get(opts, :emit_output?, true),
-      max_concurrency: max_concurrency,
-      prefix_output?: Keyword.get(opts, :prefix_output?, true),
-      timeout: Keyword.get(opts, :timeout, :infinity)
-    }
-  end
-
-  defp normalize_max_concurrency!(max_concurrency)
-       when is_integer(max_concurrency) and max_concurrency > 0 do
-    max_concurrency
-  end
-
-  defp normalize_max_concurrency!(max_concurrency) do
-    raise ArgumentError,
-          "expected :max_concurrency to be a positive integer, got: #{inspect(max_concurrency)}"
-  end
-
-  defp system_cmd_options(command, output_buffer) do
-    base_options = [into: output_buffer, stderr_to_stdout: true]
-
-    base_options
-    |> maybe_put_option(:cd, command.cd)
-    |> maybe_put_option(:env, command.env)
-  end
-
-  defp maybe_put_option(options, _key, nil), do: options
-  defp maybe_put_option(options, _key, []), do: options
-  defp maybe_put_option(options, key, value), do: Keyword.put(options, key, value)
-
-  defp command_invocation(%Command{command: "mix", args: args}, %{emit_output?: true}) do
+  defp invocation(%Command{command: "mix", args: args}, %{emit_output?: true}) do
     if IO.ANSI.enabled?() and "--no-color" not in args and
-         System.find_executable("mix") != nil and System.find_executable("elixir") != nil do
-      # The Mix launcher is an Elixir script calling Mix.CLI.main/0. Call that
-      # entry point directly to avoid trying to evaluate a PATH shim via -S mix.
-      # Set ANSI at VM startup, before compilation or ExUnit configuration.
+         not is_nil(System.find_executable("mix")) and
+         not is_nil(System.find_executable("elixir")) do
       {"elixir", ["--erl", "-elixir ansi_enabled true", "-e", "Mix.CLI.main()", "--" | args]}
     else
       {"mix", args}
     end
   end
 
-  defp command_invocation(command, _output_buffer), do: {command.command, command.args}
+  defp invocation(command, _options), do: {command.command, command.args}
 
-  defp execute_command(command, output_buffer) do
-    {executable, args} = command_invocation(command, output_buffer)
+  defp guard_owner(_port, nil), do: nil
 
-    {output_buffer, exit_code} =
-      System.cmd(executable, args, system_cmd_options(command, output_buffer))
+  defp guard_owner(port, {_timeout, kill}) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, pid} ->
+        owner = self()
 
-    {:ok, output_buffer, exit_code}
+        spawn(fn ->
+          ref = Process.monitor(owner)
+
+          receive do
+            :finished -> Process.demonitor(ref, [:flush])
+            {:DOWN, ^ref, :process, ^owner, _reason} -> kill_group(kill, pid)
+          end
+        end)
+
+      nil ->
+        nil
+    end
+  end
+
+  defp terminate(port, group) do
+    case {group, Port.info(port, :os_pid)} do
+      {{_timeout, kill}, {:os_pid, pid}} -> kill_group(kill, pid)
+      _ -> :ok
+    end
+
+    if Port.info(port), do: Port.close(port)
+    :ok
   rescue
-    error ->
-      message = Exception.format_banner(:error, error)
-
-      output_buffer =
-        output_buffer
-        |> OutputBuffer.emit(message)
-        |> OutputBuffer.flush()
-        |> OutputBuffer.close()
-
-      {:startup_error, output_buffer, message}
-  catch
-    kind, reason ->
-      message = Exception.format_banner(kind, reason)
-
-      output_buffer =
-        output_buffer
-        |> OutputBuffer.emit(message)
-        |> OutputBuffer.flush()
-        |> OutputBuffer.close()
-
-      {:startup_error, output_buffer, message}
+    error in ArgumentError ->
+      if Port.info(port), do: reraise(error, __STACKTRACE__), else: :ok
   end
 
-  defp build_result({:ok, output_buffer, exit_code}, command, started_at) do
-    Result.from_command(
-      command,
-      exit_code,
-      System.monotonic_time(:millisecond) - started_at,
-      OutputBuffer.tail(output_buffer)
-    )
+  defp kill_group(kill, pid) do
+    case System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true) do
+      {_, 0} ->
+        :ok
+
+      _ ->
+        _ = System.cmd(kill, ["-KILL", "--", "#{pid}"], stderr_to_stdout: true)
+        _ = System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true)
+        :ok
+    end
   end
 
-  defp build_result({:startup_error, output_buffer, message}, command, started_at) do
-    Result.startup_error(
-      command,
-      System.monotonic_time(:millisecond) - started_at,
-      OutputBuffer.tail(output_buffer),
-      message
-    )
-  end
+  defp announce_completion(_result, %{announce?: false}), do: :ok
 
-  defp completion_status(%Result{failure_kind: nil}), do: "ok"
-
-  defp completion_status(%Result{failure_kind: :exit, exit_code: exit_code}),
-    do: "failed (#{exit_code})"
-
-  defp completion_status(%Result{failure_kind: :startup_error}), do: "command error"
-  defp completion_status(%Result{failure_kind: :timeout}), do: "timed out"
-  defp completion_status(%Result{failure_kind: :worker_crash}), do: "worker crashed"
-
-  defp duration_ms(index, started_at_table) do
-    started_at =
-      case :ets.lookup(started_at_table, index) do
-        [{^index, value}] -> value
-        [] -> System.monotonic_time(:millisecond)
+  defp announce_completion(result, _options) do
+    status =
+      case result.failure_kind do
+        nil -> "ok"
+        :exit -> "failed (#{result.exit_code})"
+        other -> to_string(other)
       end
 
-    System.monotonic_time(:millisecond) - started_at
+    IO.puts("<== #{result.id}: #{status} in #{result.duration_ms}ms")
   end
 
-  defp format_exit_reason(reason), do: Exception.format_banner(:exit, reason)
+  defp now, do: System.monotonic_time(:millisecond)
 end

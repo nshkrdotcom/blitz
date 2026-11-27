@@ -7,7 +7,6 @@ defmodule Mix.Tasks.Blitz.Workspace do
   Usage:
 
       mix blitz.workspace <task> [task args]
-      mix blitz.workspace <task> -j 4 -- [task args passed through verbatim]
   """
 
   @shortdoc "Run a configured Blitz workspace task"

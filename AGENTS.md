@@ -1,28 +1,21 @@
-# Repository Guidelines
+# Repository guidelines
 
-## Project Structure
-- `lib/` contains Blitz runtime modules, Mix tasks, workspace planning, and test-state support.
-- `test/` contains ExUnit coverage; env mutation belongs only in tests.
-- `guides/`, `README.md`, and `CHANGELOG.md` must stay aligned with dependency-source and runtime-env behavior.
-- `doc/` is generated output and should not be edited.
-
-## Dependency Sources
-- Dependency source selection is handled by `build_support/dependency_sources.exs` and `build_support/dependency_sources.config.exs`.
-- Local dependency overrides use `.dependency_sources.local.exs`.
-- Dependency source selection must not use environment variables.
-- This repo has no internal dependency declarations today, so the config is intentionally empty.
-
-## Runtime Env
-- Runtime application code under `lib/**` must not call direct OS env APIs such as `System.get_env`, `System.fetch_env`, `System.put_env`, or `System.delete_env`.
-- Workspace concurrency is explicit through `-j`, `--max-concurrency`, or `parallelism.max_concurrency`; do not add env-backed concurrency selection.
-- Test-state store location and retention are explicit through options or Mix task flags such as `--store-dir` and `--retention`; do not add env-backed defaults.
-- Library APIs receive explicit options, config structs, application config materialized by the top-level app, or caller-supplied env maps.
-- Tests may manipulate env only for config-boundary or compatibility checks.
-
-## Gates
-- Run `mix format`.
-- Run `mix compile --warnings-as-errors`.
-- Run `mix test`.
-- Run `mix credo --strict`.
-- Run `mix dialyzer`.
-- Run `mix docs --warnings-as-errors`.
+- `lib/` owns the one resource scheduler, command execution, workspace planning,
+  and impact/test-state support. Do not reintroduce a separate flat executor,
+  per-stage worker caps, host-class multipliers or legacy API adapters.
+- `Blitz.run/2` takes a stage plan; results are grouped by stage in input order.
+  Keep all callers on that contract. Prefer removal and consolidation over
+  duplicate APIs. Preserve meaningful coverage when replacing obsolete tests.
+- Resource estimates describe command demand, not developer machines. Keep
+  machine sizing in `Blitz.Resources`; check real memory headroom and available
+  CPU limits. Do not claim hard isolation where only advisory accounting exists.
+- No direct runtime OS environment reads/writes in `lib/**`. Use explicit
+  command env maps, config and Mix project state. No env-backed scheduling,
+  dependency-source or test-state defaults. Do not mutate global env to size jobs.
+- Keep process supervision, bounded output and exact exit statuses intact. Do
+  not use timing sleeps to assert parallelism; synchronize observable events.
+- `test/` owns regression coverage. README, guides and changelog must describe
+  actual behavior and breaking changes; retain every historical version link.
+- Use targeted tests while editing, then format, warnings-as-errors compile,
+  full tests, strict Credo, Dialyzer and docs once at the stopping point.
+- Do not publish or tag as part of development validation.

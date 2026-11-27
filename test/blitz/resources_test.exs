@@ -1,0 +1,72 @@
+defmodule Blitz.ResourcesTest do
+  use ExUnit.Case, async: true
+
+  alias Blitz.{Command, Resources}
+
+  test "normalizes sparse CPU affinity rather than assuming consecutive processor ids" do
+    assert Resources.affinity_ids("Name:\tbeam\nCpus_allowed_list:\t2-4,8,11-12\n") ==
+             [2, 3, 4, 8, 11, 12]
+
+    assert Resources.affinity_ids("") == []
+  end
+
+  test "discovers the effective cgroup and each visible ancestor" do
+    membership = "0::/user.slice/job.scope\n"
+    mount = "33 22 0:28 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+
+    assert Resources.cgroups(membership, mount) == [
+             {"cgroup2", [], "/sys/fs/cgroup/user.slice/job.scope"},
+             {"cgroup2", [], "/sys/fs/cgroup/user.slice"},
+             {"cgroup2", [], "/sys/fs/cgroup"}
+           ]
+  end
+
+  test "handles a subtree mount and cgroup v1 controllers" do
+    membership = "4:cpu,cpuacct:/jobs/ci/child\n5:memory:/jobs/ci/child\n"
+
+    mount =
+      "33 22 0:28 /jobs/ci /cg/cpu rw - cgroup cgroup rw,cpu,cpuacct\n" <>
+        "34 22 0:29 /jobs/ci /cg/mem rw - cgroup cgroup rw,memory\n"
+
+    assert Resources.cgroups(membership, mount) == [
+             {"cgroup", ["cpu", "cpuacct"], "/cg/cpu/child"},
+             {"cgroup", ["cpu", "cpuacct"], "/cg/cpu"},
+             {"cgroup", ["memory"], "/cg/mem/child"},
+             {"cgroup", ["memory"], "/cg/mem"}
+           ]
+  end
+
+  test "uses available Darwin pages, not total installed RAM" do
+    text =
+      "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" <>
+        "Pages free: 100.\nPages inactive: 200.\nPages speculative: 50.\nPages wired down: 900.\n"
+
+    assert Resources.darwin_available(text) == 350 * 16_384
+    assert Resources.darwin_available("unavailable") == nil
+  end
+
+  test "explicit budget options only lower the detected capacity" do
+    budget = Resources.detect(cpu: 1, memory_mib: 256)
+    assert budget.cpu == 1
+    assert length(budget.ids) == 1
+    assert budget.memory_mib <= 256
+    assert_raise ArgumentError, fn -> Resources.detect(cpu: 0) end
+    assert_raise ArgumentError, fn -> Resources.detect(workers: 5) end
+  end
+
+  test "command estimates describe work, and invalid resource keys fail closed" do
+    assert Command.new(id: "mix", command: "mix").resources.cpu == 2
+    assert Command.new(id: "small", command: "sh").resources.cpu == 1
+
+    assert Command.new(id: "heavy", command: "mix", resources: [cpu: 4, memory_mib: 2048]).resources ==
+             %{cpu: 4, memory_mib: 2048, priority: 0}
+
+    assert_raise ArgumentError, fn ->
+      Command.new(id: "bad", command: "mix", resources: [cpu: 0])
+    end
+
+    assert_raise ArgumentError, fn ->
+      Command.new(id: "bad", command: "mix", resources: [cpus: 2])
+    end
+  end
+end

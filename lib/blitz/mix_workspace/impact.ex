@@ -143,7 +143,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp map_command(command, opts) do
     case Keyword.get(opts, :command_mapper) do
       nil -> command
-      mapper when is_function(mapper, 1) -> mapper.(command)
+      mapper when is_function(mapper, 1) -> Blitz.Command.new(mapper.(command))
     end
   end
 
@@ -158,6 +158,8 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
+  defp run_selected_plans!([]), do: []
+
   defp run_selected_plans!(plans) do
     store = plans |> List.first() |> Map.fetch!(:store)
     Store.ensure_store!(store)
@@ -165,7 +167,7 @@ defmodule Blitz.MixWorkspace.Impact do
     {stage_inputs, stage_refs} = build_stage_inputs(plans)
 
     {run_error, grouped_results} =
-      case Blitz.run_stages(stage_inputs) do
+      case Blitz.run(stage_inputs, fail_fast?: true) do
         {:ok, grouped} -> {nil, grouped}
         {:error, error, grouped} -> {error, grouped}
       end
@@ -198,8 +200,7 @@ defmodule Blitz.MixWorkspace.Impact do
           selected ->
             [
               {%{
-                 commands: Enum.map(selected, & &1.command),
-                 max_concurrency: stage.max_concurrency
+                 commands: Enum.map(selected, & &1.command)
                }, %{plan_index: plan_index, task: stage.task, decisions: selected}}
             ]
         end
@@ -239,7 +240,8 @@ defmodule Blitz.MixWorkspace.Impact do
         command: command.command,
         args: command.args,
         cd: command.cd,
-        env_hash: env_hash
+        env_hash: env_hash,
+        resources: command.resources
       })
 
     task_state_hash =
@@ -325,7 +327,6 @@ defmodule Blitz.MixWorkspace.Impact do
       project_paths: Blitz.MixWorkspace.project_paths(workspace),
       tasks: workspace.tasks,
       isolation: workspace.isolation,
-      parallelism: workspace.parallelism,
       impact_policy: normalize_impact_policy(impact_policy),
       workspace_invalidators: workspace_invalidator_state(workspace.root, impact_policy),
       elixir: System.version(),

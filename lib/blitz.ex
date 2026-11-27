@@ -1,84 +1,38 @@
 defmodule Blitz do
   @moduledoc """
-  Lightweight parallel command execution for Elixir tooling.
+  Resource-aware local command execution for Elixir tooling.
 
-  `Blitz` runs isolated OS commands with bounded concurrency and prefixes
-  streamed output with a stable command id so parallel logs remain readable.
-
-  For config-driven Mix monorepos, see `Blitz.MixWorkspace`.
+  Every run is an ordered list of stages. Commands sharing an id across stages
+  form a pipeline; different ids are independent. A single-stage plan runs an
+  ordinary parallel batch. The scheduler admits work against one machine budget.
   """
 
-  alias Blitz.{Command, Runner}
+  alias Blitz.{Command, Error, Result, Runner}
 
-  @type command :: Command.t()
-  @type run_option ::
-          {:announce?, boolean()}
-          | {:emit_output?, boolean()}
-          | {:max_concurrency, pos_integer()}
-          | {:prefix_output?, boolean()}
+  @type stage :: %{required(:commands) => [Command.t()], optional(:task) => atom()}
+  @type option ::
+          {:budget, keyword()}
           | {:timeout, timeout()}
-  @type stage :: %{
-          optional(atom()) => term(),
-          :commands => [command()],
-          :max_concurrency => pos_integer()
-        }
-  @type stage_option ::
-          {:announce?, boolean()}
+          | {:fail_fast?, boolean()}
+          | {:announce?, boolean()}
           | {:emit_output?, boolean()}
           | {:prefix_output?, boolean()}
-          | {:timeout, timeout()}
 
-  @doc """
-  Builds a `%Blitz.Command{}` from a keyword list or map.
-  """
+  @doc "Build a command with machine-independent resource estimates."
   @spec command(keyword() | map()) :: Command.t()
-  def command(attributes) do
-    Command.new(attributes)
-  end
+  def command(attributes), do: Command.new(attributes)
 
-  @doc """
-  Runs commands in parallel and returns their results.
-  """
-  @spec run([command()], [run_option()]) ::
-          {:ok, [Blitz.Result.t()]} | {:error, Blitz.Error.t()}
-  def run(commands, opts \\ []) do
-    Runner.run(commands, opts)
-  end
+  @doc "Execute stages, returning input-ordered results grouped by stage."
+  @spec run([stage()], [option()]) ::
+          {:ok, [[Result.t()]]} | {:error, Error.t(), [[Result.t()]]}
+  def run(stages, opts \\ []), do: Runner.run(stages, opts)
 
-  @doc """
-  Runs commands in parallel and raises if any command fails.
-  """
-  @spec run!([command()], [run_option()]) :: [Blitz.Result.t()]
-  def run!(commands, opts \\ []) do
-    Runner.run!(commands, opts)
-  end
-
-  @doc """
-  Runs staged commands as per-id pipelines without barriers between stages.
-
-  Each stage bounds its own commands with its `:max_concurrency`, and total
-  in-flight commands across all stages never exceed the largest stage
-  `:max_concurrency`. A command in a later stage starts as soon as every
-  same-id command in earlier stages has succeeded — it does not wait for the
-  rest of the earlier stage. A failed command permanently blocks same-id
-  commands in later stages, and no new commands launch after the first
-  failure; in-flight commands finish and are reported.
-
-  Returns `{:ok, results_per_stage}` when every launched command succeeds, or
-  `{:error, error, results_per_stage}` where `results_per_stage` contains only
-  the commands that actually ran.
-  """
-  @spec run_stages([stage()], [stage_option()]) ::
-          {:ok, [[Blitz.Result.t()]]} | {:error, Blitz.Error.t(), [[Blitz.Result.t()]]}
-  def run_stages(stages, opts \\ []) do
-    Runner.run_stages(stages, opts)
-  end
-
-  @doc """
-  Runs staged commands as per-id pipelines and raises if any command fails.
-  """
-  @spec run_stages!([stage()], [stage_option()]) :: [[Blitz.Result.t()]]
-  def run_stages!(stages, opts \\ []) do
-    Runner.run_stages!(stages, opts)
+  @doc "Execute stages and raise if any command fails."
+  @spec run!([stage()], [option()]) :: [[Result.t()]]
+  def run!(stages, opts \\ []) do
+    case run(stages, opts) do
+      {:ok, results} -> results
+      {:error, error, _results} -> raise error
+    end
   end
 end

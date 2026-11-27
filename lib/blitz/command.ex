@@ -1,73 +1,73 @@
 defmodule Blitz.Command do
-  @moduledoc """
-  Command specification for `Blitz`.
-  """
+  @moduledoc "A command and its estimated demand on the shared resource budget."
 
   @enforce_keys [:id, :command]
-  defstruct [:id, :command, :output_path, args: [], cd: nil, env: []]
+  defstruct [:id, :command, :output_path, args: [], cd: nil, env: [], resources: %{}]
 
-  @type env_value :: String.t() | nil
-  @type env_pair :: {String.t(), env_value()}
-
+  @type demand :: %{cpu: pos_integer(), memory_mib: pos_integer(), priority: integer()}
   @type t :: %__MODULE__{
           id: String.t(),
           command: String.t(),
           args: [String.t()],
           cd: String.t() | nil,
-          env: [env_pair()],
-          output_path: String.t() | nil
+          env: [{String.t(), String.t() | nil}],
+          output_path: String.t() | nil,
+          resources: map()
         }
 
-  @doc """
-  Builds a `%Blitz.Command{}` from a keyword list or map.
-  """
   @spec new(keyword() | map()) :: t()
-  def new(attributes) when is_list(attributes) do
-    attributes
-    |> Enum.into(%{})
-    |> new()
+  def new(%__MODULE__{} = command), do: normalize!(command)
+
+  def new(attributes) do
+    attributes = Map.new(attributes)
+    normalize!(struct!(__MODULE__, attributes))
   end
 
-  def new(%__MODULE__{} = command), do: command
+  @doc "Resolve resource estimates, defaulting by executable rather than host size."
+  @spec demand!(String.t(), keyword() | map()) :: demand()
+  def demand!(executable, resources) do
+    defaults =
+      case Path.basename(executable) do
+        "mix" -> %{cpu: 2, memory_mib: 768, priority: 0}
+        name when name in ["elixir", "erl", "iex"] -> %{cpu: 1, memory_mib: 384, priority: 0}
+        _ -> %{cpu: 1, memory_mib: 128, priority: 0}
+      end
 
-  def new(attributes) when is_map(attributes) do
-    %__MODULE__{
-      id: attributes |> fetch!(:id) |> to_string(),
-      command: attributes |> fetch!(:command) |> to_string(),
-      args: attributes |> Map.get(:args, []) |> Enum.map(&to_string/1),
-      cd: optional_string(attributes, :cd),
-      env: normalize_env(Map.get(attributes, :env, [])),
-      output_path: optional_string(attributes, :output_path)
+    resources = Map.new(resources)
+    demand = Map.merge(defaults, resources)
+
+    if Map.keys(resources) -- Map.keys(defaults) == [] and valid_demand?(demand) do
+      demand
+    else
+      raise ArgumentError, "invalid command resources: #{inspect(resources)}"
+    end
+  end
+
+  defp valid_demand?(%{cpu: cpu, memory_mib: memory, priority: priority})
+       when is_integer(cpu) and cpu > 0 and is_integer(memory) and memory > 0 and
+              is_integer(priority),
+       do: true
+
+  defp valid_demand?(_), do: false
+
+  defp normalize!(command) do
+    executable = to_string(command.command)
+    id = to_string(command.id)
+    if executable == "" or id == "", do: raise(ArgumentError, "empty command or id")
+
+    %{
+      command
+      | id: id,
+        command: executable,
+        args: Enum.map(command.args, &to_string/1),
+        cd: optional_string(command.cd),
+        output_path: optional_string(command.output_path),
+        env:
+          Enum.map(command.env, fn {key, value} -> {to_string(key), optional_string(value)} end),
+        resources: demand!(executable, command.resources)
     }
   end
 
-  defp fetch!(attributes, key) do
-    case Map.fetch(attributes, key) do
-      {:ok, value} -> value
-      :error -> raise ArgumentError, "missing required command field #{inspect(key)}"
-    end
-  end
-
-  defp optional_string(attributes, key) do
-    case Map.get(attributes, key) do
-      nil -> nil
-      value -> to_string(value)
-    end
-  end
-
-  defp normalize_env(environment) when is_map(environment) do
-    environment
-    |> Enum.map(fn {key, value} ->
-      {to_string(key), normalize_env_value(value)}
-    end)
-  end
-
-  defp normalize_env(environment) when is_list(environment) do
-    Enum.map(environment, fn {key, value} ->
-      {to_string(key), normalize_env_value(value)}
-    end)
-  end
-
-  defp normalize_env_value(nil), do: nil
-  defp normalize_env_value(value), do: to_string(value)
+  defp optional_string(nil), do: nil
+  defp optional_string(value), do: to_string(value)
 end

@@ -4,12 +4,13 @@ defmodule Blitz.MixProject do
   def project do
     [
       app: :blitz,
-      version: "0.4.2",
+      version: "0.5.0",
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       dialyzer: dialyzer(),
       deps: deps(),
-      description: "Parallel command runner and Mix workspace orchestrator for Elixir tooling",
+      description:
+        "Resource-aware command runner and Mix workspace orchestrator for Elixir tooling",
       package: package(),
       docs: docs()
     ]
@@ -52,6 +53,7 @@ defmodule Blitz.MixProject do
       assets: %{"assets" => "assets"},
       extras: [
         "README.md": [title: "Overview"],
+        "guides/resource_scheduling.md": [title: "Resource Scheduling"],
         "guides/impact_ci.md": [title: "Impact CI"],
         "guides/test_state.md": [title: "Test State"],
         "guides/downstream_integration.md": [title: "Downstream Integration"],

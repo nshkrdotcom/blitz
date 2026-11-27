@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-27
+
+### Changed
+
+- **Breaking:** one resource-aware stage API, `Blitz.run/2` and `Blitz.run!/2`,
+  replaces separate flat and staged executors. Even one batch is a stage;
+  results are grouped by stage. Independent commands continue after a failure
+  unless `fail_fast?: true` is selected; failed project chains remain blocked.
+- Schedule CPU and estimated memory demand against one machine budget, honor
+  Linux affinity and visible cgroup v1/v2 limits, and resample available memory
+  before admitting work. On Linux with `taskset`, worker CPU masks are disjoint
+  and inherited by ordinary descendants. Other hosts use advisory CPU accounting.
+- Use workload estimates and optional priority in command/task `resources`,
+  rather than per-developer worker counts. Unknown memory defaults to serial
+  admission; optional budget ceilings can only lower detected capacity.
+- Route workspace and impact execution through the same scheduler. Include
+  command resources in task-state fingerprints and invalidate old coverage with
+  the new Blitz version. Preserve the existing dependency and source identity
+  rules, output logs, bounded tails and per-project pipeline semantics.
+- Keep live labeled output and add a ten-second progress report. Bound partial
+  output lines as well as line counts; durable logs retain the original bytes.
+- On hosts with GNU timeout and kill, supervise process groups and enforce
+  deadlines without conflating a real exit code 124 with a timeout. Detached
+  sessions and independently launched Blitz runs are not resource-contained.
+
+### Removed
+
+- Remove Blitz.run_stages/2, Blitz.run_stages!/2, `max_concurrency`, stage
+  worker caps, `parallelism` workspace configuration, machine-class multipliers,
+  and workspace-specific `-j`/`--max-concurrency` parsing. No legacy adapters.
+- Remove the separate `Task.async_stream` fanout and Collectable output path.
+  Keep a single scheduler and streaming process execution path.
+
 ## [0.4.2] - 2026-11-26
 
 ### Added
@@ -50,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Effective concurrency now resolves as CLI `-j`/`--max-concurrency`, then
   `parallelism.max_concurrency`, then `parallelism.overrides`, then
   `round(base * multiplier)`, then `1`.
-- Added `Blitz.run_stages/2` and `Blitz.run_stages!/2`: staged command
+- Added Blitz.run_stages/2 and Blitz.run_stages!/2: staged command
   execution without barriers between stages. Commands form per-id pipelines —
   a later-stage command starts once every same-id command in earlier stages
   succeeded — while each stage keeps its own `max_concurrency` bound. A failure
@@ -155,6 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial release.
 
+[0.5.0]: https://github.com/nshkrdotcom/blitz/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/nshkrdotcom/blitz/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nshkrdotcom/blitz/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/nshkrdotcom/blitz/compare/v0.3.0...v0.4.0

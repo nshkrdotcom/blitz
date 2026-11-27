@@ -315,10 +315,7 @@ defmodule Blitz.TestStateTest do
       create_mix_project!(root, "apps/alpha")
       init_git!(root)
 
-      workspace =
-        root
-        |> workspace_config()
-        |> Keyword.put(:parallelism, multiplier: 1, overrides: [compile: 2, test: 2, deps_get: 2])
+      workspace = workspace_config(root)
 
       mapper = fn %Command{} = command ->
         task = task_name_from_args(command.args)
@@ -936,10 +933,6 @@ defmodule Blitz.TestStateTest do
     [
       root: root,
       projects: [".", "apps/*"],
-      parallelism: [
-        base: [deps_get: 1, format: 1, compile: 1, test: 1, credo: 1, dialyzer: 1, docs: 1],
-        multiplier: 1
-      ],
       tasks: [
         deps_get: [args: ["deps.get"]],
         format: [args: ["format"]],
