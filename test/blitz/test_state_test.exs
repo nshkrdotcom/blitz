@@ -5,6 +5,7 @@ defmodule Blitz.TestStateTest do
 
   alias Blitz.Command
   alias Blitz.MixWorkspace.Impact
+  alias Blitz.TestSupport.CommandGate, as: Gate
   alias Blitz.TestState.{Git, Hash, Store}
 
   test "hashing is deterministic for map key order" do
@@ -298,26 +299,21 @@ defmodule Blitz.TestStateTest do
       assert [%{selected: 1, skipped: 0, total: 1}] =
                Impact.run_many!(workspace, [{:compile, []}], command_mapper: mapper)
 
-      assert_receive {:mapped, "."}
+      assert_received {:mapped, "."}
 
       assert [%{selected: 0, skipped: 1, total: 1, fast_skipped?: true}] =
                Impact.run_many!(workspace, [{:compile, []}], command_mapper: mapper)
 
-      refute_receive {:mapped, _}
+      refute_received {:mapped, _}
     end)
   end
 
+  @tag :scheduler_regression
   test "run_many overlaps task families across projects while keeping per-project order" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".")
       create_mix_project!(root, "apps/alpha")
       init_git!(root)
-
-      stamp_dir =
-        Path.join(System.tmp_dir!(), "blitz_overlap_#{System.unique_integer([:positive])}")
-
-      File.rm_rf!(stamp_dir)
-      File.mkdir_p!(stamp_dir)
 
       workspace =
         root
@@ -326,30 +322,32 @@ defmodule Blitz.TestStateTest do
 
       mapper = fn %Command{} = command ->
         task = task_name_from_args(command.args)
-        slug = task <> "_" <> String.replace(command.id, ~r/[^a-zA-Z0-9]+/, "_")
-        sleep = if task == "compile" and command.id == ".", do: "1", else: "0"
-
-        script =
-          "date +%s%N > #{stamp_dir}/#{slug}.start; sleep #{sleep}; " <>
-            "date +%s%N > #{stamp_dir}/#{slug}.end"
-
-        %Command{command | command: "bash", args: ["-c", script]}
+        label = task <> "_" <> command.id
+        fixture = Gate.command(command.id, label)
+        %Command{command | command: fixture.command, args: fixture.args}
       end
 
-      try do
-        assert [%{selected: 2}, %{selected: 2}] =
-                 Impact.run_many!(workspace, [{:compile, []}, {:test, []}],
-                   command_mapper: mapper
-                 )
+      Gate.with_gate(fn gate ->
+        task =
+          Gate.run(gate, fn ->
+            Impact.run_many!(workspace, [{:compile, []}, {:test, []}], command_mapper: mapper)
+          end)
 
-        assert read_stamp(stamp_dir, "test_apps_alpha", :start) <
-                 read_stamp(stamp_dir, "compile__", :end)
+        %{"compile_." => root_compile, "compile_apps/alpha" => alpha_compile} =
+          Gate.starts(gate, ["compile_.", "compile_apps/alpha"])
 
-        assert read_stamp(stamp_dir, "test_apps_alpha", :start) >=
-                 read_stamp(stamp_dir, "compile_apps_alpha", :end)
-      after
-        File.rm_rf!(stamp_dir)
-      end
+        Gate.release(alpha_compile)
+        Gate.completion(gate, "apps/alpha")
+        %{"test_apps/alpha" => alpha_test} = Gate.starts(gate, ["test_apps/alpha"])
+        Gate.release(alpha_test)
+        Gate.completion(gate, "apps/alpha")
+        Gate.release(root_compile)
+        Gate.completion(gate, ".")
+        %{"test_." => root_test} = Gate.starts(gate, ["test_."])
+        Gate.release(root_test)
+
+        assert [%{selected: 2}, %{selected: 2}] = Gate.await(task)
+      end)
     end)
   end
 
@@ -1085,14 +1083,6 @@ defmodule Blitz.TestStateTest do
   defp task_name_from_args(["deps.get" | _rest]), do: "deps_get"
   defp task_name_from_args([task | _rest]), do: task
   defp task_name_from_args([]), do: "unknown"
-
-  defp read_stamp(dir, name, kind) do
-    dir
-    |> Path.join("#{name}.#{kind}")
-    |> File.read!()
-    |> String.trim()
-    |> String.to_integer()
-  end
 
   defp read_executions(log_path) do
     if File.exists?(log_path) do

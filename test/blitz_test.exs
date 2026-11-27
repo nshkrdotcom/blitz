@@ -2,34 +2,27 @@ defmodule BlitzTest do
   use ExUnit.Case
   import ExUnit.CaptureIO
 
-  alias Blitz.{Command, Error}
+  alias Blitz.{Command, Error, OutputBuffer, Result}
+  alias Blitz.TestSupport.CommandGate, as: Gate
 
+  @tag :scheduler_regression
   test "runs commands in parallel and preserves input result order" do
-    elixir = System.find_executable("elixir")
+    Gate.with_gate(fn gate ->
+      commands = [Gate.command("slow", "slow"), Gate.command("fast", "fast")]
+      task = Gate.run(gate, fn -> Blitz.run(commands, max_concurrency: 2) end)
 
-    commands = [
-      Command.new(
-        id: "slow",
-        command: elixir,
-        args: ["-e", ~s|Process.sleep(50); IO.puts("slow")|]
-      ),
-      Command.new(
-        id: "fast",
-        command: elixir,
-        args: ["-e", ~s|IO.puts("fast")|]
-      )
-    ]
+      %{"slow" => slow, "fast" => fast} = Gate.starts(gate, ["slow", "fast"])
+      Gate.release(fast)
+      Gate.completion(gate, "fast")
+      Gate.release(slow)
 
-    output =
-      capture_io(fn ->
-        assert {:ok, [slow, fast]} = Blitz.run(commands, max_concurrency: 2)
-        assert Enum.map([slow, fast], & &1.id) == ["slow", "fast"]
-        assert slow.exit_code == 0
-        assert fast.exit_code == 0
-      end)
-
-    assert output =~ "slow | slow"
-    assert output =~ "fast | fast"
+      assert {:ok, [slow_result, fast_result]} = Gate.await(task)
+      assert Enum.map([slow_result, fast_result], & &1.id) == ["slow", "fast"]
+      assert slow_result.exit_code == 0
+      assert fast_result.exit_code == 0
+      assert Gate.output(gate) =~ "slow | slow"
+      assert Gate.output(gate) =~ "fast | fast"
+    end)
   end
 
   test "can retain output tails without emitting child output" do
@@ -173,149 +166,132 @@ defmodule BlitzTest do
   end
 
   describe "run_stages/2" do
+    @describetag :scheduler_regression
+
     test "starts a later stage's command before an earlier stage fully completes" do
-      with_stamp_dir(fn dir ->
-        stages = [
-          %{
-            commands: [
-              stamped_command("a", dir, "a1", "0"),
-              stamped_command("b", dir, "b1", "1")
-            ],
-            max_concurrency: 2
-          },
-          %{commands: [stamped_command("a", dir, "a2", "0")], max_concurrency: 2}
-        ]
+      Gate.with_gate(fn gate ->
+        task = Gate.run(gate, fn -> Blitz.run_stages(overlapping_stages()) end)
+        complete_overlap(gate)
 
-        capture_io(fn ->
-          assert {:ok, [[a1, b1], [a2]]} = Blitz.run_stages(stages)
-          assert Enum.map([a1, b1, a2], & &1.id) == ["a", "b", "a"]
-          assert Enum.all?([a1, b1, a2], &(&1.exit_code == 0))
-        end)
-
-        assert stamp(dir, "a2", :start) < stamp(dir, "b1", :end)
+        assert {:ok, [[a1, b1], [a2]]} = Gate.await(task)
+        assert Enum.map([a1, b1, a2], & &1.id) == ["a", "b", "a"]
+        assert Enum.all?([a1, b1, a2], &(&1.exit_code == 0))
       end)
     end
 
     test "never starts a command before its same-id upstream command ends" do
-      with_stamp_dir(fn dir ->
+      Gate.with_gate(fn gate ->
         stages = [
-          %{commands: [stamped_command("a", dir, "a1", "0.4")], max_concurrency: 4},
-          %{commands: [stamped_command("a", dir, "a2", "0")], max_concurrency: 4}
+          %{commands: [Gate.command("a", "a1")], max_concurrency: 4},
+          %{commands: [Gate.command("a", "a2")], max_concurrency: 4}
         ]
 
-        capture_io(fn ->
-          assert {:ok, _results} = Blitz.run_stages(stages)
-        end)
+        task = Gate.run(gate, fn -> Blitz.run_stages(stages) end)
+        %{"a1" => a1} = Gate.starts(gate, ["a1"])
+        Gate.release(a1)
+        Gate.completion(gate, "a")
+        %{"a2" => a2} = Gate.starts(gate, ["a2"])
+        Gate.release(a2)
 
-        assert stamp(dir, "a2", :start) >= stamp(dir, "a1", :end)
+        assert {:ok, [[%{id: "a"}], [%{id: "a"}]]} = Gate.await(task)
       end)
     end
 
     test "enforces per-stage max_concurrency while stages overlap" do
-      with_stamp_dir(fn dir ->
-        stages = [
-          %{
-            commands: [
-              stamped_command("a", dir, "a1", "0.3"),
-              stamped_command("b", dir, "b1", "0.3")
-            ],
-            max_concurrency: 1
-          },
-          %{commands: [stamped_command("a", dir, "a2", "0.3")], max_concurrency: 2}
-        ]
+      Gate.with_gate(fn gate ->
+        task = Gate.run(gate, fn -> Blitz.run_stages(overlapping_stages(1, 2)) end)
+        %{"a1" => a1} = Gate.starts(gate, ["a1"])
+        Gate.release(a1)
+        Gate.completion(gate, "a")
 
-        capture_io(fn ->
-          assert {:ok, _results} = Blitz.run_stages(stages)
-        end)
+        # Both must be launched before either is allowed to finish.
+        %{"b1" => b1, "a2" => a2} = Gate.starts(gate, ["b1", "a2"])
+        Gate.release(a2)
+        Gate.completion(gate, "a")
+        Gate.release(b1)
 
-        first_end = min(stamp(dir, "a1", :end), stamp(dir, "b1", :end))
-        second_start = max(stamp(dir, "a1", :start), stamp(dir, "b1", :start))
-
-        assert second_start >= first_end
-
-        assert intervals_overlap?(
-                 {stamp(dir, "b1", :start), stamp(dir, "b1", :end)},
-                 {stamp(dir, "a2", :start), stamp(dir, "a2", :end)}
-               )
+        assert {:ok, [[%{id: "a"}, %{id: "b"}], [%{id: "a"}]]} = Gate.await(task)
       end)
     end
 
     test "enforces one aggregate concurrency bound across overlapping stages" do
-      with_stamp_dir(fn dir ->
-        stages = [
-          %{
-            commands: [
-              stamped_command("a", dir, "a1", "0.3"),
-              stamped_command("b", dir, "b1", "0.3")
-            ],
-            max_concurrency: 1
-          },
-          %{commands: [stamped_command("a", dir, "a2", "0.3")], max_concurrency: 1}
-        ]
+      Gate.with_gate(fn gate ->
+        task = Gate.run(gate, fn -> Blitz.run_stages(overlapping_stages(1, 1)) end)
+        %{"a1" => a1} = Gate.starts(gate, ["a1"])
+        Gate.release(a1)
+        Gate.completion(gate, "a")
 
-        capture_io(fn ->
-          assert {:ok, _results} = Blitz.run_stages(stages)
-        end)
+        # Neither independent command may launch until the other completes.
+        {first, token} = Gate.start(gate, ["b1", "a2"])
+        Gate.release(token)
+        Gate.completion(gate, if(first == "b1", do: "b", else: "a"))
+        {_second, token} = Gate.start(gate, ["b1", "a2"] -- [first])
+        Gate.release(token)
 
-        b1_interval = {stamp(dir, "b1", :start), stamp(dir, "b1", :end)}
-        a2_interval = {stamp(dir, "a2", :start), stamp(dir, "a2", :end)}
-
-        refute intervals_overlap?(b1_interval, a2_interval)
+        assert {:ok, [[%{id: "a"}, %{id: "b"}], [%{id: "a"}]]} = Gate.await(task)
       end)
     end
 
     test "a failure blocks same-id downstream commands and stops new launches" do
-      with_stamp_dir(fn dir ->
+      Gate.with_gate(fn gate ->
         stages = [
           %{
-            commands: [
-              stamped_command("a", dir, "a1", "0", exit_code: 3),
-              stamped_command("b", dir, "b1", "0.5")
-            ],
-            max_concurrency: 2
+            commands: [Gate.command("a", "a1", 3), Gate.command("b", "b1")],
+            max_concurrency: 1
           },
           %{
-            commands: [
-              stamped_command("a", dir, "a2", "0"),
-              stamped_command("b", dir, "b2", "0")
-            ],
-            max_concurrency: 2
+            commands: [Gate.command("a", "a2"), Gate.command("b", "b2")],
+            max_concurrency: 1
           }
         ]
 
-        capture_io(fn ->
-          assert {:error, %Error{} = error, [[a1, b1], []]} = Blitz.run_stages(stages)
-          assert [failure] = error.failures
-          assert failure.id == "a"
-          assert failure.exit_code == 3
-          assert a1.id == "a"
-          assert b1.id == "b"
-          assert b1.exit_code == 0
-        end)
+        task = Gate.run(gate, fn -> Blitz.run_stages(stages) end)
+        %{"a1" => a1} = Gate.starts(gate, ["a1"])
+        Gate.release(a1)
+        Gate.completion(gate, "a")
 
-        refute File.exists?(Path.join(dir, "a2.start"))
-        refute File.exists?(Path.join(dir, "b2.start"))
+        assert {:error, %Error{} = error, [[result], []]} = Gate.await(task)
+        assert [%{id: "a", exit_code: 3}] = error.failures
+        assert result.id == "a"
+        refute Gate.output(gate) =~ "==> b:"
+        refute Gate.output(gate) =~ " a2\n"
+      end)
+    end
+
+    test "a failure allows already launched workers to finish" do
+      Gate.with_gate(fn gate ->
+        stages = [
+          %{
+            commands: [Gate.command("a", "a1", 3), Gate.command("b", "b1")],
+            max_concurrency: 2
+          },
+          %{commands: [Gate.command("a", "a2")], max_concurrency: 2}
+        ]
+
+        task = Gate.run(gate, fn -> Blitz.run_stages(stages) end)
+        %{"a1" => a1, "b1" => b1} = Gate.starts(gate, ["a1", "b1"])
+        Gate.release(a1)
+        Gate.completion(gate, "a")
+        Gate.release(b1)
+
+        assert {:error, %Error{} = error, [[failed, finished], []]} = Gate.await(task)
+        assert [%{id: "a", exit_code: 3}] = error.failures
+        assert failed.id == "a"
+        assert finished.id == "b"
+        assert finished.exit_code == 0
       end)
     end
 
     test "announces overlapping starts before earlier-stage completions" do
-      with_stamp_dir(fn dir ->
-        stages = [
-          %{
-            commands: [
-              stamped_command("a", dir, "a1", "0"),
-              stamped_command("b", dir, "b1", "1")
-            ],
-            max_concurrency: 2
-          },
-          %{commands: [stamped_command("a", dir, "a2", "0")], max_concurrency: 2}
-        ]
+      Gate.with_gate(fn gate ->
+        task = Gate.run(gate, fn -> Blitz.run_stages(overlapping_stages()) end)
+        complete_overlap(gate)
+        assert {:ok, _results} = Gate.await(task)
 
-        output = capture_io(fn -> assert {:ok, _results} = Blitz.run_stages(stages) end)
-
+        output = Gate.output(gate)
         starts = :binary.matches(output, "==> ")
         {first_completion, _length} = :binary.match(output, "<== ")
-        {stage2_start, _length} = :binary.match(output, "a2.start")
+        {stage2_start, _length} = :binary.match(output, " a2\n")
         {b1_completion, _length} = :binary.match(output, "<== b:")
 
         assert length(starts) == 3
@@ -329,90 +305,112 @@ defmodule BlitzTest do
     end
 
     test "run_stages! returns per-stage results on success and raises on failure" do
-      with_stamp_dir(fn dir ->
-        stages = [%{commands: [stamped_command("a", dir, "a1", "0")], max_concurrency: 1}]
+      stages = [%{commands: [Gate.command("a", "a1")], max_concurrency: 1}]
 
-        capture_io(fn ->
-          assert [[%Blitz.Result{id: "a", exit_code: 0}]] = Blitz.run_stages!(stages)
-        end)
-
-        failing = [
-          %{commands: [stamped_command("a", dir, "a2", "0", exit_code: 7)], max_concurrency: 1}
-        ]
-
-        error =
-          assert_raise Error, fn ->
-            capture_io(fn -> Blitz.run_stages!(failing) end)
-          end
-
-        assert Exception.message(error) =~ "exit: 7"
+      capture_io(fn ->
+        assert [[%Result{id: "a", exit_code: 0}]] = Blitz.run_stages!(stages)
       end)
+
+      failing = [%{commands: [Gate.command("a", "a2", 7)], max_concurrency: 1}]
+
+      error =
+        assert_raise Error, fn ->
+          capture_io(fn -> Blitz.run_stages!(failing) end)
+        end
+
+      assert Exception.message(error) =~ "exit: 7"
     end
   end
 
-  defp stamped_command(id, dir, name, sleep_seconds, opts \\ []) do
-    exit_code = Keyword.get(opts, :exit_code, 0)
-
-    script =
-      "date +%s%N > #{dir}/#{name}.start; sleep #{sleep_seconds}; " <>
-        "date +%s%N > #{dir}/#{name}.end; exit #{exit_code}"
-
-    Blitz.command(id: id, command: System.find_executable("bash"), args: ["-c", script])
+  defp overlapping_stages(first_cap \\ 2, second_cap \\ 2) do
+    [
+      %{
+        commands: [Gate.command("a", "a1"), Gate.command("b", "b1")],
+        max_concurrency: first_cap
+      },
+      %{commands: [Gate.command("a", "a2")], max_concurrency: second_cap}
+    ]
   end
 
-  defp stamp(dir, name, kind) do
-    dir
-    |> Path.join("#{name}.#{kind}")
-    |> File.read!()
-    |> String.trim()
-    |> String.to_integer()
+  defp complete_overlap(gate) do
+    %{"a1" => a1, "b1" => b1} = Gate.starts(gate, ["a1", "b1"])
+    Gate.release(a1)
+    Gate.completion(gate, "a")
+    %{"a2" => a2} = Gate.starts(gate, ["a2"])
+    Gate.release(a2)
+    Gate.completion(gate, "a")
+    Gate.release(b1)
   end
 
-  defp intervals_overlap?({left_start, left_end}, {right_start, right_end}) do
-    left_start < right_end and right_start < left_end
-  end
-
-  defp with_stamp_dir(fun) do
-    dir =
-      System.tmp_dir!()
-      |> Path.join("blitz_stages_#{System.unique_integer([:positive])}")
-
-    File.rm_rf!(dir)
-    File.mkdir_p!(dir)
-
-    try do
-      fun.(dir)
-    after
-      File.rm_rf!(dir)
-    end
-  end
-
+  @tag :scheduler_regression
   test "reports timed out workers distinctly from command exits" do
-    bash = System.find_executable("bash")
-    # Allow time for process startup and output delivery on slower hosts.
-    timeout = 1_000
+    Gate.with_gate(fn gate ->
+      command = Gate.command("blocked", "blocked")
+      timeout = 50
 
-    command =
-      Blitz.command(
-        id: "sleepy",
-        command: bash,
-        args: ["-c", "echo starting; exec sleep 3"]
-      )
-
-    capture_io(fn ->
-      assert {:error, %Error{} = error} = Blitz.run([command], announce?: false, timeout: timeout)
+      # Do not release the launch gate. The worker cannot finish, whether
+      # the deadline expires before or after it reaches the IO boundary.
+      task = Gate.run(gate, fn -> Blitz.run([command], timeout: timeout) end)
+      assert {:error, %Error{} = error} = Gate.await(task)
       assert [failure] = error.failures
       assert failure.failure_kind == :timeout
       assert failure.exit_code == nil
       assert failure.duration_ms >= 0
-      assert failure.output_tail == ["starting"]
+      assert failure.output_tail == []
 
       message = Exception.message(error)
       assert message =~ "parallel command run failed:"
       assert message =~ "failure: timed out"
-      assert message =~ "cmd: #{bash}"
+      assert message =~ "cmd: sh"
       assert message =~ "reason: timeout after #{timeout}ms"
-      assert message =~ "starting"
     end)
+  end
+
+  @tag :scheduler_regression
+  test "reports staged worker timeouts without launching pending commands" do
+    Gate.with_gate(fn gate ->
+      stages = [
+        %{commands: [Gate.command("a", "a1")], max_concurrency: 1},
+        %{commands: [Gate.command("a", "a2")], max_concurrency: 1}
+      ]
+
+      # The first worker is held at launch until its real timeout fires.
+      task = Gate.run(gate, fn -> Blitz.run_stages(stages, timeout: 50) end)
+      assert {:error, %Error{} = error, [[result], []]} = Gate.await(task)
+      assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
+      assert result.output_tail == []
+      refute Gate.output(gate) =~ " a2\n"
+    end)
+  end
+
+  @tag :scheduler_regression
+  test "retains captured output after a worker is killed for a timeout" do
+    table = :ets.new(:timeout_tail, [:set, :public])
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        "blocked"
+        |> OutputBuffer.new(emit_output?: false, tail_store: table, tail_store_key: 0)
+        |> OutputBuffer.emit("starting\n")
+
+        send(parent, :tail_stored)
+
+        receive do
+          :release -> :ok
+        end
+      end)
+
+    # Establish that the tail was stored before killing the worker. No
+    # subprocess is required to produce output within a real-time deadline.
+    assert_receive :tail_stored, 30_000
+    assert Task.shutdown(task, :brutal_kill) == nil
+    refute Process.alive?(task.pid)
+    tail = OutputBuffer.tail_from_store(table, 0)
+    assert tail == ["starting"]
+
+    failure = Result.timeout(Gate.command("blocked", "blocked"), 0, tail, 50)
+    assert failure.output_tail == ["starting"]
+    assert Exception.message(Error.new([failure])) =~ "starting"
   end
 end

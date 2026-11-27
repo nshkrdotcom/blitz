@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output emitted by the child.
 - Respected explicit `--color` and `--no-color` flags in configured task args
   as well as extra args when deciding whether to inject `--color`.
+- Replaced sleep- and wall-clock-dependent concurrency tests with explicit
+  worker synchronization and separated timeout classification from captured
+  output retention.
 - Fixed impact fingerprints for workspace projects in sibling repositories.
   Project files are now discovered from each project's own Git worktree, so an
   external source edit changes that project's task state instead of being
