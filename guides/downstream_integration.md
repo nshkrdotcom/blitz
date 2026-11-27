@@ -15,7 +15,7 @@ end
 After the Blitz release is published, switch back to the Hex dependency:
 
 ```elixir
-{:blitz, "~> 0.4.3", runtime: false}
+{:blitz, "~> 0.4.2", runtime: false}
 ```
 
 ## Repo-Local `mix ci`

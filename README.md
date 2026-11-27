@@ -55,7 +55,7 @@ Default install:
 ```elixir
 def deps do
   [
-    {:blitz, "~> 0.4.3"}
+    {:blitz, "~> 0.4.2"}
   ]
 end
 ```
@@ -68,7 +68,7 @@ helpers:
 ```elixir
 def deps do
   [
-    {:blitz, "~> 0.4.3", runtime: false}
+    {:blitz, "~> 0.4.2", runtime: false}
   ]
 end
 ```
@@ -128,7 +128,7 @@ end
 
 defp deps do
   [
-    {:blitz, "~> 0.4.3", runtime: false}
+    {:blitz, "~> 0.4.2", runtime: false}
   ]
 end
 
@@ -267,7 +267,7 @@ and `--no-color` flags in the configured or extra task args take precedence.
 For tooling-root workspaces, the most common dependency shape is:
 
 ```elixir
-{:blitz, "~> 0.4.3", runtime: false}
+{:blitz, "~> 0.4.2", runtime: false}
 ```
 
 If that project also keeps a narrow Dialyzer PLT, add `:blitz` to
