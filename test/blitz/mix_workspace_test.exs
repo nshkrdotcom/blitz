@@ -122,11 +122,19 @@ defmodule Blitz.MixWorkspaceTest do
       assert env["MIX_DEPS_PATH"] == Path.join(project_root, "deps")
       assert env["MIX_BUILD_PATH"] == Path.join(project_root, "_build/test")
       refute Map.has_key?(env, "MIX_LOCKFILE")
-      assert env["HEX_HOME"] == Path.join(project_root, "_build/hex")
+      refute Map.has_key?(env, "HEX_HOME")
       assert env["HEX_API_KEY"] == nil
 
       assert env["PGDATABASE"] ==
                MixWorkspace.hashed_project_name("workspace_test", "apps/demo", max_bytes: 63)
+
+      isolated_hex =
+        workspace_config(root,
+          isolation: [hex_home: "_build/hex"]
+        )
+
+      hex_env = MixWorkspace.command_env(isolated_hex, "apps/demo", :test) |> Map.new()
+      assert hex_env["HEX_HOME"] == Path.join(project_root, "_build/hex")
     end)
   end
 

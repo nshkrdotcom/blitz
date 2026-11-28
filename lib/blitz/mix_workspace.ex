@@ -9,7 +9,7 @@ defmodule Blitz.MixWorkspace do
   @default_isolation %{
     deps_path: true,
     build_path: true,
-    hex_home: "_build/hex",
+    hex_home: nil,
     unset_env: ["HEX_API_KEY"]
   }
 

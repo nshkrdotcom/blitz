@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On hosts with GNU timeout and kill, supervise process groups and enforce
   deadlines without conflating a real exit code 124 with a timeout. Detached
   sessions and independently launched Blitz runs are not resource-contained.
+- Default `isolation.hex_home` to `nil` so trusted workspace runs share the
+  standard Hex cache instead of duplicating caches per project (opt-in
+  per-project `isolation.hex_home` remains supported, and `HEX_API_KEY` is still
+  cleared by default).
 - Refresh development dependencies (`dialyxir ~> 1.4.9`, `ex_doc ~> 0.40.5`).
 
 ### Removed
