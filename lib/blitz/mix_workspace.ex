@@ -9,7 +9,6 @@ defmodule Blitz.MixWorkspace do
   @default_isolation %{
     deps_path: true,
     build_path: true,
-    lockfile: true,
     hex_home: "_build/hex",
     unset_env: ["HEX_API_KEY"]
   }
@@ -201,8 +200,7 @@ defmodule Blitz.MixWorkspace do
     pairs = [
       {true, "MIX_ENV", mix_env},
       {isolation.deps_path, "MIX_DEPS_PATH", Path.join(project_root, "deps")},
-      {isolation.build_path, "MIX_BUILD_PATH", Path.join(project_root, "_build/#{mix_env}")},
-      {isolation.lockfile, "MIX_LOCKFILE", Path.join(project_root, "mix.lock")}
+      {isolation.build_path, "MIX_BUILD_PATH", Path.join(project_root, "_build/#{mix_env}")}
     ]
 
     env = for {enabled, key, value} <- pairs, enabled, do: {key, value}

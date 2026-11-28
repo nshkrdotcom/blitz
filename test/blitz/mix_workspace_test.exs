@@ -121,7 +121,7 @@ defmodule Blitz.MixWorkspaceTest do
 
       assert env["MIX_DEPS_PATH"] == Path.join(project_root, "deps")
       assert env["MIX_BUILD_PATH"] == Path.join(project_root, "_build/test")
-      assert env["MIX_LOCKFILE"] == Path.join(project_root, "mix.lock")
+      refute Map.has_key?(env, "MIX_LOCKFILE")
       assert env["HEX_HOME"] == Path.join(project_root, "_build/hex")
       assert env["HEX_API_KEY"] == nil
 
@@ -170,7 +170,7 @@ defmodule Blitz.MixWorkspaceTest do
       end
 
     assert error.message =~ "unknown isolation config key :deps_pathz"
-    assert error.message =~ "build_path, deps_path, hex_home, lockfile, unset_env"
+    assert error.message =~ "build_path, deps_path, hex_home, unset_env"
   end
 
   test "unknown task config keys are rejected" do

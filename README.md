@@ -107,8 +107,8 @@ blitz_workspace: [
 ```
 
 Run `mix blitz.workspace test`. Project specs can include sibling checkouts.
-Workspace planning isolates deps, build, lockfile and Hex paths, and clears
-`HEX_API_KEY` by default. Task `env` accepts a function of the project/task
+Workspace planning isolates deps, build and Hex paths, sets `MIX_ENV`
+explicitly, and clears `HEX_API_KEY` by default. Task `env` accepts a function of the project/task
 context or an MFA for explicit additional environment values. Task names are
 atoms in configuration. The scheduler never chooses dependency sources.
 

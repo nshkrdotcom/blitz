@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Remove the ineffective `isolation.lockfile` / `MIX_LOCKFILE` toggle (standard
+  Mix reads `:lockfile` from `mix.exs`, not `MIX_LOCKFILE`).
 - Remove Blitz.run_stages/2, Blitz.run_stages!/2, `max_concurrency`, stage
   worker caps, `parallelism` workspace configuration, machine-class multipliers,
   and workspace-specific `-j`/`--max-concurrency` parsing. No legacy adapters.
