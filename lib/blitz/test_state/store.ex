@@ -307,12 +307,10 @@ defmodule Blitz.TestState.Store do
     do: raise(ArgumentError, "Blitz store writes require Store.with_lease/2")
 
   defp finish!(store) do
-    try do
-      request!(store, :finish)
-    after
-      if Process.alive?(store.lease), do: GenServer.stop(store.lease, :normal, :infinity)
-      release!(store, store.token)
-    end
+    request!(store, :finish)
+  after
+    if Process.alive?(store.lease), do: GenServer.stop(store.lease, :normal, :infinity)
+    release!(store, store.token)
   end
 
   defp acquire!(store, token, timeout) do

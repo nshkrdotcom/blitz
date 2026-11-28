@@ -1,11 +1,20 @@
 defmodule Blitz.TestState.Json do
   @moduledoc false
 
+  @type metadata :: atom() | binary() | list() | number() | tuple() | map()
+  @type decode_error ::
+          :duplicate_json_key
+          | :invalid_json
+          | :trailing_data
+          | {:unexpected_end, non_neg_integer()}
+          | {:invalid_byte, non_neg_integer(), byte()}
+          | {:unexpected_sequence, non_neg_integer(), binary()}
+
   # This is a transport wrapper, never the canonical semantic hash encoding.
-  @spec encode!(term()) :: String.t()
+  @spec encode!(metadata()) :: String.t()
   def encode!(value), do: value |> normalize() |> JSON.encode!()
 
-  @spec decode(binary()) :: {:ok, term()} | {:error, term()}
+  @spec decode(binary()) :: {:ok, term()} | {:error, decode_error()}
   def decode(binary) when is_binary(binary) do
     decoders = [
       object_start: fn _acc -> %{} end,
@@ -37,7 +46,7 @@ defmodule Blitz.TestState.Json do
     end
   end
 
-  @spec normalize(term()) :: term()
+  @spec normalize(metadata()) :: term()
   def normalize(value) when is_nil(value) or is_boolean(value) or is_number(value), do: value
   def normalize(value) when is_binary(value), do: Blitz.OutputBuffer.safe_text(value)
   def normalize(value) when is_atom(value), do: Atom.to_string(value)

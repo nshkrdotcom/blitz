@@ -91,7 +91,7 @@ defmodule Blitz.ElasticCPUTest do
   end
 
   test "CPU full is optional and unused while memory and IO full are mandatory" do
-    assert {:ok, %{cpu_some: 0.0}} = ElasticCPU.interval(sample(0), sample(1000))
+    assert {:ok, %{cpu_some: +0.0}} = ElasticCPU.interval(sample(0), sample(1000))
     assert Resources.psi("some avg10=0.00 total=9\n", false) == %{some: 9, full: nil}
     assert Resources.psi("some avg10=0.00 total=9\n") == nil
     assert Resources.psi("some total=9\nfull total=2\n") == %{some: 9, full: 2}

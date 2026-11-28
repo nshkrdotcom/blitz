@@ -55,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Treat failed Git/dependency/file inspection and corrupt evidence as unknown,
   not empty state or a passed result; preserve latest failed outcomes.
 - Recheck missing dependency checkouts, deduplicate equivalent preflights,
-  and reevaluate downstream work after mutations.
+  and reevaluate downstream work after mutations. Preserve unrelated passes
+  when a standard fetch has known owned lock and checkout paths.
 - Encode ANSI/control-character output as valid JSON, validate record
   identity structurally and publish exact-state indexes atomically with
   deterministic persisted publication ordering and audit history preservation.

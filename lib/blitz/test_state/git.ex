@@ -3,7 +3,15 @@ defmodule Blitz.TestState.Git do
 
   alias Blitz.TestState.Probe
 
-  @spec metadata(String.t(), keyword()) :: map()
+  @spec metadata(String.t(), keyword()) :: %{
+          optional(:root) => String.t(),
+          repo?: boolean() | nil,
+          commit: String.t() | nil,
+          tree: String.t() | nil,
+          dirty?: boolean() | nil,
+          status: :ok | :unknown,
+          reason: term()
+        }
   def metadata(root, opts \\ []) do
     case discovery(root, opts) do
       {:ok, :nonrepo} ->
@@ -205,44 +213,44 @@ defmodule Blitz.TestState.Git do
   defp reject_gitlinks(root, opts) do
     with {:ok, bytes} <- run(root, ["ls-files", "--stage", "-z", "--", "."], opts),
          :ok <- terminated_index(bytes) do
-      records = :binary.split(bytes, <<0>>, [:global])
-
-      Enum.reduce_while(records, :ok, fn
-        "", :ok ->
-          {:cont, :ok}
-
-        record, :ok ->
-          case :binary.split(record, <<9>>) do
-            [header, path] ->
-              case String.split(header, " ") do
-                [mode, object, stage]
-                when mode in ["100644", "100755", "120000", "160000"] and
-                       stage in ["0", "1", "2", "3"] ->
-                  cond do
-                    not Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, object) or
-                        not safe_relative?(path) ->
-                      {:halt, {:unknown, :malformed_git_index}}
-
-                    stage != "0" ->
-                      {:halt, {:unknown, :unmerged_git_index}}
-
-                    mode == "160000" and not declared_gitlink?(root, path, opts) ->
-                      {:halt, {:unknown, :undeclared_gitlink}}
-
-                    true ->
-                      {:cont, :ok}
-                  end
-
-                _other ->
-                  {:halt, {:unknown, :malformed_git_index}}
-              end
-
-            _other ->
-              {:halt, {:unknown, :malformed_git_index}}
-          end
-      end)
+      validate_index_records(bytes, root, opts)
     end
   end
+
+  defp validate_index_records(bytes, root, opts) do
+    bytes
+    |> :binary.split(<<0>>, [:global])
+    |> Enum.reduce_while(:ok, fn record, :ok ->
+      case validate_gitlink(record, root, opts) do
+        :ok -> {:cont, :ok}
+        {:unknown, _reason} = unknown -> {:halt, unknown}
+      end
+    end)
+  end
+
+  defp validate_gitlink("", _root, _opts), do: :ok
+
+  defp validate_gitlink(record, root, opts) do
+    with [header, path] <- :binary.split(record, <<9>>),
+         [mode, object, stage] <- String.split(header, " "),
+         true <- mode in ["100644", "100755", "120000", "160000"],
+         true <- stage in ["0", "1", "2", "3"],
+         true <- Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, object),
+         true <- safe_relative?(path) do
+      validate_gitlink_mode(mode, stage, root, path, opts)
+    else
+      _other -> {:unknown, :malformed_git_index}
+    end
+  end
+
+  defp validate_gitlink_mode(_mode, stage, _root, _path, _opts) when stage != "0",
+    do: {:unknown, :unmerged_git_index}
+
+  defp validate_gitlink_mode("160000", "0", root, path, opts) do
+    if declared_gitlink?(root, path, opts), do: :ok, else: {:unknown, :undeclared_gitlink}
+  end
+
+  defp validate_gitlink_mode(_mode, "0", _root, _path, _opts), do: :ok
 
   defp terminated_index(""), do: :ok
 

@@ -42,6 +42,13 @@ defmodule Blitz.ElasticCPU do
       now - sample.observed_at > @freshness ->
         reset(state, :stale, now)
 
+      true ->
+        observe_valid(state, sample, now)
+    end
+  end
+
+  defp observe_valid(state, sample, now) do
+    cond do
       is_nil(state.sample) ->
         baseline(state, sample, now)
 
@@ -67,11 +74,7 @@ defmodule Blitz.ElasticCPU do
   defp confirm(state, sample, now) do
     case interval(state.sample, sample) do
       {:ok, utilization} ->
-        healthy? =
-          utilization.busy < 0.70 and utilization.cpu_some <= 0.05 and
-            utilization.memory_some <= 0.01 and utilization.io_some <= 0.05 and
-            utilization.memory_full == 0 and utilization.io_full == 0 and
-            utilization.events == 0 and utilization.throttling == 0
+        healthy? = healthy?(utilization)
 
         %{
           state
@@ -87,12 +90,23 @@ defmodule Blitz.ElasticCPU do
     end
   end
 
+  defp healthy?(utilization) do
+    utilization.busy < 0.70 and utilization.cpu_some <= 0.05 and
+      utilization.memory_some <= 0.01 and utilization.io_some <= 0.05 and
+      utilization.memory_full == 0 and utilization.io_full == 0 and
+      utilization.events == 0 and utilization.throttling == 0
+  end
+
   def eligible?(state, budget, weight, demand, now, memory_ok?, adverse?, active) do
     is_nil(budget.explicit_cpu_millicpus) and memory_ok? and not adverse? and active > 0 and
       demand > max(0, budget.cpu_millicpus - weight) and
-      weight + demand <= envelope(budget.cpu_millicpus) and state.confirmations >= 2 and
-      not is_nil(state.sample) and state.sample.observed_at <= now and
-      now - state.sample.observed_at <= @freshness and
+      weight + demand <= envelope(budget.cpu_millicpus) and
+      confirmed?(state, budget, now)
+  end
+
+  defp confirmed?(state, budget, now) do
+    state.confirmations >= 2 and not is_nil(state.sample) and
+      state.sample.observed_at <= now and now - state.sample.observed_at <= @freshness and
       state.sample.capacity_millicpus ==
         Map.get(budget, :detected_cpu_millicpus, budget.cpu_millicpus) and
       state.sample.observed_at >= (state.last_launch || state.sample.observed_at)
@@ -217,12 +231,14 @@ defmodule Blitz.ElasticCPU do
          throttling: throttling
        }) do
     is_integer(at) and not is_nil(scope) and is_integer(capacity) and capacity > 0 and
-      valid_cpu?(kind, cpu) and valid_psi?(cpu_psi, false) and
-      valid_psi?(memory_psi, true) and valid_psi?(io_psi, true) and
+      valid_cpu?(kind, cpu) and valid_pressure?(cpu_psi, memory_psi, io_psi) and
       valid_counters?(events) and valid_counters?(throttling)
   end
 
   defp valid_sample?(_sample), do: false
+
+  defp valid_pressure?(cpu, memory, io),
+    do: valid_psi?(cpu, false) and valid_psi?(memory, true) and valid_psi?(io, true)
 
   defp valid_cpu?(:host, %{total: total, busy: busy}),
     do: is_integer(total) and is_integer(busy) and total >= 0 and busy >= 0 and busy <= total

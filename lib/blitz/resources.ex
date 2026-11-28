@@ -182,25 +182,24 @@ defmodule Blitz.Resources do
   defp missing_cpu_constraint?(budget, probe) do
     Enum.any?(budget.quota_entries, fn
       {dir, quota} when is_integer(quota) ->
-        case Enum.find(budget.groups, fn {_kind, _controllers, path} -> path == dir end) do
-          {"cgroup2", _, _} ->
-            not valid_cpu_max?(read_text(probe, Path.join(dir, "cpu.max")))
-
-          {"cgroup", _, _} ->
-            amount = integer(read_text(probe, Path.join(dir, "cpu.cfs_quota_us")))
-            period = integer(read_text(probe, Path.join(dir, "cpu.cfs_period_us")))
-
-            not ((amount == -1 or (is_integer(amount) and amount > 0)) and
-                   is_integer(period) and period > 0)
-
-          _ ->
-            true
-        end
+        group = Enum.find(budget.groups, fn {_kind, _controllers, path} -> path == dir end)
+        not valid_cpu_constraint?(group, probe)
 
       _ ->
         false
     end)
   end
+
+  defp valid_cpu_constraint?({"cgroup2", _, dir}, probe),
+    do: valid_cpu_max?(read_text(probe, Path.join(dir, "cpu.max")))
+
+  defp valid_cpu_constraint?({"cgroup", _, dir}, probe) do
+    amount = integer(read_text(probe, Path.join(dir, "cpu.cfs_quota_us")))
+    period = integer(read_text(probe, Path.join(dir, "cpu.cfs_period_us")))
+    (amount == -1 or (is_integer(amount) and amount > 0)) and is_integer(period) and period > 0
+  end
+
+  defp valid_cpu_constraint?(_group, _probe), do: false
 
   defp valid_cpu_max?(text) do
     case String.split(text) do
@@ -251,10 +250,17 @@ defmodule Blitz.Resources do
       groups: groups
     }
 
+    case resource_scope_status(budget, groups, constraints, quota_entries, affinity) do
+      :ok -> sample_headroom(base, budget, constraints, physical, opts)
+      reason -> Map.merge(base, %{status: :unknown, reason: reason, required?: true})
+    end
+  end
+
+  defp resource_scope_status(budget, groups, constraints, quota_entries, affinity) do
     changed_cpu? = quota_entries != budget.quota_entries or affinity != budget.affinity
 
     missing_cpu? =
-      (budget.affinity != [] and affinity == []) or missing_cpu_constraint?(budget, probe)
+      lost_affinity?(budget.affinity, affinity) or missing_cpu_constraint?(budget, budget.probe)
 
     missing_constraint? =
       Enum.any?(budget.memory_constraints, fn
@@ -267,47 +273,50 @@ defmodule Blitz.Resources do
 
     cond do
       missing_cpu? ->
-        Map.merge(base, %{
-          status: :unknown,
-          reason: :required_cpu_constraint_missing,
-          required?: true
-        })
+        :required_cpu_constraint_missing
 
       missing_constraint? ->
-        Map.merge(base, %{status: :unknown, reason: :required_constraint_missing, required?: true})
+        :required_constraint_missing
 
       groups != budget.groups or changed_cpu? ->
-        Map.merge(base, %{status: :unknown, reason: :resource_scope_changed, required?: true})
+        :resource_scope_changed
 
       true ->
-        available = available_bytes(budget, constraints)
-        at = probe.now.()
-        base = %{base | observed_at: at, id: {scope, at, make_ref()}}
+        :ok
+    end
+  end
 
-        pressure =
-          if budget.linux?,
-            do: memory_pressure(groups, probe, at, Keyword.get(opts, :pressure?, false), budget)
+  defp lost_affinity?(previous, current), do: previous != [] and current == []
 
-        case available do
-          {:ok, bytes} ->
-            bytes = minimum([bytes, physical])
+  defp sample_headroom(base, budget, constraints, physical, opts) do
+    probe = budget.probe
+    available = available_bytes(budget, constraints)
+    at = probe.now.()
+    base = %{base | observed_at: at, id: {base.scope, at, make_ref()}}
 
-            Map.merge(base, %{
-              status: :ok,
-              headroom_mib: reserve(bytes),
-              raw_available_bytes: bytes,
-              memory_pressure: pressure,
-              required?: false
-            })
+    pressure =
+      if budget.linux?,
+        do: memory_pressure(base.groups, probe, at, Keyword.get(opts, :pressure?, false), budget)
 
-          {:unknown, reason, required?} ->
-            Map.merge(base, %{
-              status: :unknown,
-              reason: reason,
-              required?: required?,
-              memory_pressure: pressure
-            })
-        end
+    case available do
+      {:ok, bytes} ->
+        bytes = minimum([bytes, physical])
+
+        Map.merge(base, %{
+          status: :ok,
+          headroom_mib: reserve(bytes),
+          raw_available_bytes: bytes,
+          memory_pressure: pressure,
+          required?: false
+        })
+
+      {:unknown, reason, required?} ->
+        Map.merge(base, %{
+          status: :unknown,
+          reason: reason,
+          required?: required?,
+          memory_pressure: pressure
+        })
     end
   end
 
@@ -316,17 +325,15 @@ defmodule Blitz.Resources do
     observed = Enum.map(constraints, &constraint_headroom(&1, probe))
     unknown = Enum.find(observed, &match?({:unknown, _}, &1))
 
-    cond do
-      unknown ->
-        {:unknown, elem(unknown, 1), true}
+    if unknown do
+      {:unknown, elem(unknown, 1), true}
+    else
+      values = for {:ok, bytes} <- observed, do: bytes
 
-      true ->
-        values = for {:ok, bytes} <- observed, do: bytes
-
-        case minimum([host | values]) do
-          nil -> {:unknown, :memory_unavailable, false}
-          bytes -> {:ok, bytes}
-        end
+      case minimum([host | values]) do
+        nil -> {:unknown, :memory_unavailable, false}
+        bytes -> {:ok, bytes}
+      end
     end
   end
 
@@ -464,7 +471,9 @@ defmodule Blitz.Resources do
          [_ | _] = pages <-
            Regex.scan(
              ~r/^Pages (?:free|inactive|speculative):\s+(\d+)\./m,
-             text, capture: :all_but_first) do
+             text,
+             capture: :all_but_first
+           ) do
       Enum.sum(Enum.map(pages, fn [value] -> String.to_integer(value) end)) *
         String.to_integer(size)
     else
@@ -600,23 +609,17 @@ defmodule Blitz.Resources do
   def counters(text) do
     text
     |> String.split("\n", trim: true)
-    |> Enum.reduce_while(%{}, fn line, acc ->
-      case String.split(line) do
-        [key, value] ->
-          case integer(value) do
-            value when is_integer(value) and value >= 0 ->
-              if Map.has_key?(acc, key),
-                do: {:halt, %{}},
-                else: {:cont, Map.put(acc, key, value)}
+    |> Enum.reduce_while(%{}, &parse_counter/2)
+  end
 
-            _ ->
-              {:halt, %{}}
-          end
-
-        _ ->
-          {:halt, %{}}
-      end
-    end)
+  defp parse_counter(line, acc) do
+    with [key, value] <- String.split(line),
+         number when is_integer(number) and number >= 0 <- integer(value),
+         false <- Map.has_key?(acc, key) do
+      {:cont, Map.put(acc, key, number)}
+    else
+      _ -> {:halt, %{}}
+    end
   end
 
   @doc false
@@ -626,32 +629,29 @@ defmodule Blitz.Resources do
     parsed =
       text
       |> String.split("\n", trim: true)
-      |> Enum.reduce_while(%{}, fn line, acc ->
-        case String.split(line) do
-          [kind | values] ->
-            if kind in required do
-              total =
-                case Enum.filter(values, &String.starts_with?(&1, "total=")) do
-                  [value] -> integer(String.replace_prefix(value, "total=", ""))
-                  _ -> nil
-                end
-
-              if is_integer(total) and total >= 0 and not Map.has_key?(acc, kind),
-                do: {:cont, Map.put(acc, kind, total)},
-                else: {:halt, nil}
-            else
-              {:cont, acc}
-            end
-
-          _ ->
-            {:cont, acc}
-        end
-      end)
+      |> Enum.reduce_while(%{}, fn line, acc -> parse_psi(String.split(line), required, acc) end)
 
     if is_map(parsed) and Enum.all?(required, &Map.has_key?(parsed, &1)),
       do: %{some: parsed["some"], full: parsed["full"]},
       else: nil
   end
+
+  defp parse_psi([kind | values], required, acc) do
+    if kind in required do
+      with [total] <- Enum.filter(values, &String.starts_with?(&1, "total=")),
+           number when is_integer(number) and number >= 0 <-
+             integer(String.replace_prefix(total, "total=", "")),
+           false <- Map.has_key?(acc, kind) do
+        {:cont, Map.put(acc, kind, number)}
+      else
+        _ -> {:halt, nil}
+      end
+    else
+      {:cont, acc}
+    end
+  end
+
+  defp parse_psi([], _required, acc), do: {:cont, acc}
 
   defp memory_pressure(groups, probe, at, psi?, budget) do
     v2 = for {"cgroup2", _, dir} <- groups, do: dir

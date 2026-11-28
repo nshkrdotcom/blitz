@@ -2,6 +2,8 @@
 # reaches the caller as executable code or Erlang terms. Do not add environment
 # reads, task invocation, application startup, or lock evaluation here.
 defmodule BlitzIsolatedInspector do
+  alias Mix.Dep.Converger
+
   @schema "blitz-mix-inspection-v2"
   @limit 8 * 1024 * 1024
 
@@ -144,22 +146,7 @@ defmodule BlitzIsolatedInspector do
       {:ok, %{type: :regular, size: size}} when size <= @limit ->
         bytes = File.read!(lockfile)
 
-        ast =
-          case Code.string_to_quoted(bytes, file: lockfile) do
-            {:ok, ast} -> ast
-            _other -> fail("malformed_lock")
-          end
-
-        value = literal(ast)
-        unless is_map(value), do: fail("lock_not_map")
-
-        lock =
-          Enum.reduce(value, %{}, fn {key, entry}, acc ->
-            key = lock_key(key)
-            if Map.has_key?(acc, key), do: fail("ambiguous_lock_key")
-            validate_lock_entry(entry)
-            Map.put(acc, key, entry)
-          end)
+        lock = parse_lock(bytes, lockfile)
 
         {lock,
          %{
@@ -175,6 +162,24 @@ defmodule BlitzIsolatedInspector do
         fail("unreadable_lock")
     end
   end
+
+  defp parse_lock(bytes, lockfile) do
+    case Code.string_to_quoted(bytes, file: lockfile, emit_warnings: false) do
+      {:ok, ast} -> normalize_lock(literal(ast))
+      _error -> fail("malformed_lock")
+    end
+  end
+
+  defp normalize_lock(value) when is_map(value) do
+    Enum.reduce(value, %{}, fn {key, entry}, acc ->
+      key = lock_key(key)
+      if Map.has_key?(acc, key), do: fail("ambiguous_lock_key")
+      validate_lock_entry(entry)
+      Map.put(acc, key, entry)
+    end)
+  end
+
+  defp normalize_lock(_value), do: fail("lock_not_map")
 
   # Extract literal AST rather than evaluating it. Calls, aliases, interpolated
   # binaries, structs, comprehensions and map updates cannot reach a value.
@@ -199,7 +204,9 @@ defmodule BlitzIsolatedInspector do
   defp literal(value) when is_list(value), do: Enum.map(value, &literal/1)
 
   defp literal(value)
-       when is_atom(value) or is_binary(value) or is_integer(value) or is_float(value), do: value
+       when is_atom(value) or is_binary(value) or is_number(value) do
+    value
+  end
 
   defp literal(_value), do: fail("nonliteral_lock")
 
@@ -214,24 +221,30 @@ defmodule BlitzIsolatedInspector do
     :ok
   end
 
-  defp validate_lock_entry(entry) when is_tuple(entry) and tuple_size(entry) in [7, 8] do
-    case Tuple.to_list(entry) do
-      [:hex, package, version, checksum, managers, deps, repository | rest]
-      when (is_atom(package) or is_binary(package)) and is_binary(version) and
-             (is_binary(checksum) or is_nil(checksum)) and is_list(managers) and
-             is_list(deps) and is_binary(repository) ->
-        unless Enum.all?(managers, &is_atom/1), do: fail("invalid_hex_lock")
-        unless Enum.all?(rest, &(is_nil(&1) or is_binary(&1))), do: fail("invalid_hex_lock")
-        Enum.each(deps, &normalize_dep/1)
-        typed(entry)
-        :ok
-
-      _other ->
-        fail("invalid_hex_lock")
-    end
-  end
+  defp validate_lock_entry(entry) when is_tuple(entry) and tuple_size(entry) in [7, 8],
+    do: validate_hex_entry(Tuple.to_list(entry), entry)
 
   defp validate_lock_entry(_entry), do: fail("unexpected_lock_entry")
+
+  defp validate_hex_entry(
+         [:hex, package, version, checksum, managers, deps, repository | rest],
+         entry
+       )
+       when (is_atom(package) or is_binary(package)) and is_binary(version) and
+              (is_binary(checksum) or is_nil(checksum)) and is_list(managers) and
+              is_list(deps) and is_binary(repository) do
+    validate_hex_fields!(managers, deps, rest)
+    typed(entry)
+    :ok
+  end
+
+  defp validate_hex_entry(_values, _entry), do: fail("invalid_hex_lock")
+
+  defp validate_hex_fields!(managers, deps, rest) do
+    unless Enum.all?(managers, &is_atom/1), do: fail("invalid_hex_lock")
+    unless Enum.all?(rest, &(is_nil(&1) or is_binary(&1))), do: fail("invalid_hex_lock")
+    Enum.each(deps, &normalize_dep/1)
+  end
 
   defp declarations(deps, root, lock) when is_list(deps) do
     Enum.map(deps, fn dep ->
@@ -469,20 +482,8 @@ defmodule BlitzIsolatedInspector do
 
         child_configs = Enum.map(subdirectories, &Path.join(&1, ".formatter.exs"))
 
-        Enum.reduce(child_configs, {inputs ++ child_configs, [filename], seen}, fn pattern,
-                                                                                   {patterns,
-                                                                                    configs,
-                                                                                    visited} ->
-          Enum.reduce(
-            Path.wildcard(pattern, match_dot: true),
-            {patterns, configs, visited},
-            fn child, {nested_patterns, nested_configs, nested_seen} ->
-              {next_patterns, next_configs, next_seen} =
-                formatter_file(child, root, paths, nested_seen)
-
-              {nested_patterns ++ next_patterns, nested_configs ++ next_configs, next_seen}
-            end
-          )
+        Enum.reduce(child_configs, {inputs ++ child_configs, [filename], seen}, fn pattern, acc ->
+          formatter_children(pattern, acc, root, paths)
         end)
 
       _other ->
@@ -490,49 +491,59 @@ defmodule BlitzIsolatedInspector do
     end
   end
 
-  defp credo_inputs(root, paths) do
-    try do
-      case configuration_file(Path.join(root, ".credo.exs")) do
-        :missing ->
-          {[], []}
-
-        %{configs: configurations} = configuration_root when is_list(configurations) ->
-          required =
-            selection_patterns(Map.get(configuration_root, :requires, []), root, root, paths)
-
-          patterns =
-            Enum.flat_map(configurations, fn
-              configuration when is_map(configuration) ->
-                files = Map.get(configuration, :files, %{})
-                unless is_map(files), do: fail("unsupported_credo_inputs")
-                included = Map.get(files, :included, ["lib/", "src/", "test/"])
-
-                included =
-                  Enum.map(included, fn value ->
-                    if is_binary(value) and
-                         (String.ends_with?(value, "/") or File.dir?(Path.expand(value, root))),
-                       do: Path.join(value, "**/*"),
-                       else: value
-                  end)
-
-                selection_patterns(included, root, root, paths) ++
-                  selection_patterns(Map.get(configuration, :requires, []), root, root, paths)
-
-              _other ->
-                fail("unsupported_credo_configuration")
-            end)
-
-          {Enum.uniq(required ++ patterns), []}
-
-        _other ->
-          fail("unsupported_credo_configuration")
-      end
-    rescue
-      _error -> {[], ["credo"]}
-    catch
-      :throw, {:unknown, _reason} -> {[], ["credo"]}
-    end
+  defp formatter_children(pattern, acc, root, paths) do
+    Enum.reduce(Path.wildcard(pattern, match_dot: true), acc, fn child,
+                                                                 {patterns, configs, seen} ->
+      {next_patterns, next_configs, seen} = formatter_file(child, root, paths, seen)
+      {patterns ++ next_patterns, configs ++ next_configs, seen}
+    end)
   end
+
+  defp credo_inputs(root, paths) do
+    case configuration_file(Path.join(root, ".credo.exs")) do
+      :missing ->
+        {[], []}
+
+      %{configs: configurations} = configuration_root when is_list(configurations) ->
+        required =
+          selection_patterns(Map.get(configuration_root, :requires, []), root, root, paths)
+
+        patterns = Enum.flat_map(configurations, &credo_configuration_patterns(&1, root, paths))
+
+        {Enum.uniq(required ++ patterns), []}
+
+      _other ->
+        fail("unsupported_credo_configuration")
+    end
+  rescue
+    _error -> {[], ["credo"]}
+  catch
+    :throw, {:unknown, _reason} -> {[], ["credo"]}
+  end
+
+  defp credo_configuration_patterns(configuration, root, paths) when is_map(configuration) do
+    files = Map.get(configuration, :files, %{})
+    unless is_map(files), do: fail("unsupported_credo_inputs")
+
+    included =
+      files
+      |> Map.get(:included, ["lib/", "src/", "test/"])
+      |> Enum.map(&credo_input_pattern(&1, root))
+
+    selection_patterns(included, root, root, paths) ++
+      selection_patterns(Map.get(configuration, :requires, []), root, root, paths)
+  end
+
+  defp credo_configuration_patterns(_configuration, _root, _paths),
+    do: fail("unsupported_credo_configuration")
+
+  defp credo_input_pattern(value, root) when is_binary(value) do
+    if String.ends_with?(value, "/") or File.dir?(Path.expand(value, root)),
+      do: Path.join(value, "**/*"),
+      else: value
+  end
+
+  defp credo_input_pattern(value, _root), do: value
 
   defp configuration_file(filename) do
     case File.stat(filename) do
@@ -588,7 +599,9 @@ defmodule BlitzIsolatedInspector do
     do: Enum.map(value, &configuration_literal/1)
 
   defp configuration_literal(value)
-       when is_atom(value) or is_binary(value) or is_integer(value) or is_float(value), do: value
+       when is_atom(value) or is_binary(value) or is_number(value) do
+    value
+  end
 
   defp configuration_literal(_value), do: fail("dynamic_task_configuration")
 
@@ -607,9 +620,7 @@ defmodule BlitzIsolatedInspector do
 
       unless owned_selection?(prefix, root, paths), do: fail("external_task_input_pattern")
 
-      Enum.each(Path.wildcard(absolute, match_dot: true), fn selected ->
-        unless owned_selection?(selected, root, paths), do: fail("external_task_input_pattern")
-      end)
+      ensure_selected_paths!(absolute, root, paths)
 
       absolute
     end)
@@ -617,6 +628,12 @@ defmodule BlitzIsolatedInspector do
 
   defp selection_patterns(_values, _directory, _root, _paths),
     do: fail("unsupported_task_input_patterns")
+
+  defp ensure_selected_paths!(pattern, root, paths) do
+    Enum.each(Path.wildcard(pattern, match_dot: true), fn selected ->
+      unless owned_selection?(selected, root, paths), do: fail("external_task_input_pattern")
+    end)
+  end
 
   defp owned_selection?(selected, root, paths) do
     within?(selected, root) and
@@ -653,26 +670,24 @@ defmodule BlitzIsolatedInspector do
   defp within?(selected, root), do: selected == root or String.starts_with?(selected, root <> "/")
 
   defp materialization(declarations, lock, paths, request) do
-    try do
-      env = if request["acquisition"], do: request["only"], else: Atom.to_string(Mix.env())
-      target = Atom.to_string(Mix.target())
-      applicable = Enum.filter(declarations, &applicable?(&1, env, target))
+    env = if request["acquisition"], do: request["only"], else: Atom.to_string(Mix.env())
+    target = Atom.to_string(Mix.target())
+    applicable = Enum.filter(declarations, &applicable?(&1, env, target))
 
-      {required, path_dependencies} =
-        resolved_materialization(applicable, lock, paths, env, target, request)
+    {required, path_dependencies} =
+      resolved_materialization(applicable, lock, paths, env, target, request)
 
-      %{
-        "status" => "ok",
-        "required" => required,
-        "path_dependencies" => path_dependencies,
-        "env" => env,
-        "target" => target
-      }
-    rescue
-      _error -> %{"status" => "unknown", "reason" => "dependency_resolution_failed"}
-    catch
-      :throw, {:unknown, reason} -> %{"status" => "unknown", "reason" => reason}
-    end
+    %{
+      "status" => "ok",
+      "required" => required,
+      "path_dependencies" => path_dependencies,
+      "env" => env,
+      "target" => target
+    }
+  rescue
+    _error -> %{"status" => "unknown", "reason" => "dependency_resolution_failed"}
+  catch
+    :throw, {:unknown, reason} -> %{"status" => "unknown", "reason" => reason}
   end
 
   defp resolved_materialization([], _lock, _paths, _env, _target, _request), do: {[], []}
@@ -685,18 +700,8 @@ defmodule BlitzIsolatedInspector do
     loaded_by_app = Map.new(loaded, &{Atom.to_string(Map.fetch!(&1, :app)), &1})
     roots = Map.new(applicable, &{&1["app"], &1})
 
-    {required, _seen} =
-      collect_required(
-        applicable,
-        roots,
-        loaded_by_app,
-        lock,
-        paths,
-        env,
-        target,
-        %{},
-        MapSet.new()
-      )
+    resolution = %{roots: roots, loaded: loaded_by_app, lock: lock, paths: paths, target: target}
+    {required, _seen} = collect_required(applicable, resolution, env, %{}, MapSet.new())
 
     required = required |> Map.values() |> Enum.sort_by(& &1["app"])
 
@@ -723,11 +728,6 @@ defmodule BlitzIsolatedInspector do
   end
 
   defp load_dependencies(env, target, lock, paths, request) do
-    Code.ensure_loaded!(Mix.Dep)
-
-    unless function_exported?(Mix.Dep, :load_on_environment, 1),
-      do: fail("unsupported_mix_dependency_resolver")
-
     opts = [env: if(env, do: String.to_atom(env), else: nil), target: String.to_atom(target)]
 
     # Mix's own loader may evaluate its lockfile. Supply a new file containing
@@ -738,80 +738,66 @@ defmodule BlitzIsolatedInspector do
     File.write!(safe_lock, atom_lock |> Macro.escape() |> Macro.to_string(), [:exclusive])
 
     Mix.Project.in_project(
-      :blitz_isolated_resolution,
+      :blitz_isolated_inspector,
       paths["root"],
       [lockfile: safe_lock],
       fn _module ->
-        current_declarations =
-          declarations(Keyword.get(Mix.Project.config(), :deps, []), paths["root"], lock)
+        config = Mix.Project.config()
+        unless config[:lockfile] == safe_lock, do: fail("safe_resolution_lock_unavailable")
+        current_declarations = declarations(Keyword.get(config, :deps, []), paths["root"], lock)
 
         if current_declarations != request["declarations"],
           do: fail("unstable_dynamic_declarations")
 
-        apply(Mix.Dep, :load_on_environment, [opts])
+        Converger.converge(opts)
       end
     )
   end
 
-  defp collect_required([], _roots, _loaded, _lock, _paths, _env, _target, required, seen),
-    do: {required, seen}
+  defp collect_required([], _resolution, _env, required, seen), do: {required, seen}
 
-  defp collect_required(
-         [declaration | rest],
-         roots,
-         loaded,
-         lock,
-         paths,
-         env,
-         target,
-         required,
-         seen
-       ) do
+  defp collect_required([declaration | rest], resolution, env, required, seen) do
     app = declaration["app"]
-    declaration = if roots[app] && roots[app]["override"], do: roots[app], else: declaration
+    declaration = select_declaration(declaration, resolution.roots[app])
 
-    cond do
-      MapSet.member?(seen, app) ->
-        collect_required(rest, roots, loaded, lock, paths, env, target, required, seen)
+    {required, seen} =
+      if MapSet.member?(seen, app) or optional_unselected?(declaration, resolution) or
+           not applicable?(declaration, env, resolution.target) do
+        {required, seen}
+      else
+        collect_dependency(declaration, resolution, required, seen)
+      end
 
-      declaration["optional"] and not Map.has_key?(roots, app) and not Map.has_key?(loaded, app) ->
-        collect_required(rest, roots, loaded, lock, paths, env, target, required, seen)
+    collect_required(rest, resolution, env, required, seen)
+  end
 
-      not applicable?(declaration, env, target) ->
-        collect_required(rest, roots, loaded, lock, paths, env, target, required, seen)
+  defp select_declaration(_declaration, %{"override" => true} = root), do: root
+  defp select_declaration(declaration, _root), do: declaration
 
-      true ->
-        dependency = loaded[app]
-        validate_resolved(dependency)
-        destination = dependency_path(dependency, declaration, paths)
-        kind = if declaration["kind"] == "path", do: "path", else: "remote"
-        locked = kind == "path" or Map.has_key?(lock, app)
+  defp optional_unselected?(%{"optional" => true, "app" => app}, resolution) do
+    not Map.has_key?(resolution.roots, app) and not Map.has_key?(resolution.loaded, app)
+  end
 
-        required =
-          Map.put(required, app, %{
-            "app" => app,
-            "kind" => kind,
-            "path" => destination,
-            "locked" => locked
-          })
+  defp optional_unselected?(_declaration, _resolution), do: false
 
-        children = dependency_children(dependency, declaration, lock, destination)
+  defp collect_dependency(declaration, resolution, required, seen) do
+    app = declaration["app"]
+    dependency = resolution.loaded[app]
+    validate_resolved(dependency)
+    destination = dependency_path(dependency, declaration, resolution.paths)
+    kind = if declaration["kind"] == "path", do: "path", else: "remote"
+    locked = kind == "path" or Map.has_key?(resolution.lock, app)
 
-        {required, seen} =
-          collect_required(
-            children,
-            roots,
-            loaded,
-            lock,
-            paths,
-            declaration["env"],
-            target,
-            required,
-            MapSet.put(seen, app)
-          )
+    required =
+      Map.put(required, app, %{
+        "app" => app,
+        "kind" => kind,
+        "path" => destination,
+        "locked" => locked
+      })
 
-        collect_required(rest, roots, loaded, lock, paths, env, target, required, seen)
-    end
+    children = dependency_children(dependency, declaration, resolution.lock, destination)
+    collect_required(children, resolution, declaration["env"], required, MapSet.put(seen, app))
   end
 
   defp applicable?(declaration, env, target) do

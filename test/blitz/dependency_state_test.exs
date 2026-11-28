@@ -51,7 +51,7 @@ defmodule Blitz.DependencyStateTest do
     workspace = workspace(Path.join(root, "workspace"), ["a"])
     command = command(Path.join(root, "workspace"), "a")
     initial = ProjectState.snapshot(workspace, command)
-    assert initial.status == :ok
+    assert initial.status == :ok, inspect(initial.unknown_reasons)
     File.write!(Path.join(root, "external/c/lib/value.ex"), "# external change")
     later = ProjectState.snapshot(workspace, command)
     refute ProjectState.task_hash(initial, :compile) == ProjectState.task_hash(later, :compile)
@@ -111,8 +111,12 @@ defmodule Blitz.DependencyStateTest do
 
   @tag skip: @inspection_skip
   test "same project module names and dynamic env remain isolated from parent", %{root: root} do
-    fixture(root, "a", [], extra: "test_paths: [Atom.to_string(Mix.env()) <> \"_test\"],")
-    fixture(root, "b", [])
+    fixture(root, "a", [],
+      module: "SameName",
+      extra: "test_paths: [Atom.to_string(Mix.env()) <> \"_test\"],"
+    )
+
+    fixture(root, "b", [], module: "SameName")
     options = Code.compiler_options()
     assert {:ok, test_context} = MixInspector.inspect(command(root, "a", "test"))
     assert {:ok, prod_context} = MixInspector.inspect(command(root, "a", "prod"))
@@ -196,7 +200,10 @@ defmodule Blitz.DependencyStateTest do
     ])
 
     lock = %{
-      test_dep: hex_lock(:test_dep, [{:transitive, "~> 1.0", [optional: false]}]),
+      test_dep:
+        hex_lock(:test_dep, [
+          {:transitive, "~> 1.0", [hex: :transitive, repo: "hexpm", optional: false]}
+        ]),
       prod_dep: hex_lock(:prod_dep, []),
       board_dep: hex_lock(:board_dep, []),
       transitive: hex_lock(:transitive, []),
@@ -206,7 +213,10 @@ defmodule Blitz.DependencyStateTest do
     File.write!(Path.join(root, "a/mix.lock"), inspect(lock, limit: :infinity))
     command = %{command(root, "a") | args: ["deps.get", "--only=test"]}
     assert {:ok, test_scope} = MixInspector.inspect(command)
-    assert test_scope["materialization"]["status"] == "ok"
+
+    assert test_scope["materialization"]["status"] == "ok",
+           inspect(test_scope["materialization"])
+
     assert required_apps(test_scope) == ["test_dep", "transitive"]
 
     assert {:ok, prod_scope} =
@@ -524,20 +534,30 @@ defmodule Blitz.DependencyStateTest do
     pidfile = Path.join(root, "inspector.pid")
 
     File.write!(Path.join(root, "a/mix.exs"), """
-    File.write!(#{inspect(pidfile)}, System.pid())
+    [_, marker] = System.argv()
+    request =
+      System.tmp_dir!()
+      |> Path.join("blitz-observe-*/response.json.request")
+      |> Path.wildcard()
+      |> Enum.find(fn path ->
+        case File.read(path) do
+          {:ok, bytes} -> String.contains?(bytes, marker)
+          {:error, _} -> false
+        end
+      end)
+
+    File.write!(#{inspect(pidfile)}, JSON.encode!([System.pid(), Path.dirname(request)]))
     receive do
       :never -> :ok
     end
     """)
 
-    temporary_before = MapSet.new(Path.wildcard(Path.join(System.tmp_dir!(), "blitz-observe-*")))
-    assert {:unknown, {:probe_exit, :timeout, nil}} = MixInspector.inspect(command(root, "a"))
-    pid = File.read!(pidfile) |> String.trim()
+    command = %{command(root, "a") | args: ["test", root]}
+    assert {:unknown, {:probe_exit, :timeout, nil}} = MixInspector.inspect(command)
+    [pid, temporary] = pidfile |> File.read!() |> JSON.decode!()
     {_output, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
     refute status == 0
-
-    assert MapSet.new(Path.wildcard(Path.join(System.tmp_dir!(), "blitz-observe-*"))) ==
-             temporary_before
+    refute File.exists?(temporary)
   end
 
   test "canceling an observation owner also removes its guarded directory" do
@@ -577,7 +597,7 @@ defmodule Blitz.DependencyStateTest do
         counters: counters
       )
 
-    assert state.status == :ok
+    assert state.status == :ok, inspect(state.unknown_reasons)
     assert state.transitive_local_dependencies == ["b", "c", "d"]
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 4
     assert :ets.lookup_element(counters, :file_opens, 2) == 8
@@ -755,7 +775,7 @@ defmodule Blitz.DependencyStateTest do
     File.write!(Path.join(directory, "lib/value.ex"), "defmodule Value do\nend\n")
 
     File.write!(Path.join(directory, "mix.exs"), """
-    defmodule SameName.MixProject do
+    defmodule #{Keyword.get(opts, :module, Macro.camelize(Path.basename(path) |> String.replace(" ", "_")))}.MixProject do
       use Mix.Project
       def project do
         [app: #{inspect(String.to_atom(Path.basename(path) |> String.replace(" ", "_")))}, version: "1.0.0", #{Keyword.get(opts, :extra, "")}

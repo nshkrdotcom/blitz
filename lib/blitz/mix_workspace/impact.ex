@@ -46,10 +46,13 @@ defmodule Blitz.MixWorkspace.Impact do
     specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
     store = Store.new(workspace.root, opts)
 
-    with_context(workspace, store, opts, fn context ->
-      [plan] = specs |> build_plans(context) |> defer_after_writers()
-      Map.drop(plan, [:entries])
-    end)
+    plan =
+      with_context(workspace, store, opts, fn context ->
+        [plan] = specs |> build_plans(context) |> defer_after_writers()
+        plan
+      end)
+
+    Map.drop(plan, [:entries])
   end
 
   @doc "Run one task and return its actual per-occurrence summary."
@@ -77,28 +80,31 @@ defmodule Blitz.MixWorkspace.Impact do
       end)
     else
       Store.with_lease(store, fn leased ->
-        with_context(workspace, leased, opts, internal_opts, fn context ->
-          planning_started = System.monotonic_time(:millisecond)
-          plans = build_plans(specs, context)
-
-          :ets.insert(
-            context.memo,
-            {:planning_ms, System.monotonic_time(:millisecond) - planning_started}
-          )
-
-          {stages, entries} = execution_inputs(plans)
-          context = Map.put(context, :entries, entries)
-          runner_opts = runner_opts(opts)
-
-          case Runner.run_with_adapter(stages, runner_opts, __MODULE__, context, internal_opts) do
-            {:ok, _grouped, outcomes} -> live_summaries(plans, outcomes, runner_opts)
-            {:error, error, _grouped, _outcomes} -> raise error
-          end
-        end)
+        with_context(workspace, leased, opts, internal_opts, &execute_plans(specs, &1))
       end)
     end
   end
 
+  defp execute_plans(specs, context) do
+    planning_started = System.monotonic_time(:millisecond)
+    plans = build_plans(specs, context)
+
+    :ets.insert(
+      context.memo,
+      {:planning_ms, System.monotonic_time(:millisecond) - planning_started}
+    )
+
+    {stages, entries} = execution_inputs(plans)
+    context = %{context | entries: entries}
+    runner_opts = runner_opts(context.opts)
+
+    case Runner.run_with_adapter(stages, runner_opts, __MODULE__, context, context.internal_opts) do
+      {:ok, _grouped, outcomes} -> live_summaries(plans, outcomes, runner_opts)
+      {:error, error, _grouped, _outcomes} -> raise error
+    end
+  end
+
+  @spec with_context(map(), Store.t(), keyword(), (map() -> result)) :: result when result: term()
   defp with_context(workspace, store, opts, fun),
     do: with_context(workspace, store, opts, [], fun)
 
@@ -352,7 +358,7 @@ defmodule Blitz.MixWorkspace.Impact do
           :all
 
         classification.kind in [:writer, :acquisition] and
-            (state.status != :ok or own == context.workspace.root) ->
+            not scoped_writer?(state, classification, own, context.workspace.root) ->
           :all
 
         classification.kind in [:writer, :acquisition] ->
@@ -364,6 +370,19 @@ defmodule Blitz.MixWorkspace.Impact do
 
     %{reads: readers, writes: writes, prepare_read_only?: not opaque_preparation?}
   end
+
+  defp scoped_writer?(_state, _classification, own, own), do: false
+
+  defp scoped_writer?(
+         %{acquisition_scope: %{owned_paths?: owned?}},
+         %{kind: :acquisition},
+         _own,
+         _root
+       ),
+       do: owned?
+
+  defp scoped_writer?(_state, %{kind: :acquisition}, _own, _root), do: false
+  defp scoped_writer?(state, _classification, _own, _root), do: state.status == :ok
 
   defp opaque_callbacks?(entry, workspace) do
     entries = [entry | if(entry.conditional?, do: [entry.dependent], else: [])]
@@ -594,13 +613,6 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp reuse_outcome(result, metadata, post, post_state) do
     pre = metadata.decision
-    acquisition? = pre.classification.kind == :acquisition
-
-    stable_declarations? =
-      is_binary(metadata.state[:declaration_stability_hash]) and
-        metadata.state[:declaration_stability_hash] == post_state[:declaration_stability_hash]
-
-    stable_command? = is_binary(pre.command_hash) and pre.command_hash == post.command_hash
 
     cond do
       Result.failed?(result) ->
@@ -609,18 +621,29 @@ defmodule Blitz.MixWorkspace.Impact do
       not pre.classification.reusable? ->
         {false, pre.task_state_hash, pre.classification.reason}
 
-      acquisition? and stable_declarations? and stable_command? and post.known? and
-          DependencyState.materialization(post_state, metadata.entry.command) == {:ok, :present} ->
-        {true, post.task_state_hash, "verified post-acquisition materialization"}
-
-      acquisition? ->
-        {false, pre.task_state_hash, "acquisition inputs or materialization remain uncertain"}
+      pre.classification.kind == :acquisition ->
+        acquisition_reuse(metadata, pre, post, post_state)
 
       pre.known? and post.known? and pre.task_state_hash == post.task_state_hash ->
         {true, pre.task_state_hash, "stable validation inputs"}
 
       true ->
         {false, pre.task_state_hash, "inputs changed or became unknown during execution"}
+    end
+  end
+
+  defp acquisition_reuse(metadata, pre, post, post_state) do
+    stable_declarations? =
+      is_binary(metadata.state[:declaration_stability_hash]) and
+        metadata.state[:declaration_stability_hash] == post_state[:declaration_stability_hash]
+
+    stable_command? = is_binary(pre.command_hash) and pre.command_hash == post.command_hash
+
+    if stable_declarations? and stable_command? and post.known? and
+         DependencyState.materialization(post_state, metadata.entry.command) == {:ok, :present} do
+      {true, post.task_state_hash, "verified post-acquisition materialization"}
+    else
+      {false, pre.task_state_hash, "acquisition inputs or materialization remain uncertain"}
     end
   end
 
@@ -661,9 +684,12 @@ defmodule Blitz.MixWorkspace.Impact do
     own = Path.expand(metadata.entry.project, context.workspace.root)
     canonical = Map.get(metadata.state, :root, own)
 
-    if metadata.state.status != :ok or own == context.workspace.root do
-      Store.revoke_scope!(context.store, :all, :unverified)
-    else
+    if scoped_writer?(
+         metadata.state,
+         metadata.decision.classification,
+         own,
+         context.workspace.root
+       ) do
       entries = Map.values(context.entries)
       inspected = Enum.map(entries, & &1.project) |> Enum.uniq()
 
@@ -684,6 +710,8 @@ defmodule Blitz.MixWorkspace.Impact do
         Enum.uniq(affected ++ unselected),
         &Store.revoke_scope!(context.store, %{project_path: &1}, :unverified)
       )
+    else
+      Store.revoke_scope!(context.store, :all, :unverified)
     end
   end
 
@@ -697,24 +725,20 @@ defmodule Blitz.MixWorkspace.Impact do
   defp decide(entry, state, context, coverage? \\ true) do
     config = MixWorkspace.task_config!(context.workspace, entry.task)
 
-    classification =
-      ImpactPolicy.classify(
-        entry.command,
-        config,
-        state,
-        Keyword.put(
-          entry.opts,
-          :declared_input_paths,
-          invalidator_paths(context.workspace, entry.opts)
-        )
+    opts =
+      Keyword.put(
+        entry.opts,
+        :declared_input_paths,
+        invalidator_paths(context.workspace, entry.opts)
       )
 
-    project_hash = ProjectState.task_hash(state, classification.task)
+    classification = ImpactPolicy.classify(entry.command, config, state, opts)
+    base = decision_inputs(entry, state, classification, context)
+    decision_from_evidence(base, entry, state, context, coverage?)
+  end
 
-    project_hash =
-      if project_hash && state[:aggregate_docs_hash],
-        do: Hash.hash("aggregate-project-task", {project_hash, state.aggregate_docs_hash}),
-        else: project_hash
+  defp decision_inputs(entry, state, classification, context) do
+    project_hash = project_task_identity(state, classification.task)
 
     semantic = ImpactPolicy.semantic_workspace(context.workspace, entry.task, entry.opts)
     workspace_hash = Hash.hash("workspace", semantic)
@@ -750,7 +774,7 @@ defmodule Blitz.MixWorkspace.Impact do
         })
       end
 
-    base = %{
+    %{
       command: entry.command,
       task: entry.task,
       task_state_hash: task_hash,
@@ -763,12 +787,18 @@ defmodule Blitz.MixWorkspace.Impact do
       materialization: materialization,
       occurrence?: true
     }
+  end
 
-    evidence =
-      if coverage? and known? and classification.reusable? and
-           materialization == {:ok, :present},
-         do: Store.lookup(context.store, expected_identity(base)),
-         else: {:error, :not_eligible}
+  defp project_task_identity(state, task) do
+    project_hash = ProjectState.task_hash(state, task)
+
+    if project_hash && state[:aggregate_docs_hash],
+      do: Hash.hash("aggregate-project-task", {project_hash, state.aggregate_docs_hash}),
+      else: project_hash
+  end
+
+  defp decision_from_evidence(base, entry, state, context, coverage?) do
+    evidence = evidence(base, context.store, coverage?)
 
     covered? = match?({:ok, %{status: "passed", reusable: true}}, evidence)
 
@@ -778,29 +808,14 @@ defmodule Blitz.MixWorkspace.Impact do
         else: {true, "inspection unavailable"}
 
     {decision, reason, source} =
-      cond do
-        entry.opts[:force] ->
-          {:force_run, "force requested", :force}
-
-        not known? ->
-          {:run, "unknown inputs: #{inspect(state[:reason] || :git_or_command_identity)}",
-           :unknown_inputs}
-
-        not classification.reusable? ->
-          {:run, classification.reason, :uncacheable}
-
-        materialization != {:ok, :present} ->
-          {:run, prerequisite_reason(materialization), :prerequisite}
-
-        covered? ->
-          {:skip, "exact passed task state exists", :exact_task_state}
-
-        impacted? ->
-          {:run, impact_reason, :impacted}
-
-        true ->
-          {:run, evidence_reason(evidence), :missing_evidence}
-      end
+      describe_decision(
+        base,
+        entry.opts[:force],
+        state[:reason],
+        covered?,
+        {impacted?, impact_reason},
+        evidence
+      )
 
     Map.merge(base, %{
       decision: decision,
@@ -811,6 +826,49 @@ defmodule Blitz.MixWorkspace.Impact do
       evidence_status: evidence_status(evidence)
     })
   end
+
+  defp describe_decision(
+         base,
+         force?,
+         unknown_reason,
+         covered?,
+         {impacted?, impact_reason},
+         evidence
+       ) do
+    cond do
+      force? ->
+        {:force_run, "force requested", :force}
+
+      not base.known? ->
+        {:run, "unknown inputs: #{inspect(unknown_reason || :git_or_command_identity)}",
+         :unknown_inputs}
+
+      not base.classification.reusable? ->
+        {:run, base.classification.reason, :uncacheable}
+
+      base.materialization != {:ok, :present} ->
+        {:run, prerequisite_reason(base.materialization), :prerequisite}
+
+      covered? ->
+        {:skip, "exact passed task state exists", :exact_task_state}
+
+      impacted? ->
+        {:run, impact_reason, :impacted}
+
+      true ->
+        {:run, evidence_reason(evidence), :missing_evidence}
+    end
+  end
+
+  defp evidence(
+         %{known?: true, classification: %{reusable?: true}, materialization: {:ok, :present}} =
+           base,
+         store,
+         true
+       ),
+       do: Store.lookup(store, expected_identity(base))
+
+  defp evidence(_base, _store, _coverage?), do: {:error, :not_eligible}
 
   defp evidence_reason({:ok, %{status: status}}), do: "latest exact evidence is #{status}"
   defp evidence_reason({:error, {:file, :enoent}}), do: "missing exact passing evidence"
@@ -978,15 +1036,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp prerequisites(command, state) do
     if ImpactPolicy.standard_task(command) do
-      case DependencyState.materialization(state, command) do
-        {:unknown, _reason} = unknown ->
-          if DependencyState.known_prerequisite_missing?(state),
-            do: {:missing, [:known_missing_acquisition_inputs]},
-            else: unknown
-
-        status ->
-          status
-      end
+      Acquisition.materialization(command, state)
     else
       # Explicit keyed custom validation contracts own their prerequisites.
       if state.status == :ok, do: {:ok, :present}, else: {:unknown, state[:reason]}
@@ -1055,30 +1105,28 @@ defmodule Blitz.MixWorkspace.Impact do
   defp defer_after_writers(plans) do
     {plans, _writer?} =
       Enum.map_reduce(plans, false, fn plan, prior_writer? ->
-        {stages, writer?} =
-          Enum.map_reduce(plan.stages, prior_writer?, fn stage, earlier_writer? ->
-            decisions =
-              Enum.map(stage.decisions, fn decision ->
-                if earlier_writer? and decision.occurrence?,
-                  do: Map.put(decision, :deferred?, true),
-                  else: decision
-              end)
-
-            stage_writer? =
-              Enum.any?(
-                decisions,
-                &(&1.occurrence? and
-                    &1.classification.kind in [:writer, :opaque_writer, :acquisition] and
-                    &1.decision != :skip)
-              )
-
-            {%{stage | decisions: decisions}, earlier_writer? or stage_writer?}
-          end)
-
+        {stages, writer?} = Enum.map_reduce(plan.stages, prior_writer?, &defer_stage/2)
         {%{plan | stages: stages}, writer?}
       end)
 
     plans
+  end
+
+  defp defer_stage(stage, earlier_writer?) do
+    decisions =
+      Enum.map(stage.decisions, fn decision ->
+        if earlier_writer? and decision.occurrence?,
+          do: Map.put(decision, :deferred?, true),
+          else: decision
+      end)
+
+    stage_writer? =
+      Enum.any?(decisions, fn decision ->
+        decision.occurrence? and decision.decision != :skip and
+          decision.classification.kind in [:writer, :opaque_writer, :acquisition]
+      end)
+
+    {%{stage | decisions: decisions}, earlier_writer? or stage_writer?}
   end
 
   defp dry_summary(plan) do
@@ -1112,13 +1160,7 @@ defmodule Blitz.MixWorkspace.Impact do
             Map.get(meta, :occurrence?, false) and outcome.status != :blocked
         end)
 
-      records =
-        Enum.flat_map(actual, fn outcome ->
-          case outcome.metadata[:record] do
-            nil -> []
-            record -> [record]
-          end
-        end)
+      records = for %{metadata: %{record: record}} <- actual, do: record
 
       selected = Enum.count(actual, &(&1.status == :executed))
       skipped = Enum.count(actual, &(&1.status == :skipped))

@@ -56,16 +56,7 @@ defmodule Blitz.Runner do
     unless internal.memory_policy in [:dynamic, :strict],
       do: raise(ArgumentError, "invalid internal memory policy")
 
-    group =
-      if items != [] and internal.executor == (&ProcessExecution.run/2),
-        do: ProcessExecution.group_tools()
-
-    if items != [] and options.timeout != :infinity and is_nil(group) and
-         internal.executor == (&ProcessExecution.run/2),
-       do:
-         raise(ArgumentError, "finite timeout requires GNU timeout and kill (gtimeout on macOS)")
-
-    options = Map.put(options, :group, group)
+    options = Map.put(options, :group, execution_group!(options, internal))
     budget = provider_call(internal.provider, :detect, [options.budget])
     owner = self()
     token = make_ref()
@@ -118,6 +109,18 @@ defmodule Blitz.Runner do
     if Enum.any?(flat, &Result.failed?/1),
       do: {:error, Error.new(flat), grouped, outcomes},
       else: {:ok, grouped, outcomes}
+  end
+
+  defp execution_group!(options, internal) do
+    if internal.executor == (&ProcessExecution.run/2) do
+      group = ProcessExecution.group_tools()
+
+      if options.timeout != :infinity and is_nil(group) do
+        raise ArgumentError, "finite timeout requires GNU timeout and kill (gtimeout on macOS)"
+      end
+
+      group
+    end
   end
 
   defp await_scheduler_down(ref, pid) do
@@ -372,21 +375,22 @@ defmodule Blitz.Runner do
   defp loop(state) do
     state = state |> poll() |> prune() |> mark_ready() |> heartbeat()
 
+    if done?(state), do: state, else: continue(state)
+  end
+
+  defp continue(state) do
+    state = state |> admission_pass() |> prune() |> mark_ready()
+
     cond do
-      state.pending == [] and map_size(state.running) == 0 and state.finalizing == [] ->
-        state
-
-      true ->
-        state = state |> admission_pass() |> prune() |> mark_ready()
-
-        cond do
-          state.pending == [] and map_size(state.running) == 0 and state.finalizing == [] -> state
-          state.finalizing != [] and map_size(state.running) == 0 -> loop(state)
-          impossible?(state) -> state |> impossible_failure() |> loop()
-          true -> state |> await() |> loop()
-        end
+      done?(state) -> state
+      state.finalizing != [] and map_size(state.running) == 0 -> loop(state)
+      impossible?(state) -> state |> impossible_failure() |> loop()
+      true -> state |> await() |> loop()
     end
   end
+
+  defp done?(state),
+    do: state.pending == [] and map_size(state.running) == 0 and state.finalizing == []
 
   defp admission_pass(state) do
     state = %{state | memory_blocked?: false, elastic_needed?: false}
@@ -420,25 +424,34 @@ defmodule Blitz.Runner do
 
     internal_ready? or
       Enum.any?(state.pending, fn item ->
-        prepared = state.prepared[item.index]
-        command = if prepared, do: prepared.command, else: item.command
-
-        cpu =
-          if state.adapter && is_nil(prepared),
-            do: min(1000, state.budget.cpu_millicpus),
-            else: Admission.effective_cpu(command.resources.cpu, state.budget.cpu_millicpus)
-
-        eligible? =
-          if state.adapter && is_nil(prepared),
-            do: prepare_ready?(item, state),
-            else: ready?(item, state)
-
-        eligible? and
-          (cpu <= free or
-             (state.options.elastic_cpu? and is_nil(state.budget.explicit_cpu_millicpus) and
-                state.weight + cpu <= ElasticCPU.envelope(state.budget.cpu_millicpus)))
+        {cpu, ready?} = memory_sample_candidate(state, item)
+        ready? and (cpu <= free or elastic_memory_candidate?(state, cpu))
       end)
   end
+
+  defp memory_sample_candidate(state, item) do
+    prepared = state.prepared[item.index]
+
+    if state.adapter && is_nil(prepared) do
+      {min(1000, state.budget.cpu_millicpus), prepare_ready?(item, state)}
+    else
+      command = if prepared, do: prepared.command, else: item.command
+
+      {Admission.effective_cpu(command.resources.cpu, state.budget.cpu_millicpus),
+       ready?(item, state)}
+    end
+  end
+
+  defp elastic_memory_candidate?(state, cpu),
+    do: elastic_enabled?(state) and in_elastic_envelope?(state, cpu)
+
+  defp elastic_enabled?(state),
+    do: state.options.elastic_cpu? and is_nil(state.budget.explicit_cpu_millicpus)
+
+  defp in_elastic_envelope?(state, cpu),
+    do: state.weight + cpu <= ElasticCPU.envelope(state.budget.cpu_millicpus)
+
+  defp stopping?(state), do: state.failed? and state.options.fail_fast?
 
   defp mark_ready(state) do
     at = now(state)
@@ -477,20 +490,22 @@ defmodule Blitz.Runner do
   defp prepare_ready?(item, state) do
     predecessor? = is_nil(item.predecessor) or MapSet.member?(state.success, item.predecessor)
 
-    previous_writers? =
-      Enum.all?(state.items, fn {index, _prior} ->
-        scope = state.scopes[index]
-
-        index >= item.index or Map.has_key?(state.outcomes, index) or not writer?(scope) or
-          (MapSet.member?(state.current_scopes, index) and
-             not conflicting?(scope, state.scopes[item.index]))
-      end)
-
     deferred? = MapSet.member?(state.deferred_preparation, item.index)
     inspection_safe? = Map.get(state.scopes[item.index], :prepare_read_only?, true)
 
-    predecessor? and previous_writers? and (not deferred? or ready?(item, state)) and
+    predecessor? and earlier_writers_resolved?(item, state) and
+      (not deferred? or ready?(item, state)) and
       (inspection_safe? or ready?(item, state))
+  end
+
+  defp earlier_writers_resolved?(item, state) do
+    Enum.all?(state.items, fn {index, _prior} ->
+      scope = state.scopes[index]
+
+      index >= item.index or Map.has_key?(state.outcomes, index) or not writer?(scope) or
+        (MapSet.member?(state.current_scopes, index) and
+           not conflicting?(scope, state.scopes[item.index]))
+    end)
   end
 
   defp prune(state) do
@@ -548,11 +563,6 @@ defmodule Blitz.Runner do
     time = now(state)
     cached = state.sample_cache
 
-    use_cache? =
-      state.budget.platform == {:unix, :darwin} and not is_nil(cached) and
-        cached.status == :ok and time - cached.observed_at <= 250 and
-        map_size(state.running) > 0 and is_nil(state.memory_wait.next_at)
-
     pressure? =
       state.memory_wait.next_at != nil and
         (is_nil(state.last_psi_at) or time - state.last_psi_at >= 1000)
@@ -560,7 +570,7 @@ defmodule Blitz.Runner do
     started = now(state)
 
     cond do
-      use_cache? ->
+      reusable_sample?(state, cached, time) ->
         apply_memory_sample(state, cached, 0, false, pressure?, time)
 
       state.budget.platform == {:unix, :darwin} ->
@@ -572,6 +582,12 @@ defmodule Blitz.Runner do
 
         apply_memory_sample(state, sample, max(0, now(state) - started), true, pressure?, time)
     end
+  end
+
+  defp reusable_sample?(state, cached, time) do
+    state.budget.platform == {:unix, :darwin} and not is_nil(cached) and
+      cached.status == :ok and time - cached.observed_at <= 250 and
+      map_size(state.running) > 0 and is_nil(state.memory_wait.next_at)
   end
 
   defp start_memory_sample(state, pressure?, time) do
@@ -620,24 +636,21 @@ defmodule Blitz.Runner do
         do: event(state, :headroom_changed, memory_fields(state)),
         else: state
 
-    state =
-      cond do
-        memory.degraded? and not old.degraded? ->
-          state
-          |> update_stats(%{degraded: 1})
-          |> event(:degraded, %{reason: Map.get(sample, :reason)})
-
-        old.degraded? and not memory.degraded? ->
-          state |> update_stats(%{recovered: 1}) |> event(:recovered, memory_fields(state))
-
-        true ->
-          state
-      end
-
-    if old.degraded? and not memory.degraded?,
-      do: %{state | memory_wait: MemoryWait.recovered(state.memory_wait, time)},
-      else: state
+    report_memory_transition(state, old.degraded?, Map.get(sample, :reason), time)
   end
+
+  defp report_memory_transition(%{memory: %{degraded?: true}} = state, false, reason, _time) do
+    state |> update_stats(%{degraded: 1}) |> event(:degraded, %{reason: reason})
+  end
+
+  defp report_memory_transition(%{memory: %{degraded?: false}} = state, true, _reason, time) do
+    state
+    |> update_stats(%{recovered: 1})
+    |> event(:recovered, memory_fields(state))
+    |> Map.put(:memory_wait, MemoryWait.recovered(state.memory_wait, time))
+  end
+
+  defp report_memory_transition(state, _previous, _reason, _time), do: state
 
   defp rediscover_scope(state, %{reason: :resource_scope_changed}) do
     budget = provider_call(state.internal.provider, :detect, [state.options.budget])
@@ -687,48 +700,40 @@ defmodule Blitz.Runner do
     cpu = Admission.effective_cpu(command.resources.cpu, state.budget.cpu_millicpus)
     cpu_ok? = cpu <= Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
 
-    memory_ok? =
-      Admission.fits?(demand, state.memory, state.budget, state.reserved, map_size(state.running))
+    memory_ok? = fits_memory?(state, demand)
 
-    cond do
-      not is_nil(state.adapter) and prepared.waited? and memory_ok? ->
-        %{state | prepared: Map.delete(state.prepared, item.index)}
-
-      true ->
-        case Admission.feasibility(demand, state.budget, state.memory) do
-          {:error, reason, message} ->
-            admission_failure(state, item, prepared, reason, message)
-
-          :ok when cpu_ok? and memory_ok? ->
-            launch_command(state, item, prepared, cpu, :nominal)
-
-          :ok ->
-            reason = if cpu_ok?, do: memory_reason(state), else: :cpu
-            state = block(state, item, reason)
-
-            state =
-              if cpu_ok? and not memory_ok?, do: %{state | memory_blocked?: true}, else: state
-
-            state =
-              if not is_nil(state.adapter) and cpu_ok? and not memory_ok?,
-                do: %{
-                  state
-                  | prepared: Map.put(state.prepared, item.index, %{prepared | waited?: true})
-                },
-                else: state
-
-            state
-        end
+    if state.adapter != nil and prepared.waited? and memory_ok? do
+      %{state | prepared: Map.delete(state.prepared, item.index)}
+    else
+      case Admission.feasibility(demand, state.budget, state.memory) do
+        {:error, reason, message} -> admission_failure(state, item, prepared, reason, message)
+        :ok when cpu_ok? and memory_ok? -> launch_command(state, item, prepared, cpu, :nominal)
+        :ok -> wait_for_admission(state, item, prepared, cpu_ok?)
+      end
     end
   end
+
+  defp fits_memory?(state, demand),
+    do:
+      Admission.fits?(demand, state.memory, state.budget, state.reserved, map_size(state.running))
+
+  defp wait_for_admission(state, item, prepared, true) do
+    state = %{block(state, item, memory_reason(state)) | memory_blocked?: true}
+
+    if state.adapter do
+      %{state | prepared: Map.put(state.prepared, item.index, %{prepared | waited?: true})}
+    else
+      state
+    end
+  end
+
+  defp wait_for_admission(state, item, _prepared, false), do: block(state, item, :cpu)
 
   defp maybe_internal(%{adapter: nil} = state, _kind), do: state
 
   defp maybe_internal(state, kind) do
-    busy? = Enum.any?(state.running, fn {_ref, job} -> job.kind != :command end)
-
     cond do
-      busy? ->
+      internal_busy?(state) ->
         state
 
       kind == :finish and state.finalizing != [] ->
@@ -738,34 +743,33 @@ defmodule Blitz.Runner do
         launch_internal_if_fit(state, :finish, entry)
 
       kind == :prepare and state.finalizing == [] and
-          not (state.failed? and state.options.fail_fast?) ->
-        item =
-          Enum.find(
-            state.pending,
-            &(prepare_ready?(&1, state) and not Map.has_key?(state.prepared, &1.index))
-          )
-
-        if item, do: launch_internal_if_fit(state, :prepare, %{item: item}), else: state
+          not stopping?(state) ->
+        prepare_next(state)
 
       true ->
         state
     end
   end
 
+  defp prepare_next(state) do
+    item =
+      Enum.find(
+        state.pending,
+        &(prepare_ready?(&1, state) and not Map.has_key?(state.prepared, &1.index))
+      )
+
+    if item, do: launch_internal_if_fit(state, :prepare, %{item: item}), else: state
+  end
+
+  defp internal_busy?(state),
+    do: Enum.any?(state.running, fn {_ref, job} -> job.kind != :command end)
+
   defp launch_internal_if_fit(state, kind, entry) do
     cpu = min(1000, state.budget.cpu_millicpus)
     cpu_ok? = cpu <= Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
-    known? = is_integer(state.memory.headroom) and not state.memory.degraded?
+    known? = live_headroom?(state)
 
-    memory_ok? =
-      known? and
-        Admission.fits?(
-          @probe_memory,
-          state.memory,
-          state.budget,
-          state.reserved,
-          map_size(state.running)
-        )
+    memory_ok? = known? and fits_memory?(state, @probe_memory)
 
     fallback? = map_size(state.running) == 0 and not memory_ok?
 
@@ -866,12 +870,6 @@ defmodule Blitz.Runner do
     state = state |> remove_pending(item) |> reserve(task.ref, job)
     state = state |> update_stats(%{admitted: 1, elastic: if(mode == :elastic, do: 1, else: 0)})
 
-    state = %{
-      state
-      | elastic: ElasticCPU.launched(state.elastic, now(state)),
-        memory_wait: MemoryWait.recovered(state.memory_wait, now(state))
-    }
-
     event(state, :admitted, %{
       item: item.index,
       stage: item.stage,
@@ -907,69 +905,63 @@ defmodule Blitz.Runner do
     %{state | stats: stats}
   end
 
+  defp live_headroom?(state), do: is_integer(state.memory.headroom) and not state.memory.degraded?
+
   defp maybe_elastic(state) do
     allowed? =
-      state.options.elastic_cpu? and is_nil(state.budget.explicit_cpu_millicpus) and
-        state.budget.platform == {:unix, :linux} and map_size(state.running) > 0 and
-        not state.memory.degraded? and
-        is_integer(state.memory.headroom)
+      elastic_enabled?(state) and state.budget.platform == {:unix, :linux} and
+        map_size(state.running) > 0 and live_headroom?(state)
 
-    candidate = if allowed?, do: elastic_candidate(state)
+    case allowed? && elastic_candidate(state) do
+      {item, prepared, cpu} -> admit_elastic(state, item, prepared, cpu)
+      _none -> %{state | elastic: ElasticCPU.suspend(state.elastic)}
+    end
+  end
 
-    cond do
-      is_nil(candidate) ->
-        %{state | elastic: ElasticCPU.suspend(state.elastic)}
+  defp admit_elastic(state, item, prepared, cpu) do
+    state = %{state | elastic_needed?: true}
+    state = if ElasticCPU.due?(state.elastic, now(state)), do: sample_elastic(state), else: state
 
-      true ->
-        state = %{state | elastic_needed?: true}
-
-        state =
-          if ElasticCPU.due?(state.elastic, now(state)), do: sample_elastic(state), else: state
-
-        {item, prepared, cpu} = candidate
-
-        if ElasticCPU.eligible?(
-             state.elastic,
-             state.budget,
-             state.weight,
-             cpu,
-             now(state),
-             true,
-             state.memory.adverse?,
-             command_count(state)
-           ) do
-          launch_command(state, item, prepared, cpu, :elastic)
-        else
-          state
-        end
+    if ElasticCPU.eligible?(
+         state.elastic,
+         state.budget,
+         state.weight,
+         cpu,
+         now(state),
+         true,
+         state.memory.adverse?,
+         command_count(state)
+       ) do
+      launch_command(state, item, prepared, cpu, :elastic)
+    else
+      state
     end
   end
 
   defp elastic_candidate(state) do
     Enum.find_value(state.pending, fn item ->
-      prepared =
-        if state.adapter,
-          do: state.prepared[item.index],
-          else: %{command: item.command, metadata: %{}, waited?: false}
-
-      if not is_nil(prepared) and not prepared.waited? and ready?(item, state) and
-           not (state.failed? and state.options.fail_fast?) do
-        demand = prepared.command.resources
-        cpu = Admission.effective_cpu(demand.cpu, state.budget.cpu_millicpus)
-
-        if cpu > Admission.free_cpu(state.budget.cpu_millicpus, state.weight) and
-             state.weight + cpu <= ElasticCPU.envelope(state.budget.cpu_millicpus) and
-             Admission.fits?(
-               demand.memory_mib,
-               state.memory,
-               state.budget,
-               state.reserved,
-               map_size(state.running)
-             ),
-           do: {item, prepared, cpu}
+      with %{waited?: false} = prepared <- prepared_command(state, item),
+           true <- ready?(item, state) and not stopping?(state) do
+        elastic_fit(state, item, prepared)
+      else
+        _ -> nil
       end
     end)
   end
+
+  defp elastic_fit(state, item, prepared) do
+    demand = prepared.command.resources
+    cpu = Admission.effective_cpu(demand.cpu, state.budget.cpu_millicpus)
+
+    if cpu > Admission.free_cpu(state.budget.cpu_millicpus, state.weight) and
+         in_elastic_envelope?(state, cpu) and fits_memory?(state, demand.memory_mib),
+       do: {item, prepared, cpu}
+  end
+
+  defp prepared_command(%{adapter: nil}, item),
+    do: %{command: item.command, metadata: %{}, waited?: false}
+
+  defp prepared_command(state, item), do: state.prepared[item.index]
 
   defp sample_elastic(state) do
     started = now(state)
@@ -1009,35 +1001,27 @@ defmodule Blitz.Runner do
   defp expire_memory_wait(state) do
     if state.memory_blocked? and map_size(state.running) == 0 and
          MemoryWait.exhausted?(state.memory_wait, now(state)) do
-      Enum.reduce(state.pending, state, fn item, acc ->
-        prepared =
-          if acc.adapter,
-            do: acc.prepared[item.index],
-            else: %{command: item.command, metadata: %{}, waited?: false}
+      Enum.reduce(state.pending, state, &expire_waiting_command/2)
+    else
+      state
+    end
+  end
 
-        if not is_nil(prepared) and ready?(item, acc) and
-             not (acc.failed? and acc.options.fail_fast?) and
-             not Admission.fits?(
-               prepared.command.resources.memory_mib,
-               acc.memory,
-               acc.budget,
-               acc.reserved,
-               map_size(acc.running)
-             ) do
-          reason =
-            if acc.memory.degraded?, do: :memory_telemetry_timeout, else: :memory_headroom_timeout
+  defp expire_waiting_command(item, state) do
+    prepared = prepared_command(state, item)
 
-          admission_failure(
-            acc,
-            item,
-            prepared,
-            reason,
-            "#{reason}: shared memory wait allowance (#{acc.options.memory_wait_timeout}ms) exhausted"
-          )
-        else
-          acc
-        end
-      end)
+    if prepared != nil and ready?(item, state) and not stopping?(state) and
+         not fits_memory?(state, prepared.command.resources.memory_mib) do
+      reason =
+        if state.memory.degraded?, do: :memory_telemetry_timeout, else: :memory_headroom_timeout
+
+      admission_failure(
+        state,
+        item,
+        prepared,
+        reason,
+        "#{reason}: shared memory wait allowance (#{state.options.memory_wait_timeout}ms) exhausted"
+      )
     else
       state
     end
@@ -1159,31 +1143,16 @@ defmodule Blitz.Runner do
         sample_cache: if(map_size(running) == 0, do: nil, else: state.sample_cache)
     }
 
+    handle_worker_reply(state, job, reply)
+  end
+
+  defp handle_worker_reply(state, job, reply) do
     case {job.kind, reply} do
       {:prepare, :canceled} ->
         state
 
-      {:resource_sample, {:ok, sample}} ->
-        %{state | memory_sample_ref: nil, sample_ready?: true}
-        |> apply_memory_sample(
-          sample,
-          max(0, now(state) - job.started),
-          true,
-          job.pressure?,
-          job.started
-        )
-
-      {:resource_sample, _failure} ->
-        sample = %{status: :unknown, reason: :resource_probe_failed, required?: true}
-
-        %{state | memory_sample_ref: nil, sample_ready?: true}
-        |> apply_memory_sample(
-          sample,
-          max(0, now(state) - job.started),
-          true,
-          job.pressure?,
-          job.started
-        )
+      {:resource_sample, outcome} ->
+        finish_resource_sample(state, job, outcome)
 
       {:command, {:ok, %Result{} = result}} ->
         state =
@@ -1215,6 +1184,23 @@ defmodule Blitz.Runner do
       _ ->
         worker_failure(state, job, reply)
     end
+  end
+
+  defp finish_resource_sample(state, job, outcome) do
+    sample =
+      case outcome do
+        {:ok, value} -> value
+        _failure -> %{status: :unknown, reason: :resource_probe_failed, required?: true}
+      end
+
+    %{state | memory_sample_ref: nil, sample_ready?: true}
+    |> apply_memory_sample(
+      sample,
+      max(0, now(state) - job.started),
+      true,
+      job.pressure?,
+      job.started
+    )
   end
 
   defp prepared_outcome(state, job, outcome, metadata) do
@@ -1515,6 +1501,10 @@ defmodule Blitz.Runner do
     deadline = deadlines |> Enum.reject(&is_nil/1) |> Enum.min(fn -> :infinity end)
     timeout = if deadline == :infinity, do: :infinity, else: max(0, deadline - time)
 
+    if state.memory_wait.since do
+      event(state, :memory_wait_started, %{retry_at: state.memory_wait.next_at})
+    end
+
     receive do
       {:blitz_output_metrics, index, metrics} ->
         state |> pause_wait() |> cache_output_metrics(index, metrics)
@@ -1654,7 +1644,7 @@ defmodule Blitz.Runner do
     end
 
     print? =
-      state.options.diagnostics == :trace or
+      (state.options.diagnostics == :trace and name != :memory_wait_started) or
         (state.options.diagnostics == :summary and name in [:run_started, :run_finished])
 
     if print?, do: IO.puts("Blitz #{name}: #{inspect(Map.delete(fields, :scheduler), limit: 30)}")

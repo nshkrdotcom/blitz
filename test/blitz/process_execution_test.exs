@@ -148,8 +148,8 @@ defmodule Blitz.ProcessExecutionTest do
 
     result = ProcessExecution.run(command)
     assert result.exit_code == 0
-    assert File.read!(log) == Enum.map_join(1..20000, "", &"#{&1}\n")
-    assert result.output_tail == Enum.map(19951..20000, &to_string/1)
+    assert File.read!(log) == Enum.map_join(1..20_000, "", &"#{&1}\n")
+    assert result.output_tail == Enum.map(19_951..20_000, &to_string/1)
   end
 
   test "Runner waits for group cleanup after a worker or coordinator is brutally killed" do

@@ -4,17 +4,19 @@ defmodule Blitz.MixWorkspace.Acquisition do
   alias Blitz.{Command, MixWorkspace}
   alias Blitz.MixWorkspace.{DependencyState, ProjectState}
 
-  @spec needed?(map(), Command.t(), keyword()) :: {term(), map()}
+  @spec needed?(map(), Command.t(), keyword()) ::
+          {{:ok, :present} | {:missing, [term()]} | {:unknown, term()}, map()}
   def needed?(workspace, command, opts \\ []) do
     state = ProjectState.snapshot(workspace, command, opts)
+    {materialization(command, state), state}
+  end
+
+  def materialization(command, state) do
     status = DependencyState.materialization(state, command)
 
-    status =
-      if match?({:unknown, _}, status) and DependencyState.known_prerequisite_missing?(state),
-        do: {:missing, [:known_missing_acquisition_inputs]},
-        else: status
-
-    {status, state}
+    if match?({:unknown, _}, status) and DependencyState.known_prerequisite_missing?(state),
+      do: {:missing, [:known_missing_acquisition_inputs]},
+      else: status
   end
 
   @spec build!(map(), Command.t(), map()) :: Command.t()
@@ -83,25 +85,25 @@ defmodule Blitz.MixWorkspace.Acquisition do
 
     Enum.each(
       [{"MIX_ENV", scope.env}, {"MIX_TARGET", scope.target}, {"MIX_DEPS_PATH", scope.deps_path}],
-      fn {key, expected} ->
-        case Map.fetch(env, key) do
-          {:ok, value} ->
-            actual =
-              if key == "MIX_DEPS_PATH" and is_binary(value),
-                do: Path.expand(value, scope.root),
-                else: value
-
-            if actual != expected,
-              do:
-                Mix.raise(
-                  "tasks.deps_get.env #{key} conflicts with the dependent acquisition scope"
-                )
-
-          :error ->
-            :ok
-        end
-      end
+      fn {key, expected} -> validate_environment_value!(env, key, expected, scope.root) end
     )
+  end
+
+  defp validate_environment_value!(env, key, expected, root) do
+    case Map.fetch(env, key) do
+      {:ok, value} ->
+        actual =
+          if key == "MIX_DEPS_PATH" and is_binary(value),
+            do: Path.expand(value, root),
+            else: value
+
+        if actual != expected do
+          Mix.raise("tasks.deps_get.env #{key} conflicts with the dependent acquisition scope")
+        end
+
+      :error ->
+        :ok
+    end
   end
 
   defp require_standard_alias!(command, state) do

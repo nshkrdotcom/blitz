@@ -44,7 +44,14 @@ defmodule Blitz.TestState.FileFingerprint do
     end
   end
 
-  @spec refine(map(), keyword()) :: map()
+  @spec refine(
+          %{
+            required(:root) => String.t(),
+            required(:project_path) => String.t(),
+            optional(atom()) => term()
+          },
+          keyword()
+        ) :: map()
   def refine(%{root: root, project_path: project_path} = seed, opts) do
     snapshot(root, project_path, Keyword.put(opts, :seed, seed), 0)
   end
@@ -172,26 +179,30 @@ defmodule Blitz.TestState.FileFingerprint do
     end)
     |> Enum.uniq()
     |> Enum.reduce_while(:ok, fn directory, :ok ->
-      case File.lstat(directory) do
-        {:ok, %{type: :directory}} ->
-          case validate_selected_ownership(root, directory, opts) do
-            :ok -> {:cont, :ok}
-            unknown -> {:halt, unknown}
-          end
-
-        {:ok, %{type: :regular}} ->
-          {:cont, :ok}
-
-        {:error, :enoent} ->
-          {:cont, :ok}
-
-        {:error, reason} ->
-          {:halt, {:unknown, {:declared_pattern_traversal, directory, reason}}}
-
-        _other ->
-          {:halt, {:unknown, {:unsupported_declared_pattern_root, directory}}}
-      end
+      validate_pattern_directory(root, directory, opts)
     end)
+  end
+
+  defp validate_pattern_directory(root, directory, opts) do
+    case File.lstat(directory) do
+      {:ok, %{type: :directory}} ->
+        case validate_selected_ownership(root, directory, opts) do
+          :ok -> {:cont, :ok}
+          unknown -> {:halt, unknown}
+        end
+
+      {:ok, %{type: :regular}} ->
+        {:cont, :ok}
+
+      {:error, :enoent} ->
+        {:cont, :ok}
+
+      {:error, reason} ->
+        {:halt, {:unknown, {:declared_pattern_traversal, directory, reason}}}
+
+      _other ->
+        {:halt, {:unknown, {:unsupported_declared_pattern_root, directory}}}
+    end
   end
 
   defp validate_selected_ownership(root, directory, opts) do
@@ -290,21 +301,25 @@ defmodule Blitz.TestState.FileFingerprint do
 
     case File.ls(directory) do
       {:ok, names} ->
-        Enum.reduce_while(Enum.sort(names), {:ok, files, counters}, fn name, {:ok, acc, counts} ->
-          path = Path.join(directory, name)
-
-          case walk_entry(root, path, opts, acc, counts) do
-            {:ok, next, next_counts} -> {:cont, {:ok, next, next_counts}}
-            {:unknown, _reason} = unknown -> {:halt, unknown}
-          end
-        end)
-        |> case do
-          {:ok, paths, counts} -> {:ok, Enum.sort(paths), counts}
-          unknown -> unknown
-        end
+        walk_children(names, root, directory, opts, files, counters)
 
       {:error, reason} ->
         {:unknown, {:traversal, Path.relative_to(directory, root), reason}}
+    end
+  end
+
+  defp walk_children(names, root, directory, opts, files, counters) do
+    Enum.reduce_while(Enum.sort(names), {:ok, files, counters}, fn name, {:ok, acc, counts} ->
+      path = Path.join(directory, name)
+
+      case walk_entry(root, path, opts, acc, counts) do
+        {:ok, next, next_counts} -> {:cont, {:ok, next, next_counts}}
+        {:unknown, _reason} = unknown -> {:halt, unknown}
+      end
+    end)
+    |> case do
+      {:ok, paths, counts} -> {:ok, Enum.sort(paths), counts}
+      unknown -> unknown
     end
   end
 
@@ -350,19 +365,23 @@ defmodule Blitz.TestState.FileFingerprint do
 
       case File.lstat(absolute) do
         {:ok, %{type: :directory}} ->
-          case walk(absolute, absolute, opts, [], counts) do
-            {:ok, children, next_counts} ->
-              child_paths = Enum.map(children, &relative_key(root, Path.join(absolute, &1)))
-              read_paths(root, child_paths, acc, next_counts, errors, opts)
-
-            {:unknown, reason} ->
-              {acc, counts, [reason | errors]}
-          end
+          read_explicit_directory(root, absolute, {acc, counts, errors}, opts)
 
         _file ->
           read_entry(root, relative, acc, counts, errors, opts)
       end
     end)
+  end
+
+  defp read_explicit_directory(root, absolute, {acc, counts, errors}, opts) do
+    case walk(absolute, absolute, opts, [], counts) do
+      {:ok, children, next_counts} ->
+        child_paths = Enum.map(children, &relative_key(root, Path.join(absolute, &1)))
+        read_paths(root, child_paths, acc, next_counts, errors, opts)
+
+      {:unknown, reason} ->
+        {acc, counts, [reason | errors]}
+    end
   end
 
   defp read_entry(root, relative, entries, counters, reasons, opts) do
@@ -423,29 +442,30 @@ defmodule Blitz.TestState.FileFingerprint do
          {:ok, %{type: :regular} = target_stat} <- File.stat(target, time: :posix) do
       {entry, counters} = stream_file(target, target_stat, counters, opts)
 
-      case File.lstat(path, time: :posix) do
-        {:ok, after_stat} ->
-          if signature(before) == signature(after_stat) do
-            {Map.merge(entry, %{
-               kind: :symlink,
-               link: link,
-               target: target,
-               identity: signature(before),
-               target_identity: signature(target_stat)
-             }), counters}
-          else
-            {%{status: :unknown, kind: :symlink, reason: :changed_during_snapshot}, counters}
-          end
+      link_identity = %{
+        kind: :symlink,
+        link: link,
+        target: target,
+        identity: signature(before),
+        target_identity: signature(target_stat)
+      }
 
-        {:error, _reason} ->
-          {%{status: :unknown, kind: :symlink, reason: :changed_during_snapshot}, counters}
-      end
+      {verify_link(path, entry, link_identity), counters}
     else
       false ->
         {%{status: :unknown, kind: :symlink, reason: :undeclared_symlink_target}, counters}
 
       _error ->
         {%{status: :unknown, kind: :symlink, reason: :unreadable_or_directory_symlink}, counters}
+    end
+  end
+
+  defp verify_link(path, entry, identity) do
+    with {:ok, current} <- File.lstat(path, time: :posix),
+         true <- signature(current) == identity.identity do
+      Map.merge(entry, identity)
+    else
+      _changed -> %{status: :unknown, kind: :symlink, reason: :changed_during_snapshot}
     end
   end
 
@@ -661,11 +681,13 @@ defmodule Blitz.TestState.FileFingerprint do
 
     case File.lstat(path) do
       {:ok, %{type: :symlink}} ->
-        with {:ok, link} <- File.read_link(path) do
-          replacement = Path.expand(link, Path.dirname(path))
-          resolve_components(Path.split(replacement) ++ rest, "", depth + 1)
-        else
-          {:error, reason} -> {:unknown, {:symlink_resolution, reason}}
+        case File.read_link(path) do
+          {:ok, link} ->
+            replacement = Path.expand(link, Path.dirname(path))
+            resolve_components(Path.split(replacement) ++ rest, "", depth + 1)
+
+          {:error, reason} ->
+            {:unknown, {:symlink_resolution, reason}}
         end
 
       {:ok, _stat} ->

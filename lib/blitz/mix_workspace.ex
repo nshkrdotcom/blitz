@@ -189,23 +189,22 @@ defmodule Blitz.MixWorkspace do
       end)
       |> Enum.uniq()
 
-    Enum.reduce(paths, %{}, fn project, seen ->
-      case FileFingerprint.canonical_root(Path.expand(project, workspace.root)) do
-        {:ok, canonical} ->
-          if Map.has_key?(seen, canonical),
-            do:
-              Mix.raise(
-                "duplicate workspace directory aliases: #{seen[canonical]} and #{project}"
-              )
-
-          Map.put(seen, canonical, project)
-
-        {:unknown, reason} ->
-          Mix.raise("cannot resolve workspace project #{project}: #{inspect(reason)}")
-      end
-    end)
-
+    _canonical_paths = Enum.reduce(paths, %{}, &register_project_root!(&1, &2, workspace.root))
     paths
+  end
+
+  defp register_project_root!(project, seen, root) do
+    case FileFingerprint.canonical_root(Path.expand(project, root)) do
+      {:ok, canonical} ->
+        if previous = seen[canonical] do
+          Mix.raise("duplicate workspace directory aliases: #{previous} and #{project}")
+        end
+
+        Map.put(seen, canonical, project)
+
+      {:unknown, reason} ->
+        Mix.raise("cannot resolve workspace project #{project}: #{inspect(reason)}")
+    end
   end
 
   defp normalize_task!(name, config) do

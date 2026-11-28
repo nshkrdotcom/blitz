@@ -46,7 +46,7 @@ defmodule Blitz.TestState.Hash do
   def short(value) when is_binary(value), do: binary_part(value, 0, min(byte_size(value), 12))
   def short(_value), do: "unknown"
 
-  @spec canonical(term()) :: observation(iodata())
+  @spec canonical(term()) :: observation(binary() | nonempty_list(iodata()))
   def canonical(nil), do: {:ok, "n"}
   def canonical(false), do: {:ok, "f"}
   def canonical(true), do: {:ok, "t"}

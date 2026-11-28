@@ -100,7 +100,7 @@ defmodule Blitz.TestStateTest do
     workspace(fn root, config ->
       seed!(config, [:compile])
       state = decision(config, :compile, ".")
-      assert state.decision == :skip
+      assert state.decision == :skip, inspect(state)
       assert state.coverage_source == :exact_task_state
       refute Map.has_key?(state, :baseline_available?)
       path = Store.index_path(Store.new(root), state.task_state_hash)
@@ -140,6 +140,8 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
+  # This integration uses multiple complete plans across four real Mix projects.
+  @tag timeout: 120_000
   test "source changes propagate through two-hop paths but acquisition ignores source-only edits" do
     workspace(fn root, config ->
       create_project(root, "apps/c")
@@ -154,16 +156,21 @@ defmodule Blitz.TestStateTest do
         "defmodule C do\n  def value, do: 2\nend\n"
       )
 
-      for task <- [:format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- ["apps/a", "apps/b", "apps/c"] do
-        assert decision(config, task, project).decision == :run
+      for task <- [:format, :compile, :test, :credo, :dialyzer, :docs] do
+        assert planned_decisions(config, task) == %{
+                 "apps/a" => :run,
+                 "apps/b" => :run,
+                 "apps/c" => :run,
+                 "apps/unrelated" => :skip
+               }
       end
 
-      for project <- ["apps/a", "apps/b", "apps/c", "apps/unrelated"] do
-        assert decision(config, :deps_get, project).decision == :skip
-      end
-
-      assert decision(config, :compile, "apps/unrelated").decision == :skip
+      assert planned_decisions(config, :deps_get) == %{
+               "apps/a" => :skip,
+               "apps/b" => :skip,
+               "apps/c" => :skip,
+               "apps/unrelated" => :skip
+             }
     end)
   end
 
@@ -681,6 +688,13 @@ defmodule Blitz.TestStateTest do
         assert [%{selected: 2}, %{selected: 2}] = Gate.await(task)
       end)
     end)
+  end
+
+  defp planned_decisions(config, task) do
+    Impact.plan(config, task).stages
+    |> Enum.flat_map(& &1.decisions)
+    |> Enum.filter(&(&1.task == task and &1.occurrence?))
+    |> Map.new(&{&1.command.id, &1.decision})
   end
 
   defp decision(config, task, project, opts \\ []) do

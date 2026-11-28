@@ -82,21 +82,27 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   @spec cache_observation(Command.t(), map(), String.t() | nil, keyword()) :: :ok
   def cache_observation(command, observation, input_hash, opts) do
-    with {:ok, restriction} <- acquisition_restriction(command.args) do
-      root = Path.expand(command.cd || File.cwd!())
-      pair = %{identity: observation["toolchain_identity"]}
+    case acquisition_restriction(command.args) do
+      {:ok, restriction} ->
+        root = Path.expand(command.cd || File.cwd!())
+        pair = %{identity: observation["toolchain_identity"]}
 
-      key =
-        cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash))
+        key =
+          cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash))
 
-      if reusable_observation?(observation),
-        do: remember(Keyword.get(opts, :memo), key, observation)
+        remember_observation(command, observation, key, opts)
 
-      remember_paths(command, observation, opts)
-      :ok
-    else
-      _unknown -> :ok
+      _unknown ->
+        :ok
     end
+  end
+
+  defp remember_observation(command, observation, key, opts) do
+    if reusable_observation?(observation),
+      do: remember(Keyword.get(opts, :memo), key, observation)
+
+    remember_paths(command, observation, opts)
+    :ok
   end
 
   @spec toolchain(Command.t()) :: {:ok, map()} | {:unknown, term()}
@@ -105,7 +111,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       with {:ok, mix} <- executable(command.command, command),
            {:ok, contents} <- Probe.read(mix, 65_536),
            {:ok, shebang} <- standard_mix_launcher(contents),
-           {:ok, elixir} <- FileFingerprint.canonical_path(Path.join(Path.dirname(mix), "elixir")),
+           {:ok, elixir} <- companion_path(mix),
            :ok <- verify_shebang(shebang, elixir, command),
            {:ok, elixir_contents} <- Probe.read(elixir, 1024 * 1024),
            {:ok, inspector} <- File.read(@script) do
@@ -169,18 +175,18 @@ defmodule Blitz.MixWorkspace.MixInspector do
           resources: %{cpu: 1, memory_mib: 128}
         })
 
-      with {:ok, _result} <- Probe.execute(child, timeout: 10_000),
-           {:ok, bytes} <- Probe.read(response, @maximum_response),
-           {:ok, decoded} <- decode_response(bytes, root) do
-        observation = Map.put(decoded, "toolchain_identity", pair.identity)
-
-        if reusable_observation?(observation),
-          do: remember(Keyword.get(opts, :memo), cache_key, observation)
-
-        remember_paths(command, observation, opts)
-        {:ok, observation}
-      end
+      read_inspection(child, response, root, {command, pair, cache_key, opts})
     end)
+  end
+
+  defp read_inspection(child, response, root, {command, pair, cache_key, opts}) do
+    with {:ok, _result} <- Probe.execute(child, timeout: 10_000),
+         {:ok, bytes} <- Probe.read(response, @maximum_response),
+         {:ok, decoded} <- decode_response(bytes, root) do
+      observation = Map.put(decoded, "toolchain_identity", pair.identity)
+      remember_observation(command, observation, cache_key, opts)
+      {:ok, observation}
+    end
   end
 
   defp request(command, restriction, opts) do
@@ -224,16 +230,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
     valid? = Enum.all?(required, &is_map(data[&1])) and Enum.all?(lists, &is_list(data[&1]))
 
-    if valid? and data["paths"]["root"] == root and
-         is_binary(data["context"]["env"]) and is_binary(data["context"]["target"]) and
-         is_binary(data["paths"]["lock"]) and is_binary(data["paths"]["deps"]) and
-         Enum.all?(data["aliases"], &is_binary/1) and
-         Enum.all?(data["opaque_tasks"], &is_binary/1) and
-         valid_lock?(data["lock"]) and valid_lock?(data["resolution_lock"]) and
-         valid_paths?(data["paths"], root) and valid_toolchain?(data["toolchain"]) and
-         valid_declarations?(data["declarations"]) and
-         valid_configuration?(data["semantic_config"]) and
-         valid_materialization?(data["materialization"]) do
+    if valid? and valid_project?(data, root) and valid_dependency_data?(data) do
       :ok
     else
       {:unknown, :invalid_inspector_schema}
@@ -241,6 +238,19 @@ defmodule Blitz.MixWorkspace.MixInspector do
   end
 
   defp validate_response(_data, _root), do: {:unknown, :invalid_inspector_status}
+
+  defp valid_project?(data, root) do
+    is_binary(data["context"]["env"]) and is_binary(data["context"]["target"]) and
+      Enum.all?(data["aliases"], &is_binary/1) and Enum.all?(data["opaque_tasks"], &is_binary/1) and
+      data["paths"]["root"] == root and valid_paths?(data["paths"], root) and
+      valid_toolchain?(data["toolchain"]) and valid_configuration?(data["semantic_config"])
+  end
+
+  defp valid_dependency_data?(data) do
+    valid_lock?(data["lock"]) and valid_lock?(data["resolution_lock"]) and
+      valid_declarations?(data["declarations"]) and
+      valid_materialization?(data["materialization"])
+  end
 
   defp valid_lock?(%{"status" => status, "entries" => entries, "digest" => digest}) do
     status in ["ok", "missing"] and is_map(entries) and
@@ -253,21 +263,30 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp valid_lock?(_lock), do: false
 
   defp valid_declarations?(declarations) do
-    Enum.all?(declarations, fn
-      %{"app" => app, "kind" => kind, "options" => options, "env" => env} = dep ->
-        is_binary(app) and app != "" and kind in ["path", "git", "hex"] and
-          is_list(options) and is_binary(env) and env != "" and
-          typed?(dep["requirement"]) and (is_nil(dep["lock"]) or typed?(dep["lock"])) and
-          is_boolean(dep["optional"]) and is_boolean(dep["override"]) and
-          restriction?(dep["only"]) and restriction?(dep["targets"]) and
-          is_list(dep["system_env"]) and Enum.all?(dep["system_env"], &environment_pair?/1) and
-          Enum.all?(options, &option?/1) and
-          (kind != "path" or (is_binary(dep["path"]) and Path.type(dep["path"]) == :absolute))
-
-      _other ->
-        false
-    end)
+    Enum.all?(declarations, &valid_declaration?/1)
   end
+
+  defp valid_declaration?(
+         %{"app" => app, "kind" => kind, "options" => options, "env" => env} = dep
+       ) do
+    is_binary(app) and app != "" and kind in ["path", "git", "hex"] and
+      is_list(options) and is_binary(env) and env != "" and
+      valid_dependency_options?(dep, options) and valid_dependency_path?(kind, dep["path"])
+  end
+
+  defp valid_declaration?(_declaration), do: false
+
+  defp valid_dependency_options?(dep, options) do
+    typed?(dep["requirement"]) and typed?(dep["lock"]) and
+      is_boolean(dep["optional"]) and is_boolean(dep["override"]) and
+      restriction?(dep["only"]) and restriction?(dep["targets"]) and
+      valid_system_env?(dep["system_env"]) and Enum.all?(options, &option?/1)
+  end
+
+  defp valid_system_env?(env), do: is_list(env) and Enum.all?(env, &environment_pair?/1)
+
+  defp valid_dependency_path?("path", path), do: is_binary(path) and Path.type(path) == :absolute
+  defp valid_dependency_path?(_kind, _path), do: true
 
   defp valid_materialization?(%{"status" => "unknown", "reason" => reason}), do: is_binary(reason)
 
@@ -335,8 +354,9 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   defp option?(_option), do: false
 
-  defp typed?(value)
-       when is_nil(value) or is_boolean(value) or is_binary(value) or is_number(value), do: true
+  defp typed?(value) when value in [nil, true, false], do: true
+
+  defp typed?(value) when is_binary(value) or is_number(value), do: true
 
   defp typed?(value) when is_list(value), do: Enum.all?(value, &typed?/1)
 
@@ -411,6 +431,9 @@ defmodule Blitz.MixWorkspace.MixInspector do
         {:unknown, :custom_mix_launcher}
     end
   end
+
+  defp companion_path(mix),
+    do: FileFingerprint.canonical_path(Path.join(Path.dirname(mix), "elixir"))
 
   defp verify_shebang("/usr/bin/env elixir", companion, command) do
     case executable("elixir", command) do

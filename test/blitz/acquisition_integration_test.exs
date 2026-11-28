@@ -30,6 +30,34 @@ defmodule Blitz.AcquisitionIntegrationTest do
     end)
   end
 
+  test "missing checkout recovery preserves unrelated project evidence" do
+    fixture(fn consumer, config ->
+      workspace = Path.dirname(consumer)
+      sibling = Path.join(workspace, "sibling")
+      File.mkdir_p!(Path.join(sibling, "test"))
+      File.write!(Path.join(sibling, "mix.exs"), project_source("[]", :acquisition_sibling))
+      File.write!(Path.join(sibling, "test/test_helper.exs"), "ExUnit.start()\n")
+
+      config = Keyword.merge(config, root: workspace, projects: ["consumer", "sibling"])
+
+      assert [%{selected: 3}, %{selected: 2}] =
+               Impact.run_many!(config, [:compile, :test], runner_opts: @quiet)
+
+      File.rm_rf!(Path.join(consumer, "deps/local_dependency"))
+
+      assert [%{skipped: 1} = compile, %{skipped: 1} = test] =
+               Impact.run_many!(config, [:compile, :test], runner_opts: @quiet)
+
+      assert tasks(compile) == ["deps_get", "compile"]
+      assert tasks(test) == ["test"]
+
+      assert Enum.all?(
+               compile.executed_results ++ test.executed_results,
+               &(&1.project_path == "consumer")
+             )
+    end)
+  end
+
   test "acquisition publishes its materialized post-lock identity" do
     fixture(fn root, config ->
       refute File.exists?(Path.join(root, "mix.lock"))
@@ -73,7 +101,13 @@ defmodule Blitz.AcquisitionIntegrationTest do
       assert [%{exit_code: 0, failure_kind: :startup_error}] = error.failures
       assert hd(error.failures).failure_reason =~ "required artifacts are missing"
       assert length(error.results) == 1
-      refute File.exists?(Path.join(root, "_build/test/lib/acquisition_consumer"))
+
+      refute File.exists?(
+               Path.join(
+                 root,
+                 "_build/test/lib/acquisition_consumer/ebin/acquisition_consumer.app"
+               )
+             )
     end)
   end
 
@@ -98,7 +132,13 @@ defmodule Blitz.AcquisitionIntegrationTest do
 
       assert [%{exit_code: 7, failure_kind: :exit}] = error.failures
       assert length(error.results) == 1
-      refute File.exists?(Path.join(root, "_build/test/lib/acquisition_consumer"))
+
+      refute File.exists?(
+               Path.join(
+                 root,
+                 "_build/test/lib/acquisition_consumer/ebin/acquisition_consumer.app"
+               )
+             )
     end)
   end
 
@@ -239,11 +279,11 @@ defmodule Blitz.AcquisitionIntegrationTest do
     end
   end
 
-  defp project_source(deps) do
+  defp project_source(deps, app \\ :acquisition_consumer) do
     """
     defmodule AcquisitionConsumer.MixProject do
       use Mix.Project
-      def project, do: [app: :acquisition_consumer, version: "0.1.0", deps: #{deps}]
+      def project, do: [app: #{inspect(app)}, version: "0.1.0", deps: #{deps}]
     end
     """
   end

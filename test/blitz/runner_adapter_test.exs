@@ -126,7 +126,11 @@ defmodule Blitz.RunnerAdapterTest do
         stages,
         Keyword.merge([announce?: false, emit_output?: false], options),
         Adapter,
-        context, provider: provider(budget), executor: executor(owner), event_sink: owner)
+        context,
+        provider: provider(budget),
+        executor: executor(owner),
+        event_sink: owner
+      )
     end)
   end
 
@@ -483,7 +487,9 @@ defmodule Blitz.RunnerAdapterTest do
       run(
         [%{commands: [command("failed", "failed"), command("pending", "pending")]}],
         %{block_prepare: 0, prepare_hook: fn _item -> cleanup_guard(owner) end},
-        fixture(), fail_fast?: true)
+        fixture(),
+        fail_fast?: true
+      )
 
     assert_receive {:prepare, 0, preparation, true}, 30_000
     assert_receive {:guard_ready, ^preparation, guard}, 30_000

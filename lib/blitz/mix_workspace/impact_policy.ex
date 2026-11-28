@@ -37,6 +37,28 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     allowed = if scope == :outer, do: @outer, else: @per_task
     opts = Keyword.validate!(opts, allowed)
 
+    validate_scalar_options!(opts)
+
+    validate_mapper!(opts[:command_mapper])
+
+    if Keyword.has_key?(opts, :retention) and
+         opts[:retention] not in [:compact, :audit, "compact", "audit"],
+       do: raise(ArgumentError, "retention must be :compact or :audit")
+
+    if Keyword.has_key?(opts, :impact_policy), do: policy!(opts[:impact_policy])
+
+    if Keyword.has_key?(opts, :runner_opts),
+      do: Blitz.Runner.validate_options!(opts[:runner_opts])
+
+    opts
+  end
+
+  defp validate_mapper!(mapper) when is_nil(mapper) or is_function(mapper, 1), do: :ok
+
+  defp validate_mapper!(_mapper),
+    do: raise(ArgumentError, "command_mapper must be a unary function or nil")
+
+  defp validate_scalar_options!(opts) do
     Enum.each([:dry_run, :force, :explain], fn key ->
       if Keyword.has_key?(opts, key) and not is_boolean(opts[key]),
         do: raise(ArgumentError, "#{key} must be boolean")
@@ -51,21 +73,6 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
            not (is_list(opts[key]) and Enum.all?(opts[key], &is_binary/1)),
          do: raise(ArgumentError, "#{key} must be a list of paths")
     end)
-
-    if Keyword.has_key?(opts, :command_mapper) and
-         not (is_nil(opts[:command_mapper]) or is_function(opts[:command_mapper], 1)),
-       do: raise(ArgumentError, "command_mapper must be a unary function or nil")
-
-    if Keyword.has_key?(opts, :retention) and
-         opts[:retention] not in [:compact, :audit, "compact", "audit"],
-       do: raise(ArgumentError, "retention must be :compact or :audit")
-
-    if Keyword.has_key?(opts, :impact_policy), do: policy!(opts[:impact_policy])
-
-    if Keyword.has_key?(opts, :runner_opts),
-      do: Blitz.Runner.validate_options!(opts[:runner_opts])
-
-    opts
   end
 
   def policy!(policy) do
@@ -136,84 +143,83 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
   def classify(command, config, state, opts) do
     actual_task = standard_task(command)
-    inspected? = is_map(state[:inspection]) and is_map(state[:toolchain])
-    task = if inspected?, do: actual_task
-    aliased? = task && List.first(command.args) in Map.get(state, :aliases, [])
-    opaque_config? = task && List.first(command.args) in Map.get(state, :opaque_tasks, [])
-    mapper? = not is_nil(opts[:command_mapper])
-    mapper_key = opts[:command_mapper_cache_key]
-    callback? = is_function(config.env) or is_tuple(config.env)
-    callback_ok? = not callback? or not is_nil(config.cache_key)
-    opaque_mapper? = mapper? and is_nil(mapper_key)
-    opaque_env? = callback? and is_nil(config.cache_key)
-    task = if aliased? || opaque_config?, do: nil, else: task
+    task = inspected_task(actual_task, command.args, state)
     mutable_format? = actual_task == :format and not check_format?(tl(command.args))
 
-    {known_format_targets?, owned_format_targets?} =
+    {known_targets?, owned_targets?} =
       if actual_task == :format, do: format_target_scope(command, state, opts), else: {true, true}
 
-    consumer_key? = not is_nil(config.cache_key) or (mapper? and not is_nil(mapper_key))
+    {opaque_env?, opaque_mapper?, consumer_key?} = callback_scope(config, opts)
 
     kind =
-      cond do
-        opaque_mapper? ->
-          :opaque_writer
-
-        opaque_env? ->
-          :opaque_writer
-
-        mutable_format? ->
-          if(task == :format and owned_format_targets?, do: :writer, else: :opaque_writer)
-
-        task == :deps_get ->
-          :acquisition
-
-        task in [:format, :compile, :test, :credo, :dialyzer, :docs] ->
-          :validation
-
-        consumer_key? ->
-          :validation
-
-        true ->
-          :opaque_writer
-      end
-
-    reusable? =
-      config.cache? and callback_ok? and not opaque_mapper? and known_format_targets? and
-        kind in [:validation, :acquisition]
+      task_kind(task, {
+        opaque_env? or opaque_mapper?,
+        mutable_format?,
+        owned_targets?,
+        consumer_key?
+      })
 
     reason =
-      cond do
-        not config.cache? ->
-          "task cache? is false"
-
-        not callback_ok? ->
-          "task env callback requires cache_key"
-
-        opaque_mapper? ->
-          "command_mapper requires command_mapper_cache_key"
-
-        mutable_format? ->
-          "format may write tracked inputs"
-
-        not known_format_targets? ->
-          "formatter targets are outside known owned or explicitly declared inputs"
-
-        kind == :opaque_writer ->
-          "custom or aliased task requires a stable validation cache_key"
-
-        true ->
-          nil
-      end
+      reuse_restriction(
+        kind,
+        {config.cache?, opaque_env?, opaque_mapper?, mutable_format?, known_targets?}
+      )
 
     %{
       kind: kind,
       task: task || :custom,
-      reusable?: reusable?,
+      reusable?: is_nil(reason),
       reason: reason,
-      unknown_read_scope?: not owned_format_targets?
+      unknown_read_scope?: not owned_targets?
     }
   end
+
+  defp inspected_task(task, [name | _], state) when not is_nil(task) do
+    if is_map(state[:inspection]) and is_map(state[:toolchain]) and
+         name not in Map.get(state, :aliases, []) and
+         name not in Map.get(state, :opaque_tasks, []),
+       do: task
+  end
+
+  defp inspected_task(_task, _args, _state), do: nil
+
+  defp callback_scope(config, opts) do
+    mapper? = not is_nil(opts[:command_mapper])
+    mapper_key? = not is_nil(opts[:command_mapper_cache_key])
+    env_callback? = is_function(config.env) or is_tuple(config.env)
+    task_key? = not is_nil(config.cache_key)
+
+    {env_callback? and not task_key?, mapper? and not mapper_key?,
+     task_key? or (mapper? and mapper_key?)}
+  end
+
+  defp task_kind(_task, {true, _, _, _}), do: :opaque_writer
+  defp task_kind(:format, {false, true, true, _}), do: :writer
+  defp task_kind(_task, {false, true, _, _}), do: :opaque_writer
+  defp task_kind(:deps_get, _scope), do: :acquisition
+
+  defp task_kind(task, _scope) when task in [:format, :compile, :test, :credo, :dialyzer, :docs],
+    do: :validation
+
+  defp task_kind(_task, {false, false, _, true}), do: :validation
+  defp task_kind(_task, _scope), do: :opaque_writer
+
+  defp reuse_restriction(_kind, {false, _, _, _, _}), do: "task cache? is false"
+  defp reuse_restriction(_kind, {true, true, _, _, _}), do: "task env callback requires cache_key"
+
+  defp reuse_restriction(_kind, {true, false, true, _, _}),
+    do: "command_mapper requires command_mapper_cache_key"
+
+  defp reuse_restriction(_kind, {true, false, false, true, _}),
+    do: "format may write tracked inputs"
+
+  defp reuse_restriction(_kind, {true, false, false, false, false}),
+    do: "formatter targets are outside known owned or explicitly declared inputs"
+
+  defp reuse_restriction(:opaque_writer, _scope),
+    do: "custom or aliased task requires a stable validation cache_key"
+
+  defp reuse_restriction(_kind, _scope), do: nil
 
   def standard_task(%Command{command: executable, args: [task | _]}) do
     if Path.basename(executable) == "mix", do: @builtins[task]
@@ -234,10 +240,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
           String.starts_with?(arg, "--migrate=") ->
             {false, false}
 
-          arg in ["--dry-run", "--no-exit", "--color", "--no-color"] ->
-            {checked, safe}
-
-          arg == "--dot-formatter" ->
+          arg in ["--dry-run", "--no-exit", "--color", "--no-color", "--dot-formatter"] ->
             {checked, safe}
 
           String.starts_with?(arg, "--dot-formatter=") ->
@@ -256,18 +259,19 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
   defp format_target_scope(command, state, opts) do
     root = command.cd || state[:root] || File.cwd!()
+    state_root = state[:root] || root
 
     known =
       state
       |> Map.get(:entries, %{})
       |> Map.keys()
-      |> Enum.map(&Path.expand(&1, state[:root] || root))
+      |> Enum.map(&Path.expand(&1, state_root))
       |> MapSet.new()
 
     owned =
       state
       |> Map.get(:discovered_paths, MapSet.new())
-      |> Enum.map(&Path.expand(&1, state[:root] || root))
+      |> Enum.map(&Path.expand(&1, state_root))
       |> MapSet.new()
 
     declared = Keyword.get(opts, :declared_input_paths, []) |> MapSet.new()
@@ -279,23 +283,22 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
       matches = target |> Path.expand(root) |> Path.wildcard(match_dot: true)
 
       known? =
-        matches != [] and
-          Enum.all?(matches, fn path ->
-            MapSet.member?(known, path) or MapSet.member?(declared, path)
-          end)
+        paths_in_scope?(matches, &(MapSet.member?(known, &1) or MapSet.member?(declared, &1)))
 
       owned? =
-        matches != [] and
-          Enum.all?(matches, fn path ->
-            MapSet.member?(owned, path) and
-              (path == root or String.starts_with?(path, root <> "/"))
-          end)
+        paths_in_scope?(matches, fn path ->
+          MapSet.member?(owned, path) and
+            (path == root or String.starts_with?(path, root <> "/"))
+        end)
 
       {all_known and known?, all_owned and owned?}
     end)
   rescue
     _error -> {false, false}
   end
+
+  defp paths_in_scope?([], _in_scope?), do: false
+  defp paths_in_scope?(paths, in_scope?), do: Enum.all?(paths, in_scope?)
 
   defp format_targets([]), do: []
   defp format_targets(["--dot-formatter", _path | rest]), do: format_targets(rest)

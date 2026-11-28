@@ -256,6 +256,7 @@ defmodule Blitz.Bench do
       seed: opts.seed,
       run_id: opts.run_id,
       fixture: fixture.manifest,
+      fixture_path: opts.fixture_dir,
       expected_work: fixture.expected,
       work_equivalent: validation.ok?,
       work_mismatch: validation.reasons,
@@ -357,13 +358,14 @@ defmodule Blitz.Bench do
           ]
 
           command =
-            Blitz.command(
+            [
               id: id,
               command: executable,
               args: args,
-              resources: [cpu: 1, memory_mib: 384 + opts.allocation_mib],
               output_path: Path.join(log_base, id <> ".log")
-            )
+            ]
+            |> raw_resource_options(opts)
+            |> Blitz.command()
 
           %{
             command: command,
@@ -379,8 +381,8 @@ defmodule Blitz.Bench do
         script_sha256: digest(File.read!(Path.join(__DIR__, "job.exs"))),
         allocation_mib: opts.allocation_mib,
         delay_ms: opts.delay_ms,
-        estimated_cpu: 1,
-        estimated_memory_mib: 384 + opts.allocation_mib
+        estimated_cpu: if(opts.estimates == "controlled", do: 1),
+        estimated_memory_mib: if(opts.estimates == "controlled", do: 384 + opts.allocation_mib)
       }
 
       %{
@@ -392,6 +394,11 @@ defmodule Blitz.Bench do
       }
     end
   end
+
+  defp raw_resource_options(command, %{estimates: "controlled", allocation_mib: allocation}),
+    do: Keyword.put(command, :resources, cpu: 1, memory_mib: 384 + allocation)
+
+  defp raw_resource_options(command, _opts), do: command
 
   defp prepare_workspace!(opts) do
     remote? = opts.scenario == "workspace-missing-deps"
@@ -746,6 +753,8 @@ defmodule Blitz.Bench do
       architecture: :erlang.system_info(:system_architecture) |> to_string(),
       elixir: System.version(),
       otp: System.otp_release(),
+      erts: :erlang.system_info(:version) |> to_string(),
+      comparison_scope: comparison_scope(budget),
       parent_schedulers: System.schedulers_online(),
       cpu:
         Map.take(budget, [
@@ -765,6 +774,38 @@ defmodule Blitz.Bench do
           :telemetry_status
         ])
     }
+  end
+
+  defp comparison_scope(budget) do
+    affinity =
+      case File.read("/proc/self/status") do
+        {:ok, status} -> Blitz.Resources.affinity_ids(status)
+        _other -> nil
+      end
+
+    limits =
+      Enum.map(budget.groups, fn {kind, controllers, path} ->
+        files =
+          case kind do
+            "cgroup2" -> ~w(cpu.max memory.max memory.high)
+            "cgroup" -> ~w(cpu.cfs_quota_us cpu.cfs_period_us memory.limit_in_bytes)
+          end
+
+        values =
+          Map.new(files, fn name ->
+            value =
+              case File.read(Path.join(path, name)) do
+                {:ok, contents} -> String.trim(contents)
+                _other -> nil
+              end
+
+            {name, value}
+          end)
+
+        {kind, controllers, path, values}
+      end)
+
+    %{affinity: affinity, limits: Enum.sort(limits)}
   end
 
   defp telemetry(_budget, false),
@@ -853,20 +894,21 @@ defmodule Blitz.Bench do
     supported? = modern?() and opts.mode not in ["baseline", "sequential"]
     available? = observations != [] or (supported? and outcome.records == [])
     metrics = [:output_chunks, :output_bytes, :output_lines, :output_emit_us, :output_io_us]
+    unavailable = "this execution path/version has no output instrumentation"
+    complete = Enum.count(observations, &Map.get(&1.fields, :complete?, false))
+    total = length(observations)
 
     values =
       Map.new(metrics, fn key ->
         value = if available?, do: Enum.sum(Enum.map(observations, &Map.fetch!(&1.fields, key)))
-        {key, measurement(value, "this execution path/version has no output instrumentation")}
+        {key, measurement(value, unavailable)}
       end)
 
     Map.merge(values, %{
-      observations: length(observations),
-      complete?:
-        available? and length(observations) == length(outcome.records) and
-          Enum.all?(observations, &Map.get(&1.fields, :complete?, false)),
-      partial_observations:
-        Enum.count(observations, &(not Map.get(&1.fields, :complete?, false))),
+      observations: measurement(if(available?, do: total), unavailable),
+      complete?: available? and complete == total and total == length(outcome.records),
+      complete_observations: measurement(if(available?, do: complete), unavailable),
+      partial_observations: measurement(if(available?, do: total - complete), unavailable),
       timing_scope:
         "completed emit/flush processing and completed raw-log/display IO calls; in-flight crash work is not estimated"
     })

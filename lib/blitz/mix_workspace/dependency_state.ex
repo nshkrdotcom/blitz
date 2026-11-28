@@ -34,7 +34,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     {keys, context} =
       Enum.reduce(commands, {%{}, context}, fn {id, command}, {keys, context} ->
-        {key, context} = enumerate(command, id, context, MapSet.new())
+        {key, context} = enumerate(command, id, context, %{})
         {Map.put(keys, id, key), context}
       end)
 
@@ -64,7 +64,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       extra: nil
     }
 
-    {key, context} = enumerate(command, command.id, context, MapSet.new())
+    {key, context} = enumerate(command, command.id, context, %{})
     state(key, command.id, context)
   end
 
@@ -74,22 +74,26 @@ defmodule Blitz.MixWorkspace.DependencyState do
     with :ok <- same_materialization_context(state, command),
          %{"materialization" => materialization} <- Map.get(state, :inspection),
          %{"status" => "ok", "required" => required} <- materialization do
-      Enum.reduce_while(required, {:ok, []}, fn entry, {:ok, missing} ->
-        case check_required(entry) do
-          :ok -> {:cont, {:ok, missing}}
-          {:missing, reason} -> {:cont, {:ok, [reason | missing]}}
-          {:unknown, _reason} = unknown -> {:halt, unknown}
-        end
-      end)
-      |> case do
-        {:ok, []} -> {:ok, :present}
-        {:ok, missing} -> {:missing, Enum.reverse(missing)}
-        unknown -> unknown
-      end
+      check_materialized(required)
     else
       {:unknown, _reason} = unknown -> unknown
       %{"status" => "unknown", "reason" => reason} -> {:unknown, {:materialization, reason}}
       _other -> {:unknown, :unknown_materialization_scope}
+    end
+  end
+
+  defp check_materialized(required) do
+    Enum.reduce_while(required, {:ok, []}, fn entry, {:ok, missing} ->
+      case check_required(entry) do
+        :ok -> {:cont, {:ok, missing}}
+        {:missing, reason} -> {:cont, {:ok, [reason | missing]}}
+        {:unknown, _reason} = unknown -> {:halt, unknown}
+      end
+    end)
+    |> case do
+      {:ok, []} -> {:ok, :present}
+      {:ok, missing} -> {:missing, Enum.reverse(missing)}
+      unknown -> unknown
     end
   end
 
@@ -110,38 +114,47 @@ defmodule Blitz.MixWorkspace.DependencyState do
     with scope when is_map(scope) <- Map.get(state, :acquisition_scope),
          {:ok, restriction} <- MixInspector.acquisition_restriction(command.args),
          true <- restriction.acquisition? do
-      env = Map.new(command.env)
-      requested_env = env["MIX_ENV"]
-      requested_target = env["MIX_TARGET"]
-      deps_path = env["MIX_DEPS_PATH"]
-      root = Path.expand(command.cd || File.cwd!())
-
-      cond do
-        FileFingerprint.canonical_root(root) != {:ok, scope.root} ->
-          {:error, "dependency preflight cwd differs from the dependent project"}
-
-        requested_env && requested_env != scope.env ->
-          {:error, "dependency preflight MIX_ENV conflicts with the dependent command"}
-
-        requested_target && requested_target != scope.target ->
-          {:error, "dependency preflight MIX_TARGET conflicts with the dependent command"}
-
-        deps_path && Path.expand(deps_path, root) != scope.deps_path ->
-          {:error, "dependency preflight MIX_DEPS_PATH conflicts with the dependent command"}
-
-        restriction.only && restriction.only != scope.env ->
-          {:error,
-           "dependency preflight --only #{restriction.only} cannot cover the dependent #{scope.env} environment"}
-
-        true ->
-          :ok
-      end
+      check_acquisition_command(scope, command, restriction)
     else
       false -> {:unknown, :nonstandard_acquisition_command}
       {:unknown, _reason} = unknown -> unknown
       _other -> {:unknown, :unknown_acquisition_scope}
     end
   end
+
+  defp check_acquisition_command(scope, command, restriction) do
+    env = Map.new(command.env)
+    requested_env = env["MIX_ENV"]
+    requested_target = env["MIX_TARGET"]
+    deps_path = env["MIX_DEPS_PATH"]
+    root = Path.expand(command.cd || File.cwd!())
+
+    cond do
+      FileFingerprint.canonical_root(root) != {:ok, scope.root} ->
+        {:error, "dependency preflight cwd differs from the dependent project"}
+
+      conflicting_value?(requested_env, scope.env) ->
+        {:error, "dependency preflight MIX_ENV conflicts with the dependent command"}
+
+      conflicting_value?(requested_target, scope.target) ->
+        {:error, "dependency preflight MIX_TARGET conflicts with the dependent command"}
+
+      conflicting_path?(deps_path, root, scope.deps_path) ->
+        {:error, "dependency preflight MIX_DEPS_PATH conflicts with the dependent command"}
+
+      conflicting_value?(restriction.only, scope.env) ->
+        {:error,
+         "dependency preflight --only #{restriction.only} cannot cover the dependent #{scope.env} environment"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp conflicting_value?(nil, _expected), do: false
+  defp conflicting_value?(value, expected), do: value != expected
+  defp conflicting_path?(nil, _root, _expected), do: false
+  defp conflicting_path?(path, root, expected), do: Path.expand(path, root) != expected
 
   @spec compatible_scopes?(map(), map()) :: :ok | {:error, String.t()} | {:unknown, term()}
   def compatible_scopes?(%{acquisition_scope: downstream}, %{acquisition_scope: acquisition})
@@ -183,27 +196,26 @@ defmodule Blitz.MixWorkspace.DependencyState do
         applicable =
           Enum.filter(declarations, fn declaration ->
             declaration["kind"] in ["git", "hex"] and
-              (is_nil(resolution_env) or is_nil(declaration["only"]) or
-                 resolution_env in declaration["only"]) and
-              (is_nil(declaration["targets"]) or target in declaration["targets"])
+              applicable?(declaration, resolution_env, target)
           end)
 
-        apps = Enum.map(applicable, & &1["app"])
-        unambiguous? = length(apps) == length(Enum.uniq(apps))
-
-        direct_missing? =
-          Enum.any?(applicable, fn declaration ->
-            destination = Path.join(paths["deps"], declaration["app"])
-            match?({:error, :enoent}, File.stat(destination))
-          end)
-
-        unambiguous? and applicable != [] and
-          (lock["status"] == "missing" or direct_missing? or
-             match?({:error, :enoent}, File.stat(paths["deps"])))
+        missing_remote_inputs?(applicable, lock, paths["deps"])
 
       _other ->
         false
     end
+  end
+
+  defp missing_remote_inputs?([], _lock, _deps), do: false
+
+  defp missing_remote_inputs?(applicable, lock, deps) do
+    apps = Enum.map(applicable, & &1["app"])
+    unambiguous? = length(apps) == length(Enum.uniq(apps))
+
+    missing_checkout? =
+      Enum.any?(apps, &match?({:error, :enoent}, File.stat(Path.join(deps, &1))))
+
+    unambiguous? and (lock["status"] == "missing" or missing_checkout?)
   end
 
   defp enumerate(command, public_id, context, visiting) do
@@ -221,7 +233,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     key = {root, context_hash(inspection_command, context.opts)}
 
     cond do
-      MapSet.member?(visiting, root) ->
+      Map.has_key?(visiting, root) ->
         node = unknown_node(root, public_id, {:dependency_cycle, root})
         {key, %{context | nodes: Map.put(context.nodes, key, node)}}
 
@@ -235,32 +247,36 @@ defmodule Blitz.MixWorkspace.DependencyState do
          %{context | nodes: Map.put(context.nodes, key, unknown_node(root, public_id, reason))}}
 
       true ->
-        basic = prepare_basic(root, inspection_command, context)
-        context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
-        {extra, context} = workspace_inputs(context, basic)
-
-        input_hash =
-          if basic.files_hash && extra.hash,
-            do: Hash.hash("inspection-inputs", {basic.files_hash, extra.hash}),
-            else: nil
-
-        inspect_opts = Keyword.put(context.opts, :input_hash, input_hash)
-        inspector = Keyword.get(context.opts, :inspector, &MixInspector.inspect/2)
-
-        observation =
-          if inspection_capacity?(context.opts) do
-            inspector.(%{inspection_command | cd: root}, inspect_opts)
-          else
-            {:unknown, :inspection_capacity_unavailable}
-          end
-
-        node = build_node(root, public_id, basic, extra, observation, inspection_command, context)
-        context = %{context | nodes: Map.put(context.nodes, key, node)}
-        visiting = MapSet.put(visiting, root)
-        {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
-        node = %{node | edges: edges}
-        {key, %{context | nodes: Map.put(context.nodes, key, node)}}
+        inspect_node(key, public_id, inspection_command, context, visiting)
     end
+  end
+
+  defp inspect_node({root, _context_hash} = key, public_id, inspection_command, context, visiting) do
+    basic = prepare_basic(root, inspection_command, context)
+    context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
+    {extra, context} = workspace_inputs(context, basic)
+
+    input_hash =
+      if basic.files_hash && extra.hash,
+        do: Hash.hash("inspection-inputs", {basic.files_hash, extra.hash}),
+        else: nil
+
+    inspect_opts = Keyword.put(context.opts, :input_hash, input_hash)
+    inspector = Keyword.get(context.opts, :inspector, &MixInspector.inspect/2)
+
+    observation =
+      if inspection_capacity?(context.opts) do
+        inspector.(%{inspection_command | cd: root}, inspect_opts)
+      else
+        {:unknown, :inspection_capacity_unavailable}
+      end
+
+    node = build_node(root, public_id, basic, extra, observation, inspection_command, context)
+    context = %{context | nodes: Map.put(context.nodes, key, node)}
+    visiting = Map.put(visiting, root, true)
+    {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
+    node = %{node | edges: edges}
+    {key, %{context | nodes: Map.put(context.nodes, key, node)}}
   end
 
   defp enumerate_edges(%{inspection: nil}, _command, context, _visiting), do: {[], context}
@@ -274,9 +290,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
         )
 
     declarations
-    |> Enum.filter(fn {declaration, _direct?} -> declaration["kind"] == "path" end)
     |> Enum.filter(fn {declaration, direct?} ->
-      not direct? or applicable_declaration?(declaration, node.inspection, command)
+      declaration["kind"] == "path" and
+        (not direct? or applicable_declaration?(declaration, node.inspection, command))
     end)
     |> Enum.uniq_by(fn {declaration, _direct?} ->
       {declaration["app"], declaration["path"], declaration["env"], declaration["system_env"]}
@@ -386,33 +402,14 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp state_with_closures(key, public_id, context, memo) do
     node = Map.fetch!(context.nodes, key)
-    {source, memo} = closure(key, :source, context.nodes, memo, MapSet.new())
-    {declaration, memo} = closure(key, :declaration, context.nodes, memo, MapSet.new())
-    {stability, memo} = closure(key, :stability, context.nodes, memo, MapSet.new())
+    {source, memo} = closure(key, :source, context.nodes, memo, %{})
+    {declaration, memo} = closure(key, :declaration, context.nodes, memo, %{})
+    {stability, memo} = closure(key, :stability, context.nodes, memo, %{})
     roots = reachable_roots(key, context.nodes, MapSet.new()) |> MapSet.to_list() |> Enum.sort()
 
-    active_dependencies =
-      roots
-      |> Enum.flat_map(fn root ->
-        case Map.get(context.active, root) do
-          nil -> []
-          id -> [id]
-        end
-      end)
-      |> Enum.reject(&(&1 == public_id))
-      |> Enum.sort()
-
-    local_dependencies =
-      node.edges
-      |> Enum.filter(& &1.direct?)
-      |> Enum.flat_map(fn edge ->
-        case Map.get(context.active, edge.root) do
-          nil -> []
-          id -> [id]
-        end
-      end)
-      |> Enum.uniq()
-      |> Enum.sort()
+    dependencies = local_ids(roots, context.active) -- [public_id]
+    direct_roots = for %{direct?: true, root: root} <- node.edges, do: root
+    direct_dependencies = local_ids(direct_roots, context.active)
 
     reasons = closure_reasons(source) ++ closure_reasons(declaration)
     inspection = node.inspection
@@ -439,8 +436,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
         declaration_stability_hash: known_value(stability),
         workspace_invalidators_hash: node.extra_hash,
         dependencies: if(inspection, do: inspection["declarations"], else: []),
-        local_dependencies: local_dependencies,
-        transitive_local_dependencies: active_dependencies,
+        local_dependencies: direct_dependencies,
+        transitive_local_dependencies: dependencies,
         dependency_roots: roots,
         acquisition_scope: scope
       })
@@ -466,13 +463,21 @@ defmodule Blitz.MixWorkspace.DependencyState do
      ), memo}
   end
 
+  defp local_ids(roots, active) do
+    roots
+    |> Enum.map(&active[&1])
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
   defp closure(key, mode, nodes, memo, visiting) do
     cache_key = {key, mode}
 
     cond do
       Map.has_key?(memo, cache_key) -> {Map.fetch!(memo, cache_key), memo}
-      MapSet.member?(visiting, key) -> {{:unknown, [{:dependency_cycle, elem(key, 0)}]}, memo}
-      true -> calculate_closure(key, mode, nodes, memo, MapSet.put(visiting, key))
+      Map.has_key?(visiting, key) -> {{:unknown, [{:dependency_cycle, elem(key, 0)}]}, memo}
+      true -> calculate_closure(key, mode, nodes, memo, Map.put(visiting, key, true))
     end
   end
 
@@ -493,7 +498,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         end
       end)
 
-    contexts = reachable_contexts(key, nodes, MapSet.new(), %{})
+    contexts = reachable_contexts(key, nodes, %{}, %{})
     conflicts = Enum.filter(contexts, fn {_root, values} -> MapSet.size(values) > 1 end)
     reasons = if conflicts == [], do: reasons, else: [:conflicting_dependency_contexts | reasons]
 
@@ -551,7 +556,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp reachable_contexts(key, nodes, visited, contexts) do
-    if MapSet.member?(visited, key) do
+    if Map.has_key?(visited, key) do
       contexts
     else
       node = Map.fetch!(nodes, key)
@@ -565,28 +570,30 @@ defmodule Blitz.MixWorkspace.DependencyState do
         )
 
       Enum.reduce(node.edges, contexts, fn edge, acc ->
-        reachable_contexts(edge.key, nodes, MapSet.put(visited, key), acc)
+        reachable_contexts(edge.key, nodes, Map.put(visited, key, true), acc)
       end)
     end
   end
 
   defp active_roots!(workspace) do
     Enum.reduce(MixWorkspace.project_paths(workspace), %{}, fn id, roots ->
-      case FileFingerprint.canonical_root(Path.expand(id, workspace.root)) do
-        {:ok, root} ->
-          if previous = Map.get(roots, root),
-            do:
-              raise(
-                ArgumentError,
-                "workspace projects #{inspect(previous)} and #{inspect(id)} alias the same directory"
-              )
-
-          Map.put(roots, root, id)
-
-        {:unknown, _reason} ->
-          roots
-      end
+      register_active_root(id, roots, workspace.root)
     end)
+  end
+
+  defp register_active_root(id, roots, workspace_root) do
+    case FileFingerprint.canonical_root(Path.expand(id, workspace_root)) do
+      {:ok, root} ->
+        if previous = Map.get(roots, root) do
+          raise ArgumentError,
+                "workspace projects #{inspect(previous)} and #{inspect(id)} alias the same directory"
+        end
+
+        Map.put(roots, root, id)
+
+      {:unknown, _reason} ->
+        roots
+    end
   end
 
   defp initial_snapshots(selected, active, opts) do
@@ -732,22 +739,43 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp scope(node) do
     inspection = node.inspection
     {:ok, restriction} = MixInspector.acquisition_restriction(node.command.args)
+    %{"deps" => deps_path, "lock" => lockfile} = inspection["paths"]
 
     %{
       root: node.root,
       env: inspection["context"]["env"],
       target: inspection["context"]["target"],
-      deps_path: inspection["paths"]["deps"],
-      lockfile: inspection["paths"]["lock"],
+      deps_path: deps_path,
+      lockfile: lockfile,
+      owned_paths?: Enum.all?([lockfile, deps_path], &owned_acquisition_path?(&1, node.root)),
       only: restriction.only,
       acquisition?: restriction.acquisition?,
       declarations_hash: Hash.hash("acquisition-declarations", inspection["declarations"])
     }
   end
 
+  # The graph can be incomplete when a checkout is missing. A standard fetch
+  # still has a known write scope if its lock and checkout paths are owned.
+  defp owned_acquisition_path?(path, root) do
+    case File.lstat(path) do
+      {:ok, _stat} ->
+        case FileFingerprint.canonical_path(path) do
+          {:ok, canonical} -> within?(canonical, root)
+          {:unknown, _reason} -> false
+        end
+
+      {:error, :enoent} ->
+        within?(path, root) and owned_acquisition_path?(Path.dirname(path), root)
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
   defp materialization_reasons(%{
          "materialization" => %{"status" => "unknown", "reason" => reason}
-       }), do: [{:dependency_resolution, reason}]
+       }),
+       do: [{:dependency_resolution, reason}]
 
   defp materialization_reasons(_inspection), do: []
 
@@ -756,6 +784,10 @@ defmodule Blitz.MixWorkspace.DependencyState do
     env = if restriction.acquisition?, do: restriction.only, else: inspection["context"]["env"]
     target = inspection["context"]["target"]
 
+    applicable?(declaration, env, target)
+  end
+
+  defp applicable?(declaration, env, target) do
     (is_nil(env) or is_nil(declaration["only"]) or env in declaration["only"]) and
       (is_nil(declaration["targets"]) or target in declaration["targets"])
   end
@@ -763,38 +795,47 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp same_materialization_context(_state, nil), do: :ok
 
   defp same_materialization_context(%{acquisition_scope: scope}, command) when is_map(scope) do
-    env = Map.new(command.env)
-    restriction = MixInspector.acquisition_restriction(command.args)
+    with {:ok, restriction} <- MixInspector.acquisition_restriction(command.args),
+         :ok <- same_acquisition_restriction(scope, restriction) do
+      same_acquisition_location(scope, command)
+    end
+  end
 
+  defp same_materialization_context(_state, _command), do: {:unknown, :unknown_acquisition_scope}
+
+  defp same_acquisition_restriction(scope, restriction) do
     cond do
-      match?({:unknown, _}, restriction) ->
-        restriction
-
-      elem(restriction, 1).acquisition? != Map.get(scope, :acquisition?, false) ->
+      restriction.acquisition? != Map.get(scope, :acquisition?, false) ->
         {:unknown, :changed_acquisition_kind}
 
-      match?({:ok, %{acquisition?: true}}, restriction) and
-          elem(restriction, 1).only != scope.only ->
+      restriction.acquisition? and restriction.only != scope.only ->
         {:unknown, :changed_acquisition_restriction}
-
-      FileFingerprint.canonical_root(command.cd || File.cwd!()) != {:ok, scope.root} ->
-        {:unknown, :changed_acquisition_cwd}
-
-      env["MIX_ENV"] && env["MIX_ENV"] != scope.env ->
-        {:unknown, :changed_acquisition_environment}
-
-      env["MIX_TARGET"] && env["MIX_TARGET"] != scope.target ->
-        {:unknown, :changed_acquisition_target}
-
-      env["MIX_DEPS_PATH"] && Path.expand(env["MIX_DEPS_PATH"], scope.root) != scope.deps_path ->
-        {:unknown, :changed_acquisition_path}
 
       true ->
         :ok
     end
   end
 
-  defp same_materialization_context(_state, _command), do: {:unknown, :unknown_acquisition_scope}
+  defp same_acquisition_location(scope, command) do
+    env = Map.new(command.env)
+
+    cond do
+      FileFingerprint.canonical_root(command.cd || File.cwd!()) != {:ok, scope.root} ->
+        {:unknown, :changed_acquisition_cwd}
+
+      conflicting_value?(env["MIX_ENV"], scope.env) ->
+        {:unknown, :changed_acquisition_environment}
+
+      conflicting_value?(env["MIX_TARGET"], scope.target) ->
+        {:unknown, :changed_acquisition_target}
+
+      conflicting_path?(env["MIX_DEPS_PATH"], scope.root, scope.deps_path) ->
+        {:unknown, :changed_acquisition_path}
+
+      true ->
+        :ok
+    end
+  end
 
   defp check_required(%{"kind" => "remote", "locked" => false, "app" => app}),
     do: {:missing, {:missing_lock, app}}

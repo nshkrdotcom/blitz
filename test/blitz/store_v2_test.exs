@@ -340,7 +340,7 @@ defmodule Blitz.TestState.StoreV2Test do
     File.mkdir_p!(blocked_path)
 
     Store.with_lease(store, fn leased ->
-      assert_raise File.Error, fn -> Store.pending!(leased, identity()) end
+      assert_raise File.RenameError, fn -> Store.pending!(leased, identity()) end
       assert counter(leased) == 1
       File.rmdir!(blocked_path)
       assert Store.pending!(leased, identity()).publication_sequence == 2

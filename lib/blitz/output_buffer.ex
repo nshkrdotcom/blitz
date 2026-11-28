@@ -90,8 +90,8 @@ defmodule Blitz.OutputBuffer do
     room = @line_bytes - byte_size(state.buffer)
     size = min(room, byte_size(part))
     # A bounded partial must not retain the parent of a multi-megabyte port chunk.
-    bounded = :binary.copy(binary_part(part, 0, size))
-    %{state | buffer: state.buffer <> bounded, truncated?: size < byte_size(part)}
+    buffer = :erlang.iolist_to_binary([state.buffer, binary_part(part, 0, size)])
+    %{state | buffer: buffer, truncated?: size < byte_size(part)}
   end
 
   def flush(%{buffer: "", truncated?: false} = state), do: state

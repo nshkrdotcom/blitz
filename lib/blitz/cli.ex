@@ -85,21 +85,27 @@ defmodule Blitz.CLI do
         {key, value} = definition
         scan(rest, mode, %{state | runner: Keyword.put(state.runner, key, value)})
 
-      mode == :impact and Map.has_key?(@impact_booleans, flag) ->
+      definition = impact_boolean(mode, flag) ->
         boolean!(inline, flag)
-        {key, value} = @impact_booleans[flag]
+        {key, value} = definition
         scan(rest, mode, %{state | impact: Keyword.put(state.impact, key, value)})
 
       String.starts_with?(flag, ["--blitz-", "--no-blitz-"]) ->
         Mix.raise("Unknown reserved Blitz option #{flag}")
 
-      mode == :impact and String.starts_with?(token, "-") ->
+      unknown_impact_option?(mode, token) ->
         Mix.raise("Unknown impact option #{token}; child arguments must follow --")
 
       true ->
         scan(rest, mode, %{state | tokens: [token | state.tokens]})
     end
   end
+
+  defp impact_boolean(:impact, flag), do: @impact_booleans[flag]
+  defp impact_boolean(:workspace, _flag), do: nil
+
+  defp unknown_impact_option?(:impact, token), do: String.starts_with?(token, "-")
+  defp unknown_impact_option?(:workspace, _token), do: false
 
   defp split_value(token) do
     case String.split(token, "=", parts: 2) do

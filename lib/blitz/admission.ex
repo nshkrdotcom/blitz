@@ -29,14 +29,7 @@ defmodule Blitz.Admission do
     scope_changed? = not is_nil(state.scope) and state.scope != sample.scope
     usable = Map.get(sample, :usable_physical_memory_mib, state.usable_physical)
 
-    baseline =
-      cond do
-        not fresh? -> state.baseline || headroom
-        active == 0 or scope_changed? or is_nil(state.baseline) -> headroom
-        true -> max(state.baseline, headroom)
-      end
-
-    baseline = minimum([baseline, usable])
+    baseline = state |> baseline(headroom, active, fresh?, scope_changed?) |> min_usable(usable)
     pressure = if fresh?, do: pressure_state(state, sample), else: state
 
     %{
@@ -63,6 +56,15 @@ defmodule Blitz.Admission do
         required?: Map.get(sample, :required?, false)
     }
   end
+
+  defp baseline(state, headroom, _active, false, _changed), do: state.baseline || headroom
+  defp baseline(_state, headroom, 0, true, _changed), do: headroom
+  defp baseline(_state, headroom, _active, true, true), do: headroom
+  defp baseline(%{baseline: nil}, headroom, _active, true, false), do: headroom
+  defp baseline(state, headroom, _active, true, false), do: max(state.baseline, headroom)
+
+  defp min_usable(baseline, nil), do: baseline
+  defp min_usable(baseline, usable), do: min(baseline, usable)
 
   def feasibility(demand, budget, state) do
     cond do
@@ -142,22 +144,26 @@ defmodule Blitz.Admission do
         state
 
       true ->
-        adverse =
-          Enum.reduce([:events, :psi], state.pressure_adverse, fn signal, acc ->
-            case pressure_signal(signal, previous, current) do
-              :adverse -> MapSet.put(acc, signal)
-              :healthy -> MapSet.delete(acc, signal)
-              :unknown -> acc
-            end
-          end)
-
-        %{
-          state
-          | pressure: merge_pressure(previous, current),
-            pressure_adverse: adverse,
-            adverse?: MapSet.size(adverse) > 0
-        }
+        update_pressure(state, previous, current)
     end
+  end
+
+  defp update_pressure(state, previous, current) do
+    adverse =
+      Enum.reduce([:events, :psi], state.pressure_adverse, fn signal, acc ->
+        case pressure_signal(signal, previous, current) do
+          :adverse -> MapSet.put(acc, signal)
+          :healthy -> MapSet.delete(acc, signal)
+          :unknown -> acc
+        end
+      end)
+
+    %{
+      state
+      | pressure: merge_pressure(previous, current),
+        pressure_adverse: adverse,
+        adverse?: MapSet.size(adverse) > 0
+    }
   end
 
   defp valid_pressure?(%{scope: scope, at: at}), do: not is_nil(scope) and is_integer(at)
@@ -190,14 +196,10 @@ defmodule Blitz.Admission do
   end
 
   defp pressure_signal(:psi, before, after_sample) do
-    with %{some: old_some, full: old_full}
-         when is_integer(old_some) and old_some >= 0 and
-                is_integer(old_full) and old_full >= 0 <- Map.get(before, :psi),
-         %{some: new_some, full: new_full}
-         when is_integer(new_some) and new_some >= 0 and
-                is_integer(new_full) and new_full >= 0 <- Map.get(after_sample, :psi),
-         previous_at when is_integer(previous_at) <- Map.get(before.psi, :at, before.at),
-         current_at when is_integer(current_at) <- Map.get(after_sample.psi, :at, after_sample.at),
+    with {:ok, old_some, old_full} <- psi_counters(before),
+         {:ok, new_some, new_full} <- psi_counters(after_sample),
+         previous_at when is_integer(previous_at) <- psi_time(before),
+         current_at when is_integer(current_at) <- psi_time(after_sample),
          elapsed_ms = current_at - previous_at,
          true <- elapsed_ms >= 1000,
          true <- new_some >= old_some and new_full >= old_full do
@@ -210,6 +212,14 @@ defmodule Blitz.Admission do
       _ -> :unknown
     end
   end
+
+  defp psi_counters(%{psi: %{some: some, full: full}})
+       when is_integer(some) and some >= 0 and is_integer(full) and full >= 0,
+       do: {:ok, some, full}
+
+  defp psi_counters(_sample), do: :unknown
+
+  defp psi_time(sample), do: Map.get(sample.psi, :at, sample.at)
 
   defp exceeds?(_value, nil), do: false
   defp exceeds?(value, limit), do: value > limit

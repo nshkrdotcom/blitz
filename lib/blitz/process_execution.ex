@@ -156,29 +156,26 @@ defmodule Blitz.ProcessExecution do
 
   @doc false
   def resolve_executable(executable, command) do
-    cond do
-      Path.type(executable) == :absolute or String.contains?(executable, "/") ->
-        executable_path(Path.expand(executable, command.cd || File.cwd!()))
-
-      true ->
-        case List.keyfind(command.env, "PATH", 0) do
-          {"PATH", path} when is_binary(path) ->
-            path
-            |> String.split(if(match?({:win32, _}, :os.type()), do: ";", else: ":"))
-            |> Enum.find_value(fn directory ->
-              executable_path(
-                Path.expand(Path.join(directory, executable), command.cd || File.cwd!())
-              )
-            end)
-
-          {"PATH", nil} ->
-            nil
-
-          nil ->
-            System.find_executable(executable)
-        end
+    if String.contains?(executable, "/") or Path.type(executable) == :absolute do
+      executable_path(Path.expand(executable, command.cd || File.cwd!()))
+    else
+      find_executable(executable, List.keyfind(command.env, "PATH", 0), command.cd)
     end
   end
+
+  defp find_executable(executable, {"PATH", path}, cwd) when is_binary(path) do
+    separator = if match?({:win32, _}, :os.type()), do: ";", else: ":"
+    cwd = cwd || File.cwd!()
+
+    path
+    |> String.split(separator)
+    |> Enum.find_value(fn directory ->
+      executable_path(Path.expand(Path.join(directory, executable), cwd))
+    end)
+  end
+
+  defp find_executable(_executable, {"PATH", nil}, _cwd), do: nil
+  defp find_executable(executable, nil, _cwd), do: System.find_executable(executable)
 
   defp executable_path(path) do
     case File.stat(path) do
@@ -345,7 +342,7 @@ defmodule Blitz.ProcessExecution do
         )
 
       {^port, {:exit_status, code}} ->
-        cleanup_once(port, group)
+        cleanup_once(port, group, true)
 
         guard_loop(
           port,
@@ -394,14 +391,16 @@ defmodule Blitz.ProcessExecution do
          acknowledgement
        ) do
     remaining =
-      if terminal or deadline == :infinity, do: :infinity, else: max(0, deadline - now())
+      if not is_nil(terminal) or deadline == :infinity,
+        do: :infinity,
+        else: max(0, deadline - now())
 
     receive do
       {:output_consumed, ^acknowledgement} ->
         guard_loop(port, owner, owner_ref, coordinator_ref, deadline, group, terminal)
 
       {^port, {:exit_status, code}} ->
-        cleanup_once(port, group)
+        cleanup_once(port, group, true)
 
         await_output(
           port,
@@ -462,15 +461,27 @@ defmodule Blitz.ProcessExecution do
     end
   end
 
-  defp cleanup_port(port, group, pid, fallback?) do
+  defp cleanup_port(port, group, pid, exited?) do
+    running? = not exited? and not is_nil(Port.info(port))
+
     case {group, pid} do
-      {{_timeout, kill}, pid} when is_integer(pid) -> kill_group(kill, pid, fallback?)
-      {nil, pid} when is_integer(pid) -> if fallback? and Port.info(port), do: kill_process(pid)
+      {{_timeout, kill}, pid} when is_integer(pid) -> kill_group(kill, pid, running?)
+      {nil, pid} when is_integer(pid) -> if running?, do: kill_process(pid)
       _ -> :ok
     end
 
+    if running?, do: await_port_exit(port)
     if Port.info(port), do: Port.close(port)
     :ok
+  end
+
+  defp await_port_exit(port) do
+    receive do
+      {^port, {:exit_status, _status}} -> :ok
+      {:EXIT, ^port, _reason} -> :ok
+    after
+      1_000 -> :ok
+    end
   end
 
   defp register_guard(nil), do: :ok
@@ -492,10 +503,10 @@ defmodule Blitz.ProcessExecution do
 
   defp output_metrics(_options, _index, _metrics), do: :ok
 
-  defp cleanup_once(port, group) do
+  defp cleanup_once(port, group, exited? \\ false) do
     unless Process.get({__MODULE__, :cleaned?}, false) do
       pid = Process.get({__MODULE__, :group_pid})
-      cleanup_port(port, group, pid, not is_nil(Port.info(port)))
+      cleanup_port(port, group, pid, exited?)
       Process.put({__MODULE__, :cleaned?}, true)
     end
 

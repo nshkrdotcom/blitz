@@ -114,7 +114,12 @@ defmodule Blitz.RunnerPolicyTest do
         stages,
         Keyword.merge([announce?: false, emit_output?: false], options),
         nil,
-        %{}, provider: provider, clock: clock, event_sink: owner, executor: execute(owner))
+        %{},
+        provider: provider,
+        clock: clock,
+        event_sink: owner,
+        executor: execute(owner)
+      )
     end)
   end
 
@@ -152,6 +157,7 @@ defmodule Blitz.RunnerPolicyTest do
     task = launch([%{commands: [command("recover")]}], provider, clock)
     assert_receive {:blitz_event, :run_started, %{scheduler: scheduler}}, 30_000
     assert_receive {:blitz_event, :admission_blocked, %{reason: :memory}}, 30_000
+    assert_receive {:blitz_event, :memory_wait_started, _}, 30_000
     tick(fixture, scheduler, 250, 1024)
     assert_receive {:started, "recover", child}, 30_000
     send(child, {:finish, 0})
@@ -197,11 +203,13 @@ defmodule Blitz.RunnerPolicyTest do
 
     assert_receive {:blitz_event, :run_started, %{scheduler: scheduler}}, 30_000
     assert_receive {:blitz_event, :admission_blocked, %{item: 0, reason: :memory}}, 30_000
+    assert_receive {:blitz_event, :memory_wait_started, _}, 30_000
     tick(fixture, scheduler, 500, 200)
     assert_receive {:started, "a", child}, 30_000
     Agent.update(fixture, &%{&1 | headroom: 64})
     send(child, {:finish, 0})
     assert_receive {:blitz_event, :admission_blocked, %{item: 1, reason: :memory}}, 30_000
+    assert_receive {:blitz_event, :memory_wait_started, _}, 30_000
     tick(fixture, scheduler, 1000, 64)
     assert {:error, _error, [[success, b, c]], _} = Task.await(task, 30_000)
     assert success.exit_code == 0
@@ -219,6 +227,7 @@ defmodule Blitz.RunnerPolicyTest do
     send(child, {:finish, 0})
     assert_receive {:blitz_event, :degraded, _}, 30_000
     assert_receive {:blitz_event, :admission_blocked, %{item: 1, reason: :telemetry}}, 30_000
+    assert_receive {:blitz_event, :memory_wait_started, _}, 30_000
     tick(fixture, scheduler, 250, 3000)
     assert_receive {:blitz_event, :recovered, _}, 30_000
     assert_receive {:started, "b", child}, 30_000
@@ -237,6 +246,7 @@ defmodule Blitz.RunnerPolicyTest do
     assert_receive {:blitz_event, :run_started, %{scheduler: scheduler}}, 30_000
     assert_receive {:started, "a", a}, 30_000
     assert_receive {:started, "b", b}, 30_000
+    assert_receive {:blitz_event, :admitted, %{id: "b"}}, 30_000
     tick(fixture, scheduler, 1000, 3000)
     assert_receive {:blitz_event, :elastic_confirmation, %{confirmations: 0}}, 30_000
     tick(fixture, scheduler, 2000, 3000)
@@ -301,7 +311,12 @@ defmodule Blitz.RunnerPolicyTest do
           [%{commands: [command("a")]}, %{commands: [command("a")]}],
           [announce?: false],
           nil,
-          %{}, provider: provider, clock: clock, executor: executor, event_sink: owner)
+          %{},
+          provider: provider,
+          clock: clock,
+          executor: executor,
+          event_sink: owner
+        )
       end)
 
     assert_receive {:stored, worker}, 30_000

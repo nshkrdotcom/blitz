@@ -87,7 +87,9 @@ defmodule Blitz.Examples.Workspace do
 
       Fixture.command!(
         "mix",
-        ["blitz.workspace", "test", "--no-blitz-announce", "--", "--seed", "0"], cd: root)
+        ["blitz.workspace", "test", "--no-blitz-announce", "--", "--seed", "0"],
+        cd: root
+      )
 
       Fixture.command!(
         "mix",
