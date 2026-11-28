@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On hosts with GNU timeout and kill, supervise process groups and enforce
   deadlines without conflating a real exit code 124 with a timeout. Detached
   sessions and independently launched Blitz runs are not resource-contained.
+- Refresh development dependencies (`dialyxir ~> 1.4.9`, `ex_doc ~> 0.40.5`).
 
 ### Removed
 
