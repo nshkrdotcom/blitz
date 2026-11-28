@@ -7,6 +7,38 @@ exit statuses, output, materialization, and exact skip set have been checked.
 
 ## Qualify the implementation first
 
+Run the Linux release qualification from a clean committed checkout:
+
+```sh
+bash scripts/qualify-release.sh
+```
+
+The script requires a local Linux Docker daemon, network access for the official
+Elixir images and development dependencies, and the 0.5.0 commit in local Git
+history. It provisions Elixir 1.18.4/OTP 27 and 1.19.5/OTP 28 in containers and
+uses isolated checkouts for cold compilation and the baseline. It runs both
+release gates, tagged and targeted regressions, both fixed ExUnit seeds, the
+controlled and release-default benchmarks, constrained cgroup runs, and the
+synthetic policy matrix. It builds Hex archives locally.
+
+Logs, command statuses, NDJSON and raw benchmark output go under
+`.blitz/qualification/`. A failure prints its gate, exit status, log path and
+log tail. Paste that report back for diagnosis. Run the same command again to
+reuse passed gates with intact logs and benchmark records for the same commit,
+images, host boot, and repeat count. A corrective commit starts a new run.
+`--fresh` starts a new run for the same inputs and subsequent invocations resume
+that run. Use `--log-dir PATH` for a different evidence directory and
+`--repeats N` to change the default of five repetitions, with a minimum of three.
+
+The final comparison requires equivalent work and comparable baseline coverage.
+It exits unsuccessfully for a median wall-time increase above 10%, a median
+attributable peak-memory increase above 20%, or missing attributable memory
+evidence. The built-in harness reports shared cgroup lifetime peaks separately,
+so this command can finish with a memory-evidence failure even when its tests
+and benchmarks run successfully. Run on an otherwise idle host for comparable
+timings. macOS smoke, hosted CI, and other physical hardware remain separate
+qualification evidence.
+
 Use Elixir 1.18 or later with its compatible Erlang/OTP toolchain. Install the
 development dependencies and run the checks with their actual exit statuses:
 

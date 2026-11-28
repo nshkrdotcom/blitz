@@ -1,5 +1,5 @@
 defmodule Blitz.Bench.Compare do
-  def run(paths) do
+  def run(paths, release_gate?) do
     records =
       Enum.flat_map(paths, fn path ->
         path
@@ -17,11 +17,7 @@ defmodule Blitz.Bench.Compare do
 
     rows =
       physical
-      |> Enum.group_by(fn record ->
-        {record["scenario"], record["mode"], record["options"]["cpu"],
-         record["options"]["memory_mib"], record["options"]["diagnostics"],
-         record["options"]["estimates"], record["seed"], record["fixture"]}
-      end)
+      |> Enum.group_by(&comparison_key/1)
       |> Enum.map(fn {key, group} ->
         values = Enum.sort(Enum.map(group, & &1["elapsed_ms"]))
 
@@ -34,7 +30,8 @@ defmodule Blitz.Bench.Compare do
           equivalent: Enum.all?(group, & &1["work_equivalent"])
         }
 
-        {scenario, mode, cpu, _memory, _diagnostics, _estimates, _seed, _fixture} = key
+        {scenario, mode, options, _seed, _fixture, _path, _scope} = key
+        cpu = options["cpu"]
 
         IO.puts(
           "| #{scenario} | #{mode} | #{cpu || "auto"} | #{length(values)} | #{round(row.median)} | " <>
@@ -44,26 +41,33 @@ defmodule Blitz.Bench.Compare do
         row
       end)
 
-    Enum.each(rows, fn row ->
-      {scenario, mode, cpu, memory, diagnostics, estimates, seed, fixture} = row.key
+    comparisons =
+      Enum.flat_map(rows, fn row ->
+        {scenario, mode, options, seed, fixture, path, scope} = row.key
 
-      baseline =
-        Enum.find(
-          rows,
-          &(&1.key == {scenario, "baseline", cpu, memory, diagnostics, estimates, seed, fixture})
-        )
+        baseline =
+          Enum.find(
+            rows,
+            &(&1.key == {scenario, "baseline", options, seed, fixture, path, scope})
+          )
 
-      if (mode == "nominal" and baseline) && row.equivalent && baseline.equivalent do
-        change = 100 * (row.median / baseline.median - 1)
+        if (mode == "nominal" and baseline) && row.equivalent && baseline.equivalent do
+          change = 100 * (row.median / baseline.median - 1)
 
-        gate =
-          if change > 10,
-            do: "INVESTIGATE >10% wall regression",
-            else: "within wall regression gate"
+          gate =
+            if change > 10,
+              do: "INVESTIGATE >10% wall regression",
+              else: "within wall regression gate"
 
-        IO.puts("#{scenario}: nominal vs baseline #{Float.round(change, 2)}%; #{gate}.")
-      end
-    end)
+          IO.puts(
+            "#{scenario} (#{options["estimates"]}): nominal vs baseline #{Float.round(change, 2)}%; #{gate}."
+          )
+
+          [{scenario, options["estimates"], row, baseline, change}]
+        else
+          []
+        end
+      end)
 
     IO.puts(
       "\nReservations are not measured memory. Missing attributable peaks cannot satisfy the 20% memory gate."
@@ -78,6 +82,69 @@ defmodule Blitz.Bench.Compare do
         raise(
           "#{length(invalid)} run(s) failed correctness/work equivalence; no speed claim is valid for those runs"
         )
+
+    if release_gate?, do: require_performance!(comparisons)
+  end
+
+  defp require_performance!(comparisons) do
+    controlled =
+      ~w(cpu io heterogeneous memory workspace-cold workspace-warm workspace-dirty workspace-force)
+
+    defaults = ~w(cpu workspace-cold workspace-force)
+    required = Enum.map(controlled, &{&1, "controlled"}) ++ Enum.map(defaults, &{&1, "defaults"})
+    actual = Enum.map(comparisons, fn {scenario, estimates, _, _, _} -> {scenario, estimates} end)
+
+    missing =
+      Enum.map(required -- actual, fn {scenario, estimates} ->
+        "#{scenario} (#{estimates}): missing comparable baseline and nominal evidence"
+      end)
+
+    failures = Enum.flat_map(comparisons, &comparison_failures/1)
+    problems = missing ++ failures
+
+    if problems != [] do
+      raise "benchmark release gate failed:\n" <> Enum.join(problems, "\n")
+    end
+  end
+
+  defp comparison_failures({scenario, estimates, row, baseline, change}) do
+    label = "#{scenario} (#{estimates})"
+
+    [
+      if(min(length(row.records), length(baseline.records)) < 3, do: "fewer than three repeats"),
+      if(change > 10, do: "#{Float.round(change, 2)}% median wall-time increase exceeds 10%"),
+      peak_failure(row.records, baseline.records)
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.map(&"#{label}: #{&1}")
+  end
+
+  defp peak_failure(current, baseline) do
+    with {:ok, current} <- median_peak(current),
+         {:ok, baseline} <- median_peak(baseline) do
+      change = 100 * (current / baseline - 1)
+      if change > 20, do: "#{Float.round(change, 2)}% median peak-memory increase exceeds 20%"
+    else
+      :unavailable -> "attributable peak memory unavailable"
+    end
+  end
+
+  defp median_peak(records) do
+    peaks = Enum.map(records, &get_in(&1, ["peak_memory_mib", "value"]))
+
+    if Enum.all?(peaks, &(is_number(&1) and &1 > 0)),
+      do: {:ok, median(Enum.sort(peaks))},
+      else: :unavailable
+  end
+
+  defp comparison_key(record) do
+    host = record["host"] || %{}
+
+    scope =
+      Map.take(host, ~w(platform architecture elixir otp erts parent_schedulers comparison_scope))
+
+    {record["scenario"], record["mode"], record["options"], record["seed"], record["fixture"],
+     record["fixture_path"], scope}
   end
 
   defp median(values) do
@@ -95,5 +162,11 @@ args =
     paths -> paths
   end
 
-if args == [], do: raise("usage: mix run bench/compare.exs -- results.ndjson [more.ndjson]")
-Blitz.Bench.Compare.run(args)
+{release_gate?, paths} =
+  case args do
+    ["--release-gate" | paths] -> {true, paths}
+    paths -> {false, paths}
+  end
+
+if paths == [], do: raise("usage: mix run bench/compare.exs -- [--release-gate] results.ndjson")
+Blitz.Bench.Compare.run(paths, release_gate?)
