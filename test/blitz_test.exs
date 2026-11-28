@@ -333,8 +333,7 @@ defmodule BlitzTest do
 
   @tag :scheduler_regression
   test "reports timed out workers distinctly from command exits" do
-    if System.find_executable(if :os.type() == {:unix, :darwin}, do: "gtimeout", else: "timeout") &&
-         System.find_executable("kill") do
+    if Blitz.Runner.group_tools_available?() do
       command = Blitz.command(id: "blocked", command: "sh", args: ["-c", "sleep 30"])
 
       assert {:error, %Error{} = error, [[failure]]} =
@@ -349,8 +348,7 @@ defmodule BlitzTest do
 
   @tag :scheduler_regression
   test "reports staged worker timeouts without launching pending commands" do
-    if System.find_executable(if :os.type() == {:unix, :darwin}, do: "gtimeout", else: "timeout") &&
-         System.find_executable("kill") do
+    if Blitz.Runner.group_tools_available?() do
       command = Blitz.command(id: "a", command: "sh", args: ["-c", "sleep 30"])
       stages = [%{commands: [command]}, %{commands: [Gate.command("a", "a2")]}]
 

@@ -65,6 +65,9 @@ defmodule Blitz.Runner do
   defp validate_timeout!(_),
     do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
 
+  @doc false
+  def group_tools_available?, do: not is_nil(group_tools())
+
   defp group_tools do
     group_tool =
       if :os.type() == {:unix, :darwin},
@@ -299,9 +302,17 @@ defmodule Blitz.Runner do
     time = now()
 
     if state.options.announce? and time - state.heartbeat >= 10_000 do
+      skipped =
+        max(
+          state.total - map_size(state.results) - map_size(state.running) - length(state.pending),
+          0
+        )
+
+      skipped_suffix = if skipped > 0, do: ", #{skipped} skipped", else: ""
+
       IO.puts(
         "Blitz: #{map_size(state.results)}/#{state.total} finished, " <>
-          "#{map_size(state.running)} active, #{length(state.pending)} queued, " <>
+          "#{map_size(state.running)} active, #{length(state.pending)} queued#{skipped_suffix}, " <>
           "#{div(time - state.started, 1_000)}s elapsed"
       )
 

@@ -9,6 +9,7 @@ defmodule Blitz.Resources do
   """
 
   @mib 1_048_576
+  @unbounded_cgroup_limit Bitwise.bsl(1, 62)
 
   @doc "Detect resources and optionally lower the CPU/memory budget."
   def detect(ceilings \\ []) do
@@ -77,6 +78,7 @@ defmodule Blitz.Resources do
         resolved = mount_path(root, mount, path),
         not is_nil(resolved),
         directory <- ancestors(resolved, unescape(mount)),
+        uniq: true,
         do: {kind, controllers, directory}
   end
 
@@ -91,7 +93,13 @@ defmodule Blitz.Resources do
     path = unescape(path)
 
     cond do
-      path == root or path == "/" ->
+      ".." in Path.split(path) ->
+        nil
+
+      path == root ->
+        mount
+
+      path == "/" and (root == "/" or mount == "/sys/fs/cgroup") ->
         mount
 
       root == "/" ->
@@ -210,7 +218,8 @@ defmodule Blitz.Resources do
 
   @doc false
   def remaining_bytes(limit_text, usage_text, stat_text, stat_key) do
-    with limit when is_integer(limit) and limit >= 0 <- integer(limit_text),
+    with limit when is_integer(limit) and limit >= 0 and limit < @unbounded_cgroup_limit <-
+           integer(limit_text),
          usage when is_integer(usage) and usage >= 0 <- integer(usage_text) do
       reclaimable = min(usage, stat_value(stat_text, stat_key))
       effective_usage = max(0, usage - reclaimable)

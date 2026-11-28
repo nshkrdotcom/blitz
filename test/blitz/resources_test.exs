@@ -46,21 +46,33 @@ defmodule Blitz.ResourcesTest do
     assert Resources.cgroups(membership, mount) == []
 
     ns_membership = "0::/\n"
-    ns_mount = "35 22 0:28 /docker/abc123 /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+
+    ns_mount =
+      "35 22 0:28 /docker/abc123 /sys/fs/cgroup rw - cgroup2 cgroup rw\n" <>
+        "36 22 0:28 /other/sibling /cg/unrelated rw - cgroup2 cgroup rw\n"
 
     assert Resources.cgroups(ns_membership, ns_mount) == [
              {"cgroup2", [], "/sys/fs/cgroup"}
            ]
   end
 
-  test "deducts reclaimable inactive_file from cgroup v2 and v1 memory usage" do
+  test "deducts reclaimable inactive_file and ignores v2 max and v1 unlimited sentinels" do
     v2_stat = "anon 100\nfile 600\ninactive_file 400\n"
     assert Resources.remaining_bytes("1000", "700", v2_stat, "inactive_file") == 700
     assert Resources.remaining_bytes("max", "700", v2_stat, "inactive_file") == nil
     assert Resources.remaining_bytes("1000", "700", "", "inactive_file") == 300
+    assert Resources.remaining_bytes("500", "700", "", "inactive_file") == 0
+    assert Resources.remaining_bytes("1000", "200", v2_stat, "inactive_file") == 1000
 
     v1_stat = "cache 500\ntotal_inactive_file 350\n"
     assert Resources.remaining_bytes("1000", "800", v1_stat, "total_inactive_file") == 550
+
+    assert Resources.remaining_bytes(
+             "9223372036854771712",
+             "800",
+             v1_stat,
+             "total_inactive_file"
+           ) == nil
   end
 
   test "uses available Darwin pages, not total installed RAM" do

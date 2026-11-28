@@ -199,6 +199,7 @@ defmodule Blitz.MixWorkspace do
     mix_env = if config.mix_env == :inherit, do: to_string(Mix.env()), else: config.mix_env
 
     pairs = [
+      {true, "MIX_ENV", mix_env},
       {isolation.deps_path, "MIX_DEPS_PATH", Path.join(project_root, "deps")},
       {isolation.build_path, "MIX_BUILD_PATH", Path.join(project_root, "_build/#{mix_env}")},
       {isolation.lockfile, "MIX_LOCKFILE", Path.join(project_root, "mix.lock")}

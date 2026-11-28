@@ -6,10 +6,7 @@ defmodule Blitz.ResourceRunnerTest do
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @capacity Resources.detect()
-  @group_tools System.find_executable(
-                 if :os.type() == {:unix, :darwin}, do: "gtimeout", else: "timeout"
-               ) != nil and
-                 System.find_executable("kill") != nil and match?({:unix, _}, :os.type())
+  @group_tools Blitz.Runner.group_tools_available?()
 
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "one memory budget controls overlapping stages" do
@@ -157,13 +154,29 @@ defmodule Blitz.ResourceRunnerTest do
   end
 
   @tag skip: not @group_tools
-  test "deadline terminates a command group and retains streamed output" do
+  test "deadline terminates a command group including descendants and retains streamed output" do
+    pid_file =
+      Path.join(System.tmp_dir!(), "blitz_grandchild_#{System.unique_integer([:positive])}.pid")
+
+    on_exit(fn ->
+      case File.read(pid_file) do
+        {:ok, pid} -> _ = System.cmd("kill", ["-KILL", String.trim(pid)], stderr_to_stdout: true)
+        _ -> :ok
+      end
+
+      File.rm(pid_file)
+    end)
+
     command =
-      Blitz.command(id: "blocked", command: "sh", args: ["-c", "printf 'started\\n'; sleep 30"])
+      Blitz.command(
+        id: "blocked",
+        command: "sh",
+        args: ["-c", "sleep 30 & echo $! > #{pid_file}; printf 'started\\n'; wait"]
+      )
 
     assert {:error, %Error{}, [[result]]} =
              Blitz.run([%{commands: [command]}],
-               timeout: 1_000,
+               timeout: 500,
                announce?: false,
                emit_output?: false
              )
@@ -171,5 +184,10 @@ defmodule Blitz.ResourceRunnerTest do
     assert result.failure_kind == :timeout
     assert result.exit_code == nil
     assert result.output_tail == ["started"]
+
+    grandchild_pid = pid_file |> File.read!() |> String.trim()
+    assert grandchild_pid =~ ~r/^\d+$/
+    {_out, status} = System.cmd("kill", ["-0", grandchild_pid], stderr_to_stdout: true)
+    assert status != 0
   end
 end

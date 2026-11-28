@@ -230,7 +230,52 @@ defmodule Blitz.MixWorkspaceTest do
 
       env = MixWorkspace.command_env(workspace, "apps/demo", :compile) |> Map.new()
 
+      assert env["MIX_ENV"] == "test"
       assert env["MIX_BUILD_PATH"] == Path.join([root, "apps/demo", "_build/test"])
+    end)
+  end
+
+  test "configured mix_env sets the actual child Mix.env() even under conflicting inherited MIX_ENV" do
+    with_tmp_workspace(fn root ->
+      create_mix_project!(root, "apps/demo")
+
+      workspace =
+        workspace_config(root,
+          projects: ["apps/demo"],
+          tasks: [
+            deps_get: [args: ["deps.get"], preflight?: false],
+            probe_env: [
+              args: [
+                "run",
+                "--no-start",
+                "--no-compile",
+                "-e",
+                "IO.puts(\"ENV=\" <> to_string(Mix.env()))"
+              ],
+              mix_env: "prod",
+              preflight?: false
+            ]
+          ]
+        )
+
+      previous = System.get_env("MIX_ENV")
+      System.put_env("MIX_ENV", "dev")
+
+      on_exit(fn ->
+        if is_nil(previous),
+          do: System.delete_env("MIX_ENV"),
+          else: System.put_env("MIX_ENV", previous)
+      end)
+
+      [%{commands: [command]}] = MixWorkspace.plan(workspace, :probe_env)
+
+      assert {:ok, [[result]]} =
+               Blitz.run([%{commands: [command]}], announce?: false, emit_output?: false)
+
+      assert "ENV=prod" in result.output_tail
+
+      assert Map.new(command.env)["MIX_BUILD_PATH"] ==
+               Path.join([root, "apps/demo", "_build/prod"])
     end)
   end
 
