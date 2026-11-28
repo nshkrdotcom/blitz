@@ -5,7 +5,7 @@ defmodule Blitz.ResourceRunnerTest do
   alias Blitz.{Error, Resources}
   alias Blitz.TestSupport.CommandGate, as: Gate
 
-  @capacity Resources.detect()
+  @capacity Resources.detect() |> Map.take([:cpu, :cpu_millicpus, :memory_mib])
   @group_tools Blitz.Runner.group_tools_available?()
 
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256

@@ -5,7 +5,7 @@ defmodule BlitzTest do
   alias Blitz.{Command, Error, OutputBuffer, Result}
   alias Blitz.TestSupport.CommandGate, as: Gate
 
-  @capacity Blitz.Resources.detect()
+  @capacity Blitz.Resources.detect() |> Map.take([:cpu, :cpu_millicpus, :memory_mib])
 
   @tag :scheduler_regression
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256

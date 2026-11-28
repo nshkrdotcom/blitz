@@ -1,21 +1,59 @@
 # Repository guidelines
 
-- `lib/` owns the one resource scheduler, command execution, workspace planning,
-  and impact/test-state support. Do not reintroduce a separate flat executor,
-  per-stage worker caps, host-class multipliers or legacy API adapters.
-- `Blitz.run/2` takes a stage plan; results are grouped by stage in input order.
-  Keep all callers on that contract. Prefer removal and consolidation over
-  duplicate APIs. Preserve meaningful coverage when replacing obsolete tests.
-- Resource estimates describe command demand, not developer machines. Keep
-  machine sizing in `Blitz.Resources`; check real memory headroom and available
-  CPU limits. Do not claim hard isolation where only advisory accounting exists.
-- No direct runtime OS environment reads/writes in `lib/**`. Use explicit
-  command env maps, config and Mix project state. No env-backed scheduling,
-  dependency-source or test-state defaults. Do not mutate global env to size jobs.
-- Keep process supervision, bounded output and exact exit statuses intact. Do
-  not use timing sleeps to assert parallelism; synchronize observable events.
-- `test/` owns regression coverage. README, guides and changelog must describe
-  actual behavior and breaking changes; retain every historical version link.
-- Use targeted tests while editing, then format, warnings-as-errors compile,
-  full tests, strict Credo, Dialyzer and docs once at the stopping point.
-- Do not publish or tag as part of development validation.
+- `lib/` owns one resource scheduler and stage-plan execution contract. Do not
+  add a flat executor, task-family worker caps, host multipliers, arbitrary
+  public DAG/locks, cross-run host scheduling or legacy API adapters.
+- `Blitz.run/2` takes stages and returns input-ordered grouped actual results,
+  including empty groups. Same-ID predecessors must succeed or be internally
+  validated skips. Preserve independent-project read-only overlap, fail-fast
+  active completion, process supervision, exact exit 124 versus deadline and
+  bounded output. A skip/blocked command is not a fabricated successful Result.
+- V2 exact known current evidence is the only skip authority. Never restore a
+  root-clean shortcut, manifest/baseline fallback or audit/NDJSON coverage scan.
+  Pending revokes before attempts; failed/unverified outcomes defeat old passes.
+  Verify inputs at readiness and after validation; never certify an untested
+  post-pipeline tree. Standard acquisition alone has a verified post-lock and
+  materialization contract. Build/docs/PLT artifacts are not implied by evidence.
+- Keep canonical transitive/external dependency identity and tagged uncertainty.
+  Inspect dynamic trusted Mix config in a verified paired child Elixir VM using
+  direct Mix APIs, a fixed script and argv response path. Normalize bounded JSON;
+  parse literal lock AST only in the child, without evaluation or parent atoms.
+  Never run aliases/app config/runtime startup just to inspect dependencies.
+- Opaque env callbacks/MFAs and command mappers require explicit semantic keys.
+  Consumers declare repository-specific invalidators and external state. Keep
+  cache eligibility separate from mutation scope: known read-only opt-out revokes
+  its own scope; known writers affect dependents; unknown writers fence safely.
+- Internal semantic conflict gates are input-oriented. At most one monitored
+  asynchronous preparation/verification worker shares CPU/memory admission;
+  do not block the coordinator with snapshots, probes or store IO. Release child
+  reservations on OS completion, finalize evidence before releasing successors,
+  and prevent canceled/stale workers from publishing under the run's lease.
+- Resource estimates describe command demand, not developer machines. Maintain
+  mCPU, raw physical capacity, reserve-adjusted capacity, explicit ceilings,
+  dynamic headroom baseline, outstanding full peaks and observation debits as
+  separate values. Keep bounded monotonic retries/degraded hold and one shared
+  empty-active wait allowance. Pressure adds the strict live-headroom bound.
+- CPU elasticity is implemented but experimental, opt-in and default false.
+  Preserve scoped telemetry, two-window confirmation and 1.5x envelope; no
+  launch bursts, explicit ceiling bypass or persisted learned history.
+- No direct runtime OS environment reads/writes in `lib/**`, including embedded
+  inspector code. Use explicit env/config/Mix state; no env-backed scheduling,
+  dependency-source or test-state defaults. Never mutate global env to size jobs.
+- Execute the exact requested toolchain/argv. No hidden Mix-to-Elixir rewrite,
+  `+S`, busy-wait flags, thread tuning or implicit global color configuration.
+- Use deterministic fake providers/pure transitions and observable command gates
+  for policy/concurrency regressions; no sleep-based overlap assertions. Keep
+  real Mix integration and process cleanup tests alongside synthetic fixtures.
+- Store writes require the exclusive v2 lease and valid worker capability.
+  Structural JSON, atomic replacement, counter-before-publication ordering,
+  latest-eight compact retention and audit preservation are correctness rules.
+  Dry-run never writes/leases. Stale lease recovery requires manual verification.
+- README, every guide, CLI/module docs, examples and changelog must match code.
+  Keep historical version links, SVG/badges/license and zero third-party runtime
+  dependencies. Do not claim unmeasured performance gains.
+- Run targeted regressions while editing, then `bash scripts/ci.sh`: formatting,
+  warnings-as-errors dev/test compilation and full tests, strict Credo, Dialyzer,
+  warning-free ExDoc, actual examples and Hex content checks. Execute benchmarks
+  per `guides/benchmarking.md`; distinguish synthetic policy from hardware data.
+  Fix defects and rerun final gates. Report unavailable/unexecuted checks honestly.
+- Do not commit, tag, push or publish unless the user explicitly authorizes it.

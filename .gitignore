@@ -27,3 +27,8 @@ blitz-*.tar
 
 # Operator-owned Mix Workspace Ops overlays.
 /.mix_workspace_ops/
+
+# Local evidence and reproducible benchmark output.
+/.blitz/
+/bench/output/
+/examples/output/

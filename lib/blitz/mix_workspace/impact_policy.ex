@@ -1,0 +1,397 @@
+defmodule Blitz.MixWorkspace.ImpactPolicy do
+  @moduledoc false
+
+  alias Blitz.{Command, MixWorkspace, ProcessExecution}
+  alias Blitz.TestState.Hash
+
+  @builtins %{
+    "deps.get" => :deps_get,
+    "format" => :format,
+    "compile" => :compile,
+    "test" => :test,
+    "credo" => :credo,
+    "dialyzer" => :dialyzer,
+    "docs" => :docs
+  }
+  @outer [
+    :dry_run,
+    :force,
+    :only_projects,
+    :changed_files,
+    :base,
+    :head,
+    :store_dir,
+    :retention,
+    :impact_policy,
+    :command_mapper,
+    :command_mapper_cache_key,
+    :runner_opts,
+    :explain
+  ]
+  @per_task [:force, :only_projects, :command_mapper, :command_mapper_cache_key]
+
+  def options!(opts, scope \\ :outer) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "impact options must be a keyword list")
+
+    allowed = if scope == :outer, do: @outer, else: @per_task
+    opts = Keyword.validate!(opts, allowed)
+
+    Enum.each([:dry_run, :force, :explain], fn key ->
+      if Keyword.has_key?(opts, key) and not is_boolean(opts[key]),
+        do: raise(ArgumentError, "#{key} must be boolean")
+    end)
+
+    Enum.each([:base, :head, :store_dir, :command_mapper_cache_key], fn key ->
+      if Keyword.has_key?(opts, key), do: key!(key, opts[key])
+    end)
+
+    Enum.each([:only_projects, :changed_files], fn key ->
+      if Keyword.has_key?(opts, key) and
+           not (is_list(opts[key]) and Enum.all?(opts[key], &is_binary/1)),
+         do: raise(ArgumentError, "#{key} must be a list of paths")
+    end)
+
+    if Keyword.has_key?(opts, :command_mapper) and
+         not (is_nil(opts[:command_mapper]) or is_function(opts[:command_mapper], 1)),
+       do: raise(ArgumentError, "command_mapper must be a unary function or nil")
+
+    if Keyword.has_key?(opts, :retention) and
+         opts[:retention] not in [:compact, :audit, "compact", "audit"],
+       do: raise(ArgumentError, "retention must be :compact or :audit")
+
+    if Keyword.has_key?(opts, :impact_policy), do: policy!(opts[:impact_policy])
+
+    if Keyword.has_key?(opts, :runner_opts),
+      do: Blitz.Runner.validate_options!(opts[:runner_opts])
+
+    opts
+  end
+
+  def policy!(policy) do
+    unless Keyword.keyword?(policy),
+      do: raise(ArgumentError, "impact_policy must be a keyword list")
+
+    if Keyword.has_key?(policy, :deps_get_lockfile_self_invalidation) do
+      raise ArgumentError,
+            "deps_get_lockfile_self_invalidation was removed in 0.6.0; acquisition always includes the lockfile"
+    end
+
+    policy = Keyword.validate!(policy, workspace_invalidators: [], aggregate_docs_projects: [])
+
+    Enum.each(policy, fn {key, paths} ->
+      unless is_list(paths) and Enum.all?(paths, &is_binary/1),
+        do: raise(ArgumentError, "impact_policy #{key} must be a list of paths")
+    end)
+
+    policy
+  end
+
+  def specs!(workspace, specs, opts) when is_list(specs) do
+    Enum.map(specs, fn spec ->
+      {task, args, overrides} = normalize_spec!(spec)
+      options!(overrides, :task)
+      MixWorkspace.task_config!(workspace, task)
+      merged = Keyword.merge(opts, overrides)
+      selected_projects!(workspace, merged[:only_projects])
+      {task, args, merged}
+    end)
+  end
+
+  def specs!(_workspace, _specs, _opts), do: raise(ArgumentError, "task specs must be a list")
+
+  defp normalize_spec!(task) when is_atom(task), do: {task, [], []}
+  defp normalize_spec!({task, args}), do: normalize_spec!({task, args, []})
+
+  defp normalize_spec!({task, args, opts})
+       when is_atom(task) and is_list(args) and is_list(opts) do
+    unless Enum.all?(args, &is_binary/1), do: raise(ArgumentError, "task args must be strings")
+    {task, args, opts}
+  end
+
+  defp normalize_spec!(spec),
+    do: raise(ArgumentError, "invalid task specification: #{inspect(spec)}")
+
+  def selected_projects!(workspace, nil), do: MixWorkspace.project_paths(workspace)
+
+  def selected_projects!(workspace, selected) do
+    projects = MixWorkspace.project_paths(workspace)
+    unknown = selected -- projects
+    if unknown != [], do: raise(ArgumentError, "unknown projects: #{Enum.join(unknown, ", ")}")
+    Enum.filter(projects, &(&1 in selected))
+  end
+
+  def map_command(command, opts) do
+    mapped =
+      case opts[:command_mapper] do
+        nil -> command
+        mapper -> mapper.(command) |> Command.new()
+      end
+
+    if mapped.id != command.id,
+      do: raise(ArgumentError, "command_mapper must preserve project id")
+
+    mapped
+  end
+
+  def classify(command, config, state, opts) do
+    actual_task = standard_task(command)
+    inspected? = is_map(state[:inspection]) and is_map(state[:toolchain])
+    task = if inspected?, do: actual_task
+    aliased? = task && List.first(command.args) in Map.get(state, :aliases, [])
+    opaque_config? = task && List.first(command.args) in Map.get(state, :opaque_tasks, [])
+    mapper? = not is_nil(opts[:command_mapper])
+    mapper_key = opts[:command_mapper_cache_key]
+    callback? = is_function(config.env) or is_tuple(config.env)
+    callback_ok? = not callback? or not is_nil(config.cache_key)
+    opaque_mapper? = mapper? and is_nil(mapper_key)
+    opaque_env? = callback? and is_nil(config.cache_key)
+    task = if aliased? || opaque_config?, do: nil, else: task
+    mutable_format? = actual_task == :format and not check_format?(tl(command.args))
+
+    {known_format_targets?, owned_format_targets?} =
+      if actual_task == :format, do: format_target_scope(command, state, opts), else: {true, true}
+
+    consumer_key? = not is_nil(config.cache_key) or (mapper? and not is_nil(mapper_key))
+
+    kind =
+      cond do
+        opaque_mapper? ->
+          :opaque_writer
+
+        opaque_env? ->
+          :opaque_writer
+
+        mutable_format? ->
+          if(task == :format and owned_format_targets?, do: :writer, else: :opaque_writer)
+
+        task == :deps_get ->
+          :acquisition
+
+        task in [:format, :compile, :test, :credo, :dialyzer, :docs] ->
+          :validation
+
+        consumer_key? ->
+          :validation
+
+        true ->
+          :opaque_writer
+      end
+
+    reusable? =
+      config.cache? and callback_ok? and not opaque_mapper? and known_format_targets? and
+        kind in [:validation, :acquisition]
+
+    reason =
+      cond do
+        not config.cache? ->
+          "task cache? is false"
+
+        not callback_ok? ->
+          "task env callback requires cache_key"
+
+        opaque_mapper? ->
+          "command_mapper requires command_mapper_cache_key"
+
+        mutable_format? ->
+          "format may write tracked inputs"
+
+        not known_format_targets? ->
+          "formatter targets are outside known owned or explicitly declared inputs"
+
+        kind == :opaque_writer ->
+          "custom or aliased task requires a stable validation cache_key"
+
+        true ->
+          nil
+      end
+
+    %{
+      kind: kind,
+      task: task || :custom,
+      reusable?: reusable?,
+      reason: reason,
+      unknown_read_scope?: not owned_format_targets?
+    }
+  end
+
+  def standard_task(%Command{command: executable, args: [task | _]}) do
+    if Path.basename(executable) == "mix", do: @builtins[task]
+  end
+
+  def standard_task(_), do: nil
+
+  def check_format?(args) do
+    {checked?, safe?} =
+      Enum.reduce(args, {false, true}, fn arg, {checked, safe} ->
+        cond do
+          arg in ["--check-formatted", "--check-formatted=true"] ->
+            {true, safe}
+
+          arg in ["--check-formatted=false", "--no-check-formatted", "--migrate"] ->
+            {false, false}
+
+          String.starts_with?(arg, "--migrate=") ->
+            {false, false}
+
+          arg in ["--dry-run", "--no-exit", "--color", "--no-color"] ->
+            {checked, safe}
+
+          arg == "--dot-formatter" ->
+            {checked, safe}
+
+          String.starts_with?(arg, "--dot-formatter=") ->
+            {checked, safe}
+
+          String.starts_with?(arg, "-") ->
+            {checked, false}
+
+          true ->
+            {checked, safe}
+        end
+      end)
+
+    checked? and safe?
+  end
+
+  defp format_target_scope(command, state, opts) do
+    root = command.cd || state[:root] || File.cwd!()
+
+    known =
+      state
+      |> Map.get(:entries, %{})
+      |> Map.keys()
+      |> Enum.map(&Path.expand(&1, state[:root] || root))
+      |> MapSet.new()
+
+    owned =
+      state
+      |> Map.get(:discovered_paths, MapSet.new())
+      |> Enum.map(&Path.expand(&1, state[:root] || root))
+      |> MapSet.new()
+
+    declared = Keyword.get(opts, :declared_input_paths, []) |> MapSet.new()
+
+    command.args
+    |> tl()
+    |> format_targets()
+    |> Enum.reduce({true, true}, fn target, {all_known, all_owned} ->
+      matches = target |> Path.expand(root) |> Path.wildcard(match_dot: true)
+
+      known? =
+        matches != [] and
+          Enum.all?(matches, fn path ->
+            MapSet.member?(known, path) or MapSet.member?(declared, path)
+          end)
+
+      owned? =
+        matches != [] and
+          Enum.all?(matches, fn path ->
+            MapSet.member?(owned, path) and
+              (path == root or String.starts_with?(path, root <> "/"))
+          end)
+
+      {all_known and known?, all_owned and owned?}
+    end)
+  rescue
+    _error -> {false, false}
+  end
+
+  defp format_targets([]), do: []
+  defp format_targets(["--dot-formatter", _path | rest]), do: format_targets(rest)
+  defp format_targets(["--dot-formatter=" <> _path | rest]), do: format_targets(rest)
+  defp format_targets(["-" <> _flag | rest]), do: format_targets(rest)
+  defp format_targets([path | rest]), do: [path | format_targets(rest)]
+
+  def semantic_workspace(workspace, task, opts) do
+    config = MixWorkspace.task_config!(workspace, task)
+
+    %{
+      root: workspace.root,
+      project_paths: MixWorkspace.project_paths(workspace),
+      task: task,
+      task_config: Map.take(config, [:args, :color, :mix_env, :preflight?, :cache_key]),
+      isolation: workspace.isolation,
+      policy: policy!(Keyword.get(opts, :impact_policy, [])),
+      mapper_cache_key: opts[:command_mapper_cache_key],
+      env_callback_code: callback_code(config.env, config.cache_key),
+      mapper_code: callback_code(opts[:command_mapper], opts[:command_mapper_cache_key]),
+      runtime: %{elixir: System.version(), otp: System.otp_release(), blitz: blitz_version()}
+    }
+  end
+
+  def command_identity(command, state) do
+    executable = ProcessExecution.resolve_executable(command.command, command)
+    env_hash = Hash.hash("effective-env", Enum.sort(command.env))
+    executable_hash = executable && executable_digest(executable)
+
+    identity =
+      if executable_hash do
+        Hash.hash("command", %{
+          executable: Path.expand(executable),
+          executable_hash: executable_hash,
+          args: command.args,
+          cwd: command.cd && Path.expand(command.cd),
+          env_hash: env_hash,
+          toolchain: Map.get(state, :toolchain)
+        })
+      end
+
+    {identity, env_hash}
+  end
+
+  defp executable_digest(path) do
+    case File.open(path, [:read, :binary]) do
+      {:ok, file} ->
+        try do
+          digest_chunks(file, :crypto.hash_init(:sha256))
+        after
+          File.close(file)
+        end
+
+      {:error, _reason} ->
+        nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  defp digest_chunks(file, hash) do
+    case IO.binread(file, 65_536) do
+      :eof -> hash |> :crypto.hash_final() |> Base.encode16(case: :lower)
+      bytes when is_binary(bytes) -> digest_chunks(file, :crypto.hash_update(hash, bytes))
+      {:error, _reason} -> nil
+    end
+  end
+
+  defp callback_code(nil, _key), do: nil
+  defp callback_code(_callback, nil), do: nil
+
+  defp callback_code(fun, _key) when is_function(fun) do
+    {:module, module} = :erlang.fun_info(fun, :module)
+    module_digest(module)
+  end
+
+  defp callback_code({module, _function}, _key), do: module_digest(module)
+  defp callback_code({module, _function, _args}, _key), do: module_digest(module)
+  defp callback_code(_static, _key), do: nil
+
+  defp module_digest(module) do
+    if Code.ensure_loaded?(module), do: Base.encode16(module.module_info(:md5), case: :lower)
+  end
+
+  defp blitz_version do
+    case Application.spec(:blitz, :vsn) do
+      nil -> "0.6.0"
+      version -> to_string(version)
+    end
+  end
+
+  defp key!(_key, nil), do: :ok
+
+  defp key!(_key, value) when is_binary(value) and byte_size(value) > 0 do
+    unless String.valid?(value), do: raise(ArgumentError, "option must contain valid UTF-8")
+  end
+
+  defp key!(key, _value), do: raise(ArgumentError, "#{key} must be a nonempty string or nil")
+end

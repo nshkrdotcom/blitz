@@ -1,69 +1,117 @@
 defmodule Blitz.TestState.Hash do
   @moduledoc false
 
-  @spec hash(term(), term()) :: String.t()
-  def hash(schema, value) do
-    payload = {:blitz_test_state_hash, to_string(schema), canonical(value)}
+  @schema "blitz-test-state-v2"
+  @version Mix.Project.config()[:version]
 
-    digest =
-      :crypto.hash(:sha256, :erlang.term_to_binary(payload))
-      |> Base.encode16(case: :lower)
+  @type observation(value) :: {:ok, value} | {:unknown, term()}
 
-    "sha256:" <> digest
-  end
+  @spec schema() :: String.t()
+  def schema, do: @schema
 
-  @spec short(String.t()) :: String.t()
-  def short("sha256:" <> digest), do: binary_part(digest, 0, min(byte_size(digest), 12))
-  def short(value), do: binary_part(value, 0, min(byte_size(value), 12))
+  @spec library_version() :: String.t()
+  def library_version, do: to_string(Application.spec(:blitz, :vsn) || @version)
 
-  defp canonical(%_struct{} = struct) do
-    struct
-    |> Map.from_struct()
-    |> Map.put(:__struct__, struct.__struct__)
-    |> canonical()
-  end
-
-  defp canonical(map) when is_map(map) do
-    map
-    |> Enum.map(fn {key, value} -> {canonical_key(key), canonical(value)} end)
-    |> Enum.sort_by(&elem(&1, 0))
-  end
-
-  defp canonical(list) when is_list(list) do
-    if Keyword.keyword?(list) do
-      list
-      |> Enum.map(fn {key, value} -> {canonical_key(key), canonical(value)} end)
-      |> Enum.sort_by(&elem(&1, 0))
-    else
-      Enum.map(list, &canonical/1)
+  @spec hash(String.t() | atom(), term()) :: String.t() | nil
+  def hash(domain, value) do
+    case safe_hash(domain, value) do
+      {:ok, digest} -> digest
+      {:unknown, _reason} -> nil
     end
   end
 
-  defp canonical(tuple) when is_tuple(tuple) do
-    {:tuple, tuple |> Tuple.to_list() |> Enum.map(&canonical/1)}
+  @spec safe_hash(String.t() | atom(), term()) :: observation(String.t())
+  def safe_hash(domain, value) when is_binary(domain) or is_atom(domain) do
+    with {:ok, encoded} <- canonical(value) do
+      {:ok, bytes([frame("schema", @schema), frame("domain", to_string(domain)), encoded])}
+    end
   end
 
-  defp canonical(fun) when is_function(fun) do
-    info = Map.new(:erlang.fun_info(fun))
+  def safe_hash(_domain, _value), do: {:unknown, :unsupported_hash_domain}
 
-    {:function,
-     %{
-       module: Map.get(info, :module),
-       name: Map.get(info, :name),
-       arity: Map.get(info, :arity),
-       type: Map.get(info, :type)
-     }}
+  @spec bytes(iodata()) :: String.t()
+  def bytes(bytes), do: "sha256:" <> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+
+  @spec digest(binary()) :: String.t()
+  def digest(digest), do: "sha256:" <> Base.encode16(digest, case: :lower)
+
+  @spec valid?(term()) :: boolean()
+  def valid?("sha256:" <> digest), do: byte_size(digest) == 64 and hex?(digest)
+  def valid?(_value), do: false
+
+  @spec short(term()) :: String.t()
+  def short(nil), do: "unknown"
+  def short({:unknown, _reason}), do: "unknown"
+  def short("sha256:" <> digest), do: binary_part(digest, 0, min(byte_size(digest), 12))
+  def short(value) when is_binary(value), do: binary_part(value, 0, min(byte_size(value), 12))
+  def short(_value), do: "unknown"
+
+  @spec canonical(term()) :: observation(iodata())
+  def canonical(nil), do: {:ok, "n"}
+  def canonical(false), do: {:ok, "f"}
+  def canonical(true), do: {:ok, "t"}
+  def canonical(value) when is_atom(value), do: {:ok, frame("a", Atom.to_string(value))}
+  def canonical(value) when is_binary(value), do: {:ok, frame("b", value)}
+  def canonical(value) when is_integer(value), do: {:ok, frame("i", Integer.to_string(value))}
+
+  def canonical(value) when is_float(value),
+    do: {:ok, frame("d", :erlang.float_to_binary(value, [:short]))}
+
+  def canonical(value) when is_tuple(value) do
+    with {:ok, entries} <- encode_list(Tuple.to_list(value)) do
+      {:ok, ["u", Integer.to_string(tuple_size(value)), ":", entries]}
+    end
   end
 
-  defp canonical(boolean) when is_boolean(boolean), do: {:boolean, boolean}
-  defp canonical(nil), do: nil
-  defp canonical(atom) when is_atom(atom), do: {:atom, Atom.to_string(atom)}
-  defp canonical(binary) when is_binary(binary), do: {:binary, binary}
-  defp canonical(integer) when is_integer(integer), do: {:integer, integer}
-  defp canonical(float) when is_float(float), do: {:float, float}
-  defp canonical(value), do: {:inspect, inspect(value)}
+  def canonical(value) when is_list(value) do
+    with {:ok, entries} <- encode_list(value) do
+      {:ok, ["l", Integer.to_string(length(value)), ":", entries]}
+    end
+  end
 
-  defp canonical_key(key) when is_atom(key), do: "atom:" <> Atom.to_string(key)
-  defp canonical_key(key) when is_binary(key), do: "binary:" <> key
-  defp canonical_key(key), do: "term:" <> inspect(key)
+  def canonical(value) when is_map(value) do
+    value
+    |> Map.to_list()
+    |> Enum.reduce_while({:ok, []}, fn {key, item}, {:ok, entries} ->
+      with {:ok, encoded_key} <- canonical(key),
+           {:ok, encoded_value} <- canonical(item) do
+        {:cont, {:ok, [{IO.iodata_to_binary(encoded_key), encoded_value} | entries]}}
+      else
+        {:unknown, _reason} = unknown -> {:halt, unknown}
+      end
+    end)
+    |> encode_map()
+  end
+
+  def canonical(_value), do: {:unknown, :unsupported_semantic_term}
+
+  defp encode_list(list), do: encode_list(list, [])
+  defp encode_list([], entries), do: {:ok, Enum.reverse(entries)}
+
+  defp encode_list([head | tail], entries) do
+    case canonical(head) do
+      {:ok, encoded} -> encode_list(tail, [encoded | entries])
+      {:unknown, _reason} = unknown -> unknown
+    end
+  end
+
+  defp encode_list(_improper, _entries), do: {:unknown, :improper_semantic_list}
+
+  defp encode_map({:unknown, _reason} = unknown), do: unknown
+
+  defp encode_map({:ok, entries}) do
+    entries = Enum.sort_by(entries, &elem(&1, 0))
+    keys = Enum.map(entries, &elem(&1, 0))
+
+    if length(keys) == length(Enum.uniq(keys)) do
+      {:ok, ["m", Integer.to_string(length(entries)), ":", Enum.map(entries, &Tuple.to_list/1)]}
+    else
+      {:unknown, :duplicate_canonical_key}
+    end
+  end
+
+  defp frame(type, data), do: [type, Integer.to_string(byte_size(data)), ":", data]
+  defp hex?(<<>>), do: true
+  defp hex?(<<char, rest::binary>>) when char in ?0..?9 or char in ?a..?f, do: hex?(rest)
+  defp hex?(_other), do: false
 end

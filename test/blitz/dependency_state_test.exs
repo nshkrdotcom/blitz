@@ -1,0 +1,790 @@
+defmodule Blitz.DependencyStateTest do
+  use ExUnit.Case, async: false
+
+  alias Blitz.Command
+  alias Blitz.MixWorkspace.{Acquisition, DependencyState, MixInspector, ProjectState}
+  alias Blitz.TestState.{FileFingerprint, Hash, Probe}
+
+  @inspection_skip if Blitz.ProcessExecution.supported?(),
+                     do: false,
+                     else: "bounded child cleanup is unavailable"
+
+  setup do
+    root =
+      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    %{root: root}
+  end
+
+  @tag skip: @inspection_skip
+  test "two-hop source, upstream config and lock changes propagate to the consumer", %{root: root} do
+    fixture(root, "a", [{:b, path: "../b"}])
+    fixture(root, "b", [{:c, path: "../c"}])
+    fixture(root, "c", [])
+    workspace = workspace(root, ["a", "b", "c"])
+    original = ProjectState.snapshot(workspace, command(root, "a"))
+    assert original.status == :ok
+    assert original.local_dependencies == ["b"]
+    assert length(original.dependency_roots) == 3
+    hash = ProjectState.task_hash(original, :test)
+    File.write!(Path.join(root, "c/lib/value.ex"), "defmodule Changed do\nend\n")
+    changed = ProjectState.snapshot(workspace, command(root, "a"))
+    refute hash == ProjectState.task_hash(changed, :test)
+    assert original.dependency_declaration_hash == changed.dependency_declaration_hash
+    File.write!(Path.join(root, "b/mix.lock"), "%{}\n# lock bytes changed\n")
+    lock_changed = ProjectState.snapshot(workspace, command(root, "a"))
+    refute changed.dependency_declaration_hash == lock_changed.dependency_declaration_hash
+    File.mkdir_p!(Path.join(root, "c/config"))
+    File.write!(Path.join(root, "c/config/config.exs"), "import Config\n")
+
+    refute ProjectState.task_hash(lock_changed, :test) ==
+             ProjectState.task_hash(ProjectState.snapshot(workspace, command(root, "a")), :test)
+  end
+
+  @tag skip: @inspection_skip
+  test "external path roots are recursively inspected outside selected workspace", %{root: root} do
+    fixture(root, "workspace/a", [{:b, path: "../../external/b"}])
+    fixture(root, "external/b", [{:c, path: "../c"}])
+    fixture(root, "external/c", [])
+    workspace = workspace(Path.join(root, "workspace"), ["a"])
+    command = command(Path.join(root, "workspace"), "a")
+    initial = ProjectState.snapshot(workspace, command)
+    assert initial.status == :ok
+    File.write!(Path.join(root, "external/c/lib/value.ex"), "# external change")
+    later = ProjectState.snapshot(workspace, command)
+    refute ProjectState.task_hash(initial, :compile) == ProjectState.task_hash(later, :compile)
+  end
+
+  @tag skip: @inspection_skip
+  test "cycles and unresolved remote identity are unknown without fabricated hashes", %{
+    root: root
+  } do
+    fixture(root, "a", [{:b, path: "../b"}])
+    fixture(root, "b", [{:a, path: "../a"}])
+    state = ProjectState.snapshot(workspace(root, ["a", "b"]), command(root, "a"))
+    assert state.status == :unknown
+    assert is_nil(ProjectState.task_hash(state, :test))
+    assert Enum.any?(state.unknown_reasons, &match?({:dependency_cycle, _root}, &1))
+  end
+
+  @tag skip: @inspection_skip
+  test "child-only literal locks reject executable AST and do not create parent atoms", %{
+    root: root
+  } do
+    fixture(root, "a", [])
+    atom_name = "blitz_unloaded_lock_#{System.unique_integer([:positive])}"
+    assert_raise ArgumentError, fn -> String.to_existing_atom(atom_name) end
+
+    File.write!(
+      Path.join(root, "a/mix.lock"),
+      "%{\"#{atom_name}\": {:git, \"https://example.invalid/repo\", \"deadbeef\", []}}"
+    )
+
+    assert {:ok, inspected} = MixInspector.inspect(command(root, "a"))
+    assert inspected["lock"]["entries"][atom_name]
+    assert_raise ArgumentError, fn -> String.to_existing_atom(atom_name) end
+    marker = Path.join(root, "must-not-exist")
+    File.write!(Path.join(root, "a/mix.lock"), "%{bad: File.write!(#{inspect(marker)}, \"bad\")}")
+    assert {:unknown, _} = MixInspector.inspect(command(root, "a"))
+    refute File.exists?(marker)
+    File.write!(Path.join(root, "a/mix.lock"), "[]")
+    assert {:unknown, _} = MixInspector.inspect(command(root, "a"))
+  end
+
+  @tag skip: @inspection_skip
+  test "inspection does not execute run alias, application callback or runtime config", %{
+    root: root
+  } do
+    fixture(root, "a", [],
+      extra:
+        "aliases: [run: fn _ -> raise \"alias invoked\" end], docs: fn -> raise \"docs invoked\" end,"
+    )
+
+    File.mkdir_p!(Path.join(root, "a/config"))
+    File.write!(Path.join(root, "a/config/runtime.exs"), "raise \"runtime invoked\"")
+    assert {:ok, inspected} = MixInspector.inspect(command(root, "a"))
+    assert "run" in inspected["aliases"]
+    assert "docs" in inspected["opaque_tasks"]
+  end
+
+  @tag skip: @inspection_skip
+  test "same project module names and dynamic env remain isolated from parent", %{root: root} do
+    fixture(root, "a", [], extra: "test_paths: [Atom.to_string(Mix.env()) <> \"_test\"],")
+    fixture(root, "b", [])
+    options = Code.compiler_options()
+    assert {:ok, test_context} = MixInspector.inspect(command(root, "a", "test"))
+    assert {:ok, prod_context} = MixInspector.inspect(command(root, "a", "prod"))
+    assert {:ok, _} = MixInspector.inspect(command(root, "b"))
+    assert test_context["context"]["env"] == "test"
+    assert prod_context["context"]["env"] == "prod"
+    assert test_context["paths"]["test"] != prod_context["paths"]["test"]
+    assert Code.compiler_options() == options
+  end
+
+  test "materialization checks applicable entries rather than every lock key", %{root: root} do
+    deps = Path.join(root, "remote")
+    File.mkdir_p!(Path.join(deps, "test_dep"))
+
+    state = %{
+      acquisition_scope: %{
+        root: root,
+        env: "test",
+        target: "host",
+        deps_path: deps,
+        lockfile: Path.join(root, "mix.lock")
+      },
+      inspection: %{
+        "materialization" => %{
+          "status" => "ok",
+          "required" => [
+            %{
+              "app" => "test_dep",
+              "kind" => "remote",
+              "path" => Path.join(deps, "test_dep"),
+              "locked" => true
+            }
+          ]
+        }
+      }
+    }
+
+    assert {:ok, :present} = DependencyState.materialization(state)
+    File.rmdir!(Path.join(deps, "test_dep"))
+    assert {:missing, [_]} = DependencyState.materialization(state)
+    unknown = put_in(state.inspection["materialization"]["status"], "unknown")
+    assert {:unknown, _} = DependencyState.materialization(unknown)
+  end
+
+  test "companion mismatch and arbitrary Mix wrappers are unknown", %{root: root} do
+    wrapper = Path.join(root, "mix")
+    File.write!(wrapper, "#!/bin/sh\nexit 0\n")
+    File.chmod!(wrapper, 0o755)
+    assert {:unknown, _} = MixInspector.inspect(%{command(root, ".") | command: wrapper})
+  end
+
+  @tag skip: @inspection_skip
+  test "response and cleanup transport supports paths with spaces", %{root: root} do
+    fixture(root, "with space", [])
+    assert {:ok, data} = MixInspector.inspect(command(root, "with space"))
+    assert data["schema"] == "blitz-mix-inspection-v2"
+
+    assert {:unknown, :probe_response_too_large_or_not_regular} =
+             Probe.with_temp(fn dir ->
+               path = Path.join(dir, "large")
+               File.write!(path, :binary.copy(<<0>>, 9 * 1024 * 1024))
+               Probe.read(path)
+             end)
+  end
+
+  @tag skip: @inspection_skip
+  test "known no-dependency project needs neither lock nor deps directory", %{root: root} do
+    fixture(root, "a", [])
+    state = ProjectState.snapshot(workspace(root, ["a"]), command(root, "a"))
+    assert {:ok, :present} = DependencyState.materialization(state)
+    refute File.dir?(Path.join(root, "a/deps"))
+    assert Hash.valid?(ProjectState.task_hash(state, :deps_get))
+  end
+
+  @tag skip: @inspection_skip
+  test "only and target restrictions use the complete reachable Hex lock closure", %{root: root} do
+    fixture(root, "a", [
+      {:test_dep, "~> 1.0", only: :test},
+      {:prod_dep, "~> 1.0", only: :prod},
+      {:board_dep, "~> 1.0", only: :test, targets: :board}
+    ])
+
+    lock = %{
+      test_dep: hex_lock(:test_dep, [{:transitive, "~> 1.0", [optional: false]}]),
+      prod_dep: hex_lock(:prod_dep, []),
+      board_dep: hex_lock(:board_dep, []),
+      transitive: hex_lock(:transitive, []),
+      unrelated: hex_lock(:unrelated, [])
+    }
+
+    File.write!(Path.join(root, "a/mix.lock"), inspect(lock, limit: :infinity))
+    command = %{command(root, "a") | args: ["deps.get", "--only=test"]}
+    assert {:ok, test_scope} = MixInspector.inspect(command)
+    assert test_scope["materialization"]["status"] == "ok"
+    assert required_apps(test_scope) == ["test_dep", "transitive"]
+
+    assert {:ok, prod_scope} =
+             MixInspector.inspect(%{command | args: ["deps.get", "--only", "prod"]})
+
+    assert required_apps(prod_scope) == ["prod_dep"]
+    board = %{command | env: command.env ++ [{"MIX_TARGET", "board"}]} |> Command.new()
+    assert {:ok, board_scope} = MixInspector.inspect(board)
+    assert required_apps(board_scope) == ["board_dep", "test_dep", "transitive"]
+  end
+
+  test "materialization cannot reuse a different acquisition restriction", %{root: root} do
+    scope = scope(root, acquisition?: true, only: "test")
+
+    state = %{
+      acquisition_scope: scope,
+      inspection: %{"materialization" => %{"status" => "ok", "required" => []}}
+    }
+
+    command = %{command(root, ".") | args: ["deps.get", "--only", "prod"]}
+
+    assert {:unknown, :changed_acquisition_restriction} =
+             DependencyState.materialization(state, command)
+
+    downstream = %{acquisition_scope: scope(root)}
+
+    assert {:error, _} =
+             DependencyState.compatible_scopes?(downstream, %{
+               acquisition_scope: %{scope | only: "prod"}
+             })
+
+    assert :ok = DependencyState.compatible_scopes?(downstream, %{acquisition_scope: scope})
+
+    assert {:error, _} =
+             DependencyState.compatible_scopes?(downstream, %{
+               acquisition_scope: %{scope | target: "board"}
+             })
+  end
+
+  test "unknown applicability never fabricates a missing inapplicable dependency", %{root: root} do
+    state = %{
+      acquisition_scope: scope(root),
+      inspection: %{
+        "context" => %{"env" => "test", "target" => "host"},
+        "declarations" => [
+          %{"app" => "production", "kind" => "hex", "only" => ["prod"], "targets" => nil}
+        ],
+        "lock" => %{"status" => "missing"},
+        "paths" => %{"deps" => Path.join(root, "missing")},
+        "materialization" => %{
+          "status" => "unknown",
+          "reason" => "unknown transitive applicability"
+        }
+      }
+    }
+
+    refute DependencyState.known_prerequisite_missing?(state)
+    assert {:unknown, _} = DependencyState.materialization(state)
+
+    applicable =
+      put_in(state.inspection["declarations"], [
+        %{"app" => "testing", "kind" => "hex", "only" => ["test"], "targets" => ["host"]}
+      ])
+
+    assert DependencyState.known_prerequisite_missing?(applicable)
+  end
+
+  test "preflight evaluates explicit env callback once and rejects conflicting scope", %{
+    root: root
+  } do
+    fixture(root, "a", [])
+    parent = self()
+
+    workspace =
+      Blitz.MixWorkspace.load!(
+        root: root,
+        projects: ["a"],
+        tasks: [
+          test: [args: ["test"], mix_env: "test"],
+          deps_get: [
+            args: ["deps.get"],
+            env: fn _context ->
+              send(parent, :dependency_env_evaluated)
+              [{"MIX_DEPS_PATH", Path.join(root, "wrong")}]
+            end
+          ]
+        ]
+      )
+
+    dependent = Blitz.MixWorkspace.command(workspace, "a", :test)
+    state = %{acquisition_scope: scope(Path.join(root, "a")), aliases: []}
+
+    assert_raise Mix.Error, ~r/conflicts/, fn ->
+      Acquisition.build!(workspace, dependent, state)
+    end
+
+    assert_receive :dependency_env_evaluated
+    refute_receive :dependency_env_evaluated
+  end
+
+  @tag skip: @inspection_skip
+  test "custom ignored lock is a memo input and malformed replacement is unknown", %{root: root} do
+    fixture(root, "a", [], extra: "lockfile: \"private.lock\",")
+    path = Path.join(root, "a")
+    File.write!(Path.join(path, "private.lock"), "%{}\n")
+    File.write!(Path.join(path, ".gitignore"), "private.lock\n")
+    git!(path, ["init"])
+    git!(path, ["config", "user.email", "fixture@example.invalid"])
+    git!(path, ["config", "user.name", "Fixture"])
+    git!(path, ["add", "."])
+    git!(path, ["commit", "-m", "fixture"])
+    memo = :ets.new(:inspection_fixture, [:set, :public])
+    on_exit(fn -> if :ets.info(memo) != :undefined, do: :ets.delete(memo) end)
+    options = [memo: memo, counters: memo]
+    workspace = workspace(root, ["a"])
+    original = ProjectState.snapshot(workspace, command(root, "a"), options)
+    assert original.status == :ok
+    assert :ets.lookup_element(memo, :inspector_subprocesses, 2) == 1
+    unchanged = ProjectState.snapshot(workspace, command(root, "a"), options)
+    assert unchanged.project_state_hash == original.project_state_hash
+    assert :ets.lookup_element(memo, :inspector_subprocesses, 2) == 1
+    File.write!(Path.join(path, "private.lock"), "%{}\n# different bytes\n")
+    changed = ProjectState.snapshot(workspace, command(root, "a"), options)
+    refute changed.project_state_hash == original.project_state_hash
+    File.write!(Path.join(path, "private.lock"), "%{bad: raise(\"must not evaluate\")}")
+    assert ProjectState.snapshot(workspace, command(root, "a"), options).status == :unknown
+  end
+
+  test "explicit low planning capacity does not launch an unaccounted inspector", %{root: root} do
+    fixture(root, "a", [])
+    parent = self()
+
+    inspector = fn _command, _opts ->
+      send(parent, :inspector_started)
+      {:unknown, :unexpected}
+    end
+
+    capacity = %{
+      cpu_millicpus: 1000,
+      memory_mib: 128,
+      explicit_memory_mib: nil,
+      usable_physical_memory_mib: 128
+    }
+
+    states =
+      ProjectState.snapshot_all(workspace(root, ["a"]),
+        commands: %{"a" => command(root, "a")},
+        planning_capacity: capacity,
+        inspector: inspector
+      )
+
+    assert states["a"].status == :unknown
+    refute_receive :inspector_started
+  end
+
+  @tag skip: @inspection_skip
+  test "runtime context and argv are visible to dynamic project declarations", %{root: root} do
+    fixture(root, "a", [])
+
+    File.write!(Path.join(root, "a/mix.exs"), """
+    defmodule Dynamic.MixProject do
+      use Mix.Project
+      def project, do: [app: :a, version: "1.0.0", deps: [],
+        test_paths: [Atom.to_string(Mix.env()) <> "_" <> Atom.to_string(Mix.target()) <> "_" <> hd(System.argv())]]
+    end
+    """)
+
+    command =
+      %{command(root, "a") | env: command(root, "a").env ++ [{"MIX_TARGET", "board"}]}
+      |> Command.new()
+
+    assert {:ok, data} = MixInspector.inspect(command)
+    assert data["paths"]["test"] == [Path.join(root, "a/test_board_test")]
+  end
+
+  @tag skip: @inspection_skip
+  test "ignored formatter, Credo and config companions remain current inputs", %{root: root} do
+    fixture(root, "a", [])
+    directory = Path.join(root, "a")
+    File.mkdir_p!(Path.join(directory, "config"))
+
+    files = [
+      {".formatter.exs", "[inputs: [\"lib/**/*.ex\"]]\n", :format},
+      {".credo.exs", "%{configs: []}\n", :credo},
+      {"config/test.exs", "import Config\n", :test},
+      {"config/runtime.exs", "raise \"must not execute\"\n", :compile},
+      {"custom.formatter.exs", "[inputs: [\"lib/**/*.ex\"]]\n", :format}
+    ]
+
+    Enum.each(files, fn {path, contents, _task} ->
+      File.write!(Path.join(directory, path), contents)
+    end)
+
+    File.write!(Path.join(directory, ".gitignore"), Enum.map_join(files, "\n", &elem(&1, 0)))
+    git!(directory, ["init"])
+    git!(directory, ["add", "."])
+    memo = :ets.new(:ignored_configuration, [:set, :public])
+    workspace = workspace(root, ["a"])
+
+    Enum.each(files, fn {path, contents, task} ->
+      args =
+        if path == "custom.formatter.exs",
+          do: ["format", "--check-formatted", "--dot-formatter", path],
+          else: [Atom.to_string(task)]
+
+      effective = %{command(root, "a") | args: args}
+      before = ProjectState.snapshot(workspace, effective, memo: memo)
+      assert before.status == :ok
+      File.write!(Path.join(directory, path), contents <> "# changed input\n")
+      after_change = ProjectState.snapshot(workspace, effective, memo: memo)
+      assert after_change.status == :ok
+      refute ProjectState.task_hash(before, task) == ProjectState.task_hash(after_change, task)
+    end)
+  end
+
+  test "initial file planning reaches but never exceeds its bounded pool", %{root: root} do
+    projects = Enum.map(1..4, &"project_#{&1}")
+    Enum.each(projects, &fixture(root, &1, []))
+    workspace = workspace(root, projects)
+
+    for capacity <- [
+          %{cpu_millicpus: 1000, memory_mib: 2048},
+          %{cpu_millicpus: 8000, memory_mib: 256},
+          %{cpu_millicpus: 8000, memory_mib: nil}
+        ] do
+      expected = min(System.schedulers_online(), if(capacity.memory_mib == 256, do: 2, else: 1))
+      parent = self()
+      counters = :ets.new(:planning_overlap, [:set, :public])
+      :ets.insert(counters, {:active, 0})
+
+      snapshot = fn project, id, options ->
+        active = :ets.update_counter(counters, :active, 1)
+        :ets.insert(counters, {{:peak_observation, project}, active})
+        send(parent, {:file_snapshot_started, self(), project})
+
+        receive do
+          :release_snapshot -> :ok
+        end
+
+        result = FileFingerprint.project(project, id, options)
+        :ets.update_counter(counters, :active, -1)
+        result
+      end
+
+      task =
+        Task.async(fn ->
+          commands = Map.new(projects, &{&1, command(root, &1)})
+
+          ProjectState.snapshot_all(workspace,
+            commands: commands,
+            planning_capacity: capacity,
+            file_snapshot: snapshot,
+            inspector: fn _command, _opts -> {:unknown, :fixture_no_inspection} end
+          )
+        end)
+
+      release_snapshots(length(projects), expected)
+      states = Task.await(task, 30_000)
+      assert Enum.sort(Map.keys(states)) == projects
+      assert Enum.all?(states, fn {_id, state} -> state.status == :unknown end)
+      observations = for {{:peak_observation, _root}, value} <- :ets.tab2list(counters), do: value
+      assert length(observations) == length(projects)
+      assert Enum.max(observations) == expected
+      assert :ets.lookup_element(counters, :active, 2) == 0
+      :ets.delete(counters)
+    end
+  end
+
+  test "malformed inspector protocol never supplies known identity", %{root: root} do
+    for bytes <- [
+          "not json",
+          "[]",
+          "null",
+          "{}",
+          JSON.encode!(%{"schema" => "blitz-mix-inspection-v2", "status" => "ok"}),
+          JSON.encode!(%{
+            "schema" => "blitz-mix-inspection-v2",
+            "status" => "unknown",
+            "reason" => 7
+          })
+        ] do
+      assert {:unknown, _reason} = MixInspector.decode_response(bytes, root)
+    end
+
+    assert {:unknown, :probe_response_too_large} =
+             MixInspector.decode_response(:binary.copy(" ", 8 * 1024 * 1024 + 1), root)
+  end
+
+  test "initial selected roots do not stream unrelated workspace projects", %{root: root} do
+    fixture(root, "a", [])
+    fixture(root, "b", [])
+    parent = self()
+
+    snapshot = fn directory, id, opts ->
+      send(parent, {:selected_seed, Path.basename(directory)})
+      FileFingerprint.project(directory, id, opts)
+    end
+
+    states =
+      ProjectState.snapshot_all(workspace(root, ["a", "b"]),
+        commands: %{"a" => command(root, "a")},
+        file_snapshot: snapshot,
+        inspector: fn _command, _opts -> {:unknown, :fixture_no_inspection} end
+      )
+
+    assert Map.keys(states) == ["a"]
+    assert_received {:selected_seed, "a"}
+    refute_received {:selected_seed, "b"}
+  end
+
+  @tag skip: @inspection_skip
+  @tag timeout: 30_000
+  test "inspector deadline kills its child and removes protocol files", %{root: root} do
+    fixture(root, "a", [])
+    pidfile = Path.join(root, "inspector.pid")
+
+    File.write!(Path.join(root, "a/mix.exs"), """
+    File.write!(#{inspect(pidfile)}, System.pid())
+    receive do
+      :never -> :ok
+    end
+    """)
+
+    temporary_before = MapSet.new(Path.wildcard(Path.join(System.tmp_dir!(), "blitz-observe-*")))
+    assert {:unknown, {:probe_exit, :timeout, nil}} = MixInspector.inspect(command(root, "a"))
+    pid = File.read!(pidfile) |> String.trim()
+    {_output, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+    refute status == 0
+
+    assert MapSet.new(Path.wildcard(Path.join(System.tmp_dir!(), "blitz-observe-*"))) ==
+             temporary_before
+  end
+
+  test "canceling an observation owner also removes its guarded directory" do
+    parent = self()
+
+    owner =
+      spawn(fn ->
+        Probe.with_temp(fn directory ->
+          {:monitored_by, guardians} = Process.info(self(), :monitored_by)
+          [guardian] = Enum.reject(guardians, &(&1 == parent))
+          send(parent, {:guarded_directory, directory, guardian})
+
+          receive do
+            :never -> :ok
+          end
+        end)
+      end)
+
+    assert_receive {:guarded_directory, directory, guardian}, 5_000
+    assert File.dir?(directory)
+    monitor = Process.monitor(guardian)
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^guardian, :normal}, 5_000
+    refute File.exists?(directory)
+  end
+
+  @tag skip: @inspection_skip
+  test "shared transitive path root is inspected and streamed once per snapshot", %{root: root} do
+    fixture(root, "a", [{:b, path: "../b"}, {:d, path: "../d"}])
+    fixture(root, "b", [{:c, path: "../c"}])
+    fixture(root, "d", [{:c, path: "../c"}])
+    fixture(root, "c", [])
+    counters = :ets.new(:diamond_observation, [:set, :public])
+
+    state =
+      ProjectState.snapshot(workspace(root, ["a", "b", "c", "d"]), command(root, "a"),
+        counters: counters
+      )
+
+    assert state.status == :ok
+    assert state.transitive_local_dependencies == ["b", "c", "d"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 4
+    assert :ets.lookup_element(counters, :file_opens, 2) == 8
+  end
+
+  @tag skip: @inspection_skip
+  test "formatter declared ignored globs are fresh while outside and dynamic config are opaque",
+       %{root: root} do
+    fixture(root, "a", [])
+    fixture(root, "outside", [])
+    directory = Path.join(root, "a")
+    File.write!(Path.join(directory, ".formatter.exs"), "[inputs: [\"lib/**/*.ex\"]]\n")
+    File.write!(Path.join(directory, ".gitignore"), "lib/ignored*.ex\n")
+    git!(directory, ["init"])
+    git!(directory, ["add", "."])
+    memo = :ets.new(:formatter_patterns, [:set, :public])
+    workspace = workspace(root, ["a"])
+    effective = %{command(root, "a") | args: ["format", "--check-formatted"]}
+    original = ProjectState.snapshot(workspace, effective, memo: memo)
+    assert original.status == :ok
+    refute "format" in original.opaque_tasks
+
+    File.write!(
+      Path.join(directory, "lib/ignored_new.ex"),
+      "# newly selected despite Git ignore\n"
+    )
+
+    changed = ProjectState.snapshot(workspace, effective, memo: memo)
+    refute ProjectState.task_hash(original, :format) == ProjectState.task_hash(changed, :format)
+
+    File.write!(
+      Path.join(directory, ".formatter.exs"),
+      "[inputs: [\"../outside/lib/**/*.ex\"]]\n"
+    )
+
+    assert "format" in ProjectState.snapshot(workspace, effective).opaque_tasks
+
+    File.write!(
+      Path.join(directory, ".formatter.exs"),
+      "[inputs: File.read!(\"outside-inputs\")]\n"
+    )
+
+    assert "format" in ProjectState.snapshot(workspace, effective).opaque_tasks
+  end
+
+  @tag skip: @inspection_skip
+  test "literal Credo aliases, regexes and required ignored checks retain complete inputs", %{
+    root: root
+  } do
+    fixture(root, "a", [])
+    directory = Path.join(root, "a")
+    File.mkdir_p!(Path.join(directory, "custom"))
+    File.mkdir_p!(Path.join(directory, "checks"))
+
+    File.write!(Path.join(directory, ".credo.exs"), """
+    %{configs: [%{name: "default", files: %{included: ["lib/", "custom/**/*.ex"], excluded: [~r/ignored_fixture/]},
+      requires: ["checks/**/*.exs"], checks: [{Credo.Check.Readability.ModuleDoc, false}]}]}
+    """)
+
+    File.write!(Path.join(directory, ".gitignore"), "custom/\nchecks/\n")
+    git!(directory, ["init"])
+    git!(directory, ["add", "."])
+    memo = :ets.new(:credo_patterns, [:set, :public])
+    workspace = workspace(root, ["a"])
+    effective = %{command(root, "a") | args: ["credo", "--strict"]}
+    original = ProjectState.snapshot(workspace, effective, memo: memo)
+    assert original.status == :ok
+    refute "credo" in original.opaque_tasks
+    File.write!(Path.join(directory, "custom/ignored_new.ex"), "# new Credo input\n")
+    changed = ProjectState.snapshot(workspace, effective, memo: memo)
+    assert changed.status == :ok
+    refute ProjectState.task_hash(original, :credo) == ProjectState.task_hash(changed, :credo)
+    File.write!(Path.join(directory, "checks/ignored_check.exs"), "# required custom check\n")
+    with_check = ProjectState.snapshot(workspace, effective, memo: memo)
+    refute ProjectState.task_hash(changed, :credo) == ProjectState.task_hash(with_check, :credo)
+
+    File.write!(
+      Path.join(directory, ".credo.exs"),
+      "%{configs: [%{files: %{included: [\"../outside/**/*.ex\"]}}]}"
+    )
+
+    assert "credo" in ProjectState.snapshot(workspace, effective).opaque_tasks
+
+    File.write!(
+      Path.join(directory, ".credo.exs"),
+      "%{configs: [%{files: %{included: File.read!(\"inputs\")}}]}"
+    )
+
+    assert "credo" in ProjectState.snapshot(workspace, effective).opaque_tasks
+
+    File.write!(
+      Path.join(directory, ".credo.exs"),
+      "%{configs: [%{requires: [\"../outside/check.exs\"]}]}"
+    )
+
+    assert "credo" in ProjectState.snapshot(workspace, effective).opaque_tasks
+  end
+
+  test "unset Mix environment cannot reuse an assumed direct-inspector context", %{root: root} do
+    fixture(root, "a", [])
+    command = %{command(root, "a") | env: [{"MIX_ENV", nil}]}
+    assert {:unknown, :unresolved_mix_cli_environment} = MixInspector.inspect(command)
+  end
+
+  @tag skip: @inspection_skip
+  test "project CLI target preferences need an explicit target for direct inspection", %{
+    root: root
+  } do
+    fixture(root, "a", [])
+
+    File.write!(Path.join(root, "a/mix.exs"), """
+    defmodule PreferredTarget.MixProject do
+      use Mix.Project
+      def project, do: [app: :a, version: "1.0.0", deps: []]
+      def cli, do: [preferred_targets: [test: :board]]
+    end
+    """)
+
+    command = command(root, "a")
+
+    assert {:unknown, {:mix_inspection, "unresolved_project_cli_target"}} =
+             MixInspector.inspect(command)
+
+    assert {:ok, inspected} =
+             MixInspector.inspect(%{command | env: command.env ++ [{"MIX_TARGET", "board"}]})
+
+    assert inspected["context"]["target"] == "board"
+  end
+
+  defp release_snapshots(0, _width), do: :ok
+
+  defp release_snapshots(remaining, width) do
+    batch =
+      for _index <- 1..min(remaining, width) do
+        assert_receive {:file_snapshot_started, pid, _root}, 5_000
+        pid
+      end
+
+    Enum.each(batch, &send(&1, :release_snapshot))
+    release_snapshots(remaining - length(batch), width)
+  end
+
+  defp scope(root, options \\ []) do
+    Map.merge(
+      %{
+        root: root,
+        env: "test",
+        target: "host",
+        deps_path: Path.join(root, "deps"),
+        lockfile: Path.join(root, "mix.lock"),
+        only: nil,
+        acquisition?: false,
+        declarations_hash: "same"
+      },
+      Map.new(options)
+    )
+  end
+
+  defp hex_lock(app, dependencies),
+    do:
+      {:hex, app, "1.0.0", String.duplicate("a", 64), [:mix], dependencies, "hexpm",
+       String.duplicate("b", 64)}
+
+  defp required_apps(inspection),
+    do: inspection["materialization"]["required"] |> Enum.map(& &1["app"]) |> Enum.sort()
+
+  defp git!(root, args) do
+    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
+    assert status == 0, output
+  end
+
+  defp fixture(root, path, deps, opts \\ []) do
+    directory = Path.join(root, path)
+    File.mkdir_p!(Path.join(directory, "lib"))
+    File.write!(Path.join(directory, "lib/value.ex"), "defmodule Value do\nend\n")
+
+    File.write!(Path.join(directory, "mix.exs"), """
+    defmodule SameName.MixProject do
+      use Mix.Project
+      def project do
+        [app: #{inspect(String.to_atom(Path.basename(path) |> String.replace(" ", "_")))}, version: "1.0.0", #{Keyword.get(opts, :extra, "")}
+         deps: #{inspect(deps)}]
+      end
+      def application, do: raise("application callback invoked")
+    end
+    """)
+  end
+
+  defp command(root, project, env \\ "test") do
+    bin = Path.expand("../../bin", to_string(:code.lib_dir(:mix)))
+    executable = Path.join(bin, "mix")
+    path = bin <> ":" <> (System.get_env("PATH") || "")
+
+    Command.new(%{
+      id: project,
+      command: executable,
+      args: ["test"],
+      cd: Path.join(root, project),
+      env: [{"MIX_ENV", env}, {"PATH", path}]
+    })
+  end
+
+  defp workspace(root, projects) do
+    Blitz.MixWorkspace.load!(
+      root: root,
+      projects: projects,
+      tasks: [test: [args: ["test"], mix_env: "test"], deps_get: [args: ["deps.get"]]]
+    )
+  end
+end

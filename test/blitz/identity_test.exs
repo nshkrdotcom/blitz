@@ -1,0 +1,175 @@
+defmodule Blitz.IdentityTest do
+  use ExUnit.Case, async: true
+
+  alias Blitz.TestState.{FileFingerprint, Git, Hash}
+
+  setup do
+    root = Path.join(System.tmp_dir!(), "blitz-identity-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    File.write!(Path.join(root, "mix.exs"), "# owned project\n")
+    on_exit(fn -> File.rm_rf!(root) end)
+    %{root: root}
+  end
+
+  test "typed v2 hashes preserve keys, tuple and list types and keyword order" do
+    refute Hash.hash("x", %{nil => 1}) == Hash.hash("x", %{false => 1})
+    refute Hash.hash("x", %{:a => 1}) == Hash.hash("x", %{"a" => 1})
+    refute Hash.hash("x", {1, 2}) == Hash.hash("x", [1, 2])
+    refute Hash.hash("x", a: 1, a: 2) == Hash.hash("x", a: 2, a: 1)
+    assert Hash.hash("x", %{a: 1, b: 2}) == Hash.hash("x", %{b: 2, a: 1})
+    assert {:unknown, _} = Hash.safe_hash("x", fn -> :ok end)
+    assert {:unknown, _} = Hash.safe_hash("x", self())
+    assert is_nil(Hash.hash("x", make_ref()))
+    assert Hash.short(nil) == "unknown"
+  end
+
+  test "typed map encoding preserves struct identity without Enumerable coercion" do
+    uri = %URI{scheme: "https", host: "example.invalid"}
+    assert {:ok, digest} = Hash.safe_hash("struct", uri)
+    refute digest == Hash.hash("struct", Map.from_struct(uri))
+
+    assert {:unknown, :unsupported_semantic_term} =
+             Hash.safe_hash("struct", %{__struct__: URI, unsupported: self()})
+  end
+
+  test "streamed snapshot shares reads across categories and keeps raw bytes", %{root: root} do
+    File.mkdir_p!(Path.join(root, "lib"))
+    bytes = :binary.copy(<<0, 255, 42, 13, 10>>, 2_200_000)
+    File.write!(Path.join(root, "lib/large.ex"), bytes)
+    snapshot = FileFingerprint.project(root, ".")
+    assert snapshot.status == :ok
+    assert snapshot.counters.file_opens == 2
+    assert snapshot.counters.file_bytes == byte_size(bytes) + byte_size("# owned project\n")
+    assert snapshot.entries["lib/large.ex"].content_digest == Hash.bytes(bytes)
+    assert snapshot.source_hash
+    assert snapshot.format_hash
+    assert snapshot.credo_hash
+  end
+
+  test "nonrepo traversal prunes artifacts and nested ownership before reading", %{root: root} do
+    for path <- ["_build/a", "deps/a", "doc/a", "apps/nested", "docs", "test", "fixtures"] do
+      File.mkdir_p!(Path.join(root, path))
+      File.write!(Path.join([root, path, "input.ex"]), "content")
+    end
+
+    File.write!(Path.join(root, "apps/nested/mix.exs"), "# child")
+    snapshot = FileFingerprint.project(root, ".")
+    assert snapshot.status == :ok
+    assert Map.has_key?(snapshot.entries, "docs/input.ex")
+    assert Map.has_key?(snapshot.entries, "test/input.ex")
+    assert Map.has_key?(snapshot.entries, "fixtures/input.ex")
+    refute Enum.any?(Map.keys(snapshot.entries), &String.starts_with?(&1, "apps/nested/"))
+    refute Enum.any?(Map.keys(snapshot.entries), &String.starts_with?(&1, "_build/"))
+    assert snapshot.counters.file_opens == 4
+  end
+
+  test "missing root is unknown while optional absent lock is a known marker", %{root: root} do
+    assert FileFingerprint.project(root, ".").entries["mix.lock"].status == :missing
+    assert FileFingerprint.project(Path.join(root, "absent"), ".").status == :unknown
+  end
+
+  test "configured store is excluded exactly and ignored invalidators remain inputs", %{
+    root: root
+  } do
+    File.mkdir_p!(Path.join(root, "state/v2"))
+    File.write!(Path.join(root, "state/v2/index.json"), "ignored")
+    File.write!(Path.join(root, "state_source.ex"), "kept")
+    File.write!(Path.join(root, "private.settings"), "one")
+    opts = [store_dir: Path.join(root, "state/v2"), invalidators: ["private.settings"]]
+    before = FileFingerprint.project(root, ".", opts)
+    File.write!(Path.join(root, "private.settings"), "two")
+    later = FileFingerprint.project(root, ".", opts)
+    refute before.extra_hash == later.extra_hash
+    assert Map.has_key?(later.entries, "state_source.ex")
+    refute Map.has_key?(later.entries, "state/v2/index.json")
+  end
+
+  test "regular symlink identity and content are inputs and undeclared escapes are unknown", %{
+    root: root
+  } do
+    File.write!(Path.join(root, "target"), "target")
+
+    if File.ln_s("target", Path.join(root, "alias")) == :ok do
+      original = FileFingerprint.project(root, ".")
+      assert original.entries["alias"].kind == :symlink
+      File.mkdir_p!(Path.join(root, ".blitz"))
+      File.rename!(Path.join(root, "target"), Path.join(root, ".blitz/target"))
+      File.ln_s!(".blitz/target", Path.join(root, "target"))
+      refined = FileFingerprint.refine(original, [])
+      assert refined.entries["target"].kind == :symlink
+      refute refined.files_hash == original.files_hash
+      File.rm!(Path.join(root, "alias"))
+      File.ln_s!("../outside", Path.join(root, "alias"))
+      assert FileFingerprint.project(root, ".").status == :unknown
+    end
+  end
+
+  test "directory aliases resolve to a single canonical node", %{root: root} do
+    File.mkdir_p!(Path.join(root, "actual"))
+
+    if File.ln_s("actual", Path.join(root, "alias")) == :ok do
+      assert FileFingerprint.canonical_root(Path.join(root, "alias")) ==
+               FileFingerprint.canonical_root(Path.join(root, "actual"))
+    end
+  end
+
+  @tag skip:
+         if(Blitz.ProcessExecution.supported?(),
+           do: false,
+           else: "bounded Git cleanup is unavailable"
+         )
+  test "Git uses NUL paths for newline names, deletion and invalid references", %{root: root} do
+    if System.find_executable("git") do
+      git!(root, ["init"])
+      git!(root, ["config", "user.email", "identity@example.invalid"])
+      git!(root, ["config", "user.name", "Identity Test"])
+      name = "with space\tand\nnewline.ex"
+      File.write!(Path.join(root, name), "one")
+      git!(root, ["add", "--all"])
+      git!(root, ["commit", "-m", "fixture"])
+      File.rm!(Path.join(root, name))
+      assert {:ok, files} = Git.repo_files(root)
+      assert name in files
+      assert {:ok, changed} = Git.changed_files(root)
+      assert name in changed
+      assert :unknown = Git.changed_files(root, base: "not-a-reference")
+      assert FileFingerprint.project(root, ".").entries[name].status == :missing
+    end
+  end
+
+  test "failed Git inspection never becomes known nonrepo", %{root: root} do
+    File.mkdir_p!(Path.join(root, ".git"))
+    assert {:unknown, _} = Git.discovery(root, runner: fn _, _ -> {:unknown, :unavailable} end)
+    assert Git.metadata(root, runner: fn _, _ -> {:unknown, :unavailable} end).repo? == nil
+  end
+
+  test "malformed NUL output fails closed" do
+    assert {:unknown, _} = Git.parse_paths("missing terminator")
+    assert {:ok, ["a\nb", "quoted\"name"]} = Git.parse_paths("a\nb\0quoted\"name\0")
+    assert {:unknown, _} = Git.parse_status("garbled\0")
+  end
+
+  test "a declared glob traversal failure is unknown instead of empty", %{root: root} do
+    File.write!(Path.join(root, "mix.exs"), "# project")
+
+    validator = fn _root, _prefix, _opts, _counters ->
+      {:unknown, {:declared_pattern_traversal, :eacces}}
+    end
+
+    state =
+      FileFingerprint.project(root, ".",
+        format_patterns: ["ignored/**/*.ex"],
+        glob_validator: validator
+      )
+
+    assert state.status == :unknown
+    assert state.reason == {:declared_pattern_traversal, :eacces}
+    assert is_nil(state.files_hash)
+  end
+
+  defp git!(root, args) do
+    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
+    assert status == 0, output
+    output
+  end
+end

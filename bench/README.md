@@ -1,0 +1,146 @@
+# Measuring Blitz
+
+This harness creates actual subprocess work and disposable Mix projects. It
+contains no saved performance results. Run it in the toolchain and OS being
+qualified, after the full CI checks pass. `mix run` must use Elixir 1.18 or newer.
+
+## Commands
+
+```sh
+mix run bench/run.exs -- --mode nominal --scenario cpu --repeats 5
+mix run bench/run.exs -- --mode elastic --scenario io --repeats 5
+mix run bench/run.exs -- --mode strict-memory --scenario memory --repeats 5
+mix run bench/run.exs -- --mode fixed --cpu 2 --memory-mib 2048 --scenario heterogeneous
+mix run bench/run.exs -- --mode sequential --scenario cpu
+mix run bench/run.exs -- --scenario workspace-cold
+mix run bench/run.exs -- --scenario workspace-warm
+mix run bench/run.exs -- --scenario workspace-dirty
+mix run bench/run.exs -- --scenario workspace-docs
+mix run bench/run.exs -- --scenario workspace-force
+mix run bench/run.exs -- --scenario workspace-missing-deps
+mix run bench/run.exs -- --scenario matrix --output .blitz/bench/policy.ndjson
+mix run bench/compare.exs -- .blitz/bench/results.ndjson
+```
+
+Modes are `baseline`, `nominal`, `elastic`, `fixed`, `strict-memory`, and
+`sequential`. Strict memory uses the internal runner comparison policy, with
+elasticity off; it is not a new public runner option. `fixed` requires an explicit
+whole-CPU budget. Elasticity requires automatic CPU capacity. Sequential raw work
+uses `System.cmd/3`; sequential workspace cold/forced scenarios invoke the same
+actual Mix commands without an impact cache. Other workspace states are not
+defined for sequential Mix.
+
+Other options are `--seed` (20261128), `--repeats` (3), `--jobs` (8),
+`--iterations` (400000), `--delay-ms` (500), `--allocation-mib` (16, maximum 128),
+`--cpu`, `--memory-mib`, `--diagnostics off|summary|trace`,
+`--estimates controlled|defaults`, `--telemetry`, `--fixture-dir`, and `--output`.
+Every count must be positive except the nonnegative delay. Values in parentheses
+are defaults. These are workload controls, not recommended production budgets.
+
+CPU jobs perform a fixed seeded SHA-256 loop. I/O jobs write/read an actual MiB and
+wait. Heterogeneous jobs mix these and include a longer CPU straggler. Memory jobs
+delay allocation, retain the configured bytes, then verify their digest. The
+explicit raw demand is one CPU and 384 MiB plus allocation size per child; it is
+an estimate of a child VM and fixture, not an observed peak. No child VM flags are
+injected. Use a disposable constrained environment for tight-memory experiments;
+the bounded fixture does not attempt to induce OOM on a shared host.
+
+Workspace fixtures contain two real Mix projects, with alpha depending on bravo,
+actual modules and ExUnit tests. Cold has no prior builds/evidence. Warm primes
+the same pipeline before timing. Dirty changes alpha's source; docs changes a
+README; force executes all requested work. Missing-deps uses a local Git
+dependency, deletes its fetched checkout after warming, and requires actual
+acquisition to restore it. That writer revokes alpha's earlier validation evidence:
+the measured run executes alpha's fetch, compile and test, and skips bravo's two
+validations. The fixture lists bravo before alpha so explicit acquisition stages
+resolve dependency writers before their consumers. No network services are needed.
+Tests write independent receipts under the fixture's excluded `.blitz` directory,
+outside the project input roots, and measured execution sets, skip
+counts, receipts and materialization are checked. An extra or missing execution
+is a failed work-equivalence gate, not a speed improvement.
+
+Controlled estimates put the same CPU/memory demand on both versions' workspace
+tasks. `--estimates defaults` compares each release's end-user defaults instead.
+Keep these comparisons separate. The measured wall interval includes impact
+planning, admission, commands, post-verification, store publication, final pruning,
+and completion-receipt validation. Fixture creation/priming is reported separately.
+
+## Baseline and sweeps
+
+Create a separate baseline worktree and prepare its development dependencies:
+
+```sh
+git worktree add --detach /tmp/blitz-0.5.0 42394bd
+(cd /tmp/blitz-0.5.0 && mix deps.get && mix compile)
+mix run bench/run.exs -- --mode baseline --baseline /tmp/blitz-0.5.0 --scenario cpu
+mix run bench/run.exs -- --mode nominal --scenario cpu
+bash bench/sweep.sh --baseline /tmp/blitz-0.5.0 --repeats 5
+```
+
+The baseline child uses the same harness and fixture path inside that checkout,
+calling only 0.5.0 APIs and rejecting a different loaded release. Old workspace APIs cannot forward runner budgets, so
+explicit budgets on baseline workspace runs are rejected; raw comparisons support
+them. A baseline incorrect skip makes the harness fail, including when v1 evidence
+suppresses required materialization. Do not count a false skip as a performance win.
+
+The sweep runs baseline when supplied, nominal, elastic, strict memory and fixed
+budgets 1, 2, 4, … up to detected capacity, also including an odd final capacity.
+It covers CPU, I/O, heterogeneous, delayed allocation, and cold/warm/dirty/forced
+workspace scenarios. It appends physical NDJSON and writes a separate synthetic
+policy matrix. Fixed budgets describe admission capacity; they are equivalent to
+job counts only for the known unit-weight raw fixture.
+
+The default generated fixture lives in a stable path under the OS temporary
+directory, outside the checkout and its Git ignore rules. Only a directory with
+the harness's exact ownership marker may be replaced. A separate fixture lease
+prevents concurrent deletion; a crash requires checking that the benchmark is
+stopped before removing that fixture lease manually. Use different fixture paths
+for deliberately concurrent invocations. Do not choose an existing user directory.
+
+## Records and interpretation
+
+Physical NDJSON contains source version/commit/dirty state, seed, fixture manifest,
+expected/actual work, explicit options, OS/toolchain/capacity/scope, full wall time,
+per-command execution/queue time, max concurrent commands, advisory reserved mCPU
+and MiB, dynamic baseline/headroom/reservations/sample debits, admission reasons,
+memory/pressure probe counts and time, and impact file/Git/inspector/index counters
+when available. Raw events and command logs are stored next to the output in
+`logs/`, with a unique `run_id` directory per invocation so sweep entries retain
+their own files. The console and comparison script show median, range and sample count.
+
+Every unavailable counter has a null value and a reason. Impact counters are
+emitted before lease teardown, so they do not invent a final prune count; full wall
+time includes it. `--telemetry` adds two scope-validated pressure samples outside
+the timed interval and reports that overhead separately. Off by default, this does
+not add hidden pressure polling to nominal runs. Event collection remains enabled
+and reports its own sink time; compare `--diagnostics off` and `summary`/`trace`
+with identical work to estimate diagnostic overhead.
+
+Observed cgroup lifetime memory peaks are labeled as shared-scope high-water
+values. The harness does not reset a shared cgroup or call those values workload
+peaks. The attributable workload peak remains null unless a separate trustworthy
+external measurement is supplied in the QC report. Reservations and wrapper RSS
+are never substituted. For dedicated-container runs, record actual peak, swap,
+OOM/high events, throttle/PSI deltas and the scope's isolation in the report.
+
+The synthetic matrix checks fractional/odd/large mCPU capacities, parent-scheduler
+separation, dynamic versus strict late-allocation admission, sample debit, recovery,
+required telemetry loss, physical reserve infeasibility and the two-window CPU
+experiment. It labels every record `measurement: synthetic` and does not provide
+hardware elapsed time. It cannot stand in for a 128-core or constrained-container
+measurement.
+
+Investigate nominal median wall regression above 10% or trustworthy workload peak
+increase above 20% against equivalent baseline work. Fix avoidable regressions and
+rerun; document measured correctness-required tradeoffs. Increase repeats when
+noise overlaps a threshold. Require no incorrect skip, OOM increase, lost output,
+exit/timeout misclassification or process leak. Compare strict and dynamic memory
+under late allocation and returning external pressure in a disposable container.
+Do not induce outside load on a shared machine without permission.
+
+The elastic experiment remains **off by default in 0.6.0**. A recommendation for a
+later default needs at least 10% median benefit in two relevant underutilized
+scenarios, no more than 5% median regression on representative CPU/mixed work,
+no safety regression, measured probe overhead below 2% where observable, and
+reproducible multi-host evidence. Report nominal fallback when pressure scope is
+unavailable. List every unmeasured hardware/OS/storage matrix row explicitly.

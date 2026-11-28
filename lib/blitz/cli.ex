@@ -1,0 +1,144 @@
+defmodule Blitz.CLI do
+  @moduledoc false
+
+  # This explicit table reserves only Blitz's own prefix. Child argv never
+  # passes through OptionParser's positional/invalid buckets.
+  @values %{
+    "--blitz-cpu" => {:budget, :cpu, :positive},
+    "--blitz-memory-mib" => {:budget, :memory_mib, :positive},
+    "--blitz-timeout" => {:runner, :timeout, :timeout},
+    "--blitz-memory-wait-timeout" => {:runner, :memory_wait_timeout, :nonnegative},
+    "--blitz-diagnostics" => {:runner, :diagnostics, :diagnostics}
+  }
+  @booleans %{
+    "--blitz-fail-fast" => {:fail_fast?, true},
+    "--no-blitz-fail-fast" => {:fail_fast?, false},
+    "--blitz-announce" => {:announce?, true},
+    "--no-blitz-announce" => {:announce?, false},
+    "--blitz-emit-output" => {:emit_output?, true},
+    "--no-blitz-emit-output" => {:emit_output?, false},
+    "--blitz-prefix-output" => {:prefix_output?, true},
+    "--no-blitz-prefix-output" => {:prefix_output?, false},
+    "--blitz-elastic-cpu" => {:elastic_cpu?, true},
+    "--no-blitz-elastic-cpu" => {:elastic_cpu?, false}
+  }
+  @impact_values %{
+    "--base" => {:impact, :base, :string},
+    "--head" => {:impact, :head, :string},
+    "--store-dir" => {:impact, :store_dir, :string},
+    "--retention" => {:impact, :retention, :retention}
+  }
+  @impact_booleans %{
+    "--dry-run" => {:dry_run, true},
+    "--force" => {:force, true},
+    "-f" => {:force, true},
+    "--explain" => {:explain, true}
+  }
+
+  @spec parse([String.t()], :workspace | :impact) ::
+          {String.t(), [String.t()], keyword(), keyword()}
+  def parse(args, mode) when mode in [:workspace, :impact] do
+    {prefix, suffix} = split_separator(args, [])
+    state = scan(prefix, mode, %{tokens: [], runner: [], budget: [], impact: []})
+    tokens = Enum.reverse(state.tokens)
+
+    {task, child} =
+      case {mode, tokens} do
+        {_, [task | rest]} when task != "" ->
+          if String.starts_with?(task, "-") or (mode == :impact and rest != []) do
+            Mix.raise("Expected one configured task; impact child arguments must follow --")
+          end
+
+          {task, rest ++ suffix}
+
+        _ ->
+          Mix.raise("Expected a Blitz workspace task name")
+      end
+
+    runner =
+      if state.budget == [],
+        do: state.runner,
+        else: Keyword.put(state.runner, :budget, Enum.sort(state.budget))
+
+    {task, child, state.impact, runner}
+  end
+
+  defp split_separator([], acc), do: {Enum.reverse(acc), []}
+  defp split_separator(["--" | rest], acc), do: {Enum.reverse(acc), rest}
+  defp split_separator([arg | rest], acc), do: split_separator(rest, [arg | acc])
+
+  defp scan([], _mode, state), do: state
+
+  defp scan([token | rest], mode, state) do
+    {flag, inline} = split_value(token)
+    values = if mode == :impact, do: Map.merge(@values, @impact_values), else: @values
+
+    cond do
+      definition = values[flag] ->
+        {value, rest} = take_value!(flag, inline, rest)
+        {destination, key, type} = definition
+        parsed = value!(flag, value, type)
+        scan(rest, mode, Map.update!(state, destination, &Keyword.put(&1, key, parsed)))
+
+      definition = @booleans[flag] ->
+        boolean!(inline, flag)
+        {key, value} = definition
+        scan(rest, mode, %{state | runner: Keyword.put(state.runner, key, value)})
+
+      mode == :impact and Map.has_key?(@impact_booleans, flag) ->
+        boolean!(inline, flag)
+        {key, value} = @impact_booleans[flag]
+        scan(rest, mode, %{state | impact: Keyword.put(state.impact, key, value)})
+
+      String.starts_with?(flag, ["--blitz-", "--no-blitz-"]) ->
+        Mix.raise("Unknown reserved Blitz option #{flag}")
+
+      mode == :impact and String.starts_with?(token, "-") ->
+        Mix.raise("Unknown impact option #{token}; child arguments must follow --")
+
+      true ->
+        scan(rest, mode, %{state | tokens: [token | state.tokens]})
+    end
+  end
+
+  defp split_value(token) do
+    case String.split(token, "=", parts: 2) do
+      [flag, value] -> {flag, value}
+      [flag] -> {flag, nil}
+    end
+  end
+
+  defp take_value!(flag, nil, [value | rest]) do
+    if value == "" or String.starts_with?(value, "-"),
+      do: Mix.raise("Missing value for #{flag}")
+
+    {value, rest}
+  end
+
+  defp take_value!(flag, nil, []), do: Mix.raise("Missing value for #{flag}")
+  defp take_value!(flag, "", _rest), do: Mix.raise("Missing value for #{flag}")
+  defp take_value!(_flag, value, rest), do: {value, rest}
+
+  defp boolean!(nil, _flag), do: :ok
+  defp boolean!(_value, flag), do: Mix.raise("#{flag} does not accept a value")
+
+  defp value!(_flag, value, :string), do: value
+  defp value!(_flag, "infinity", :timeout), do: :infinity
+  defp value!(flag, value, :timeout), do: value!(flag, value, :positive)
+  defp value!(_flag, "off", :diagnostics), do: :off
+  defp value!(_flag, "summary", :diagnostics), do: :summary
+  defp value!(_flag, "trace", :diagnostics), do: :trace
+  defp value!(_flag, "compact", :retention), do: :compact
+  defp value!(_flag, "audit", :retention), do: :audit
+
+  defp value!(flag, value, type) when type in [:positive, :nonnegative] do
+    minimum = if type == :positive, do: 1, else: 0
+
+    case Integer.parse(value) do
+      {integer, ""} when integer >= minimum -> integer
+      _ -> Mix.raise("Invalid value #{inspect(value)} for #{flag}")
+    end
+  end
+
+  defp value!(flag, value, _type), do: Mix.raise("Invalid value #{inspect(value)} for #{flag}")
+end

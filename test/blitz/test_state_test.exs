@@ -2,1137 +2,800 @@ defmodule Blitz.TestStateTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO
-
   alias Blitz.Command
-  alias Blitz.MixWorkspace.Impact
+  alias Blitz.MixWorkspace.{Impact, ImpactPolicy}
+  alias Blitz.TestState.{Git, Store}
   alias Blitz.TestSupport.CommandGate, as: Gate
-  alias Blitz.TestState.{Git, Hash, Store}
 
-  test "hashing is deterministic for map key order" do
-    assert Hash.hash("sample", %{b: 2, a: 1}) == Hash.hash("sample", %{a: 1, b: 2})
-    refute Hash.hash("sample", [1, 2]) == Hash.hash("sample", [2, 1])
-  end
+  @capacity Blitz.Resources.detect() |> Map.take([:cpu, :cpu_millicpus, :memory_mib])
+  @quiet [announce?: false, emit_output?: false]
 
-  test "store coverage only follows latest passed result for exact task state" do
-    with_tmp_workspace(fn root ->
-      store = Store.new(root)
-      task_state_hash = Hash.hash("task", %{project: "apps/demo", task: "test"})
+  test "warm execution re-evaluates the mapper and returns one summary per specification" do
+    workspace(fn root, config ->
+      parent = self()
 
-      refute Store.covered?(store, task_state_hash)
-
-      Store.append_result!(store, %{
-        task_state_hash: task_state_hash,
-        project_path: "apps/demo",
-        task: "test",
-        status: "passed"
-      })
-
-      assert Store.covered?(store, task_state_hash)
-
-      Store.append_result!(store, %{
-        task_state_hash: task_state_hash,
-        project_path: "apps/demo",
-        task: "test",
-        status: "failed"
-      })
-
-      refute Store.covered?(store, task_state_hash)
-    end)
-  end
-
-  test "compact store retention keeps only indexes and prunes stale artifacts" do
-    with_tmp_workspace(fn root ->
-      store = Store.new(root)
-      kept_hash = Hash.hash("task", %{project: "apps/demo", task: "test"})
-      stale_hash = Hash.hash("task", %{project: "apps/old", task: "test"})
-
-      File.mkdir_p!(Path.join([store.root, "commits"]))
-      File.mkdir_p!(Path.join([store.root, "output"]))
-      File.mkdir_p!(Path.join([store.root, "indexes", "by_project"]))
-      File.write!(Path.join(store.root, "results.ndjson"), "stale\n")
-
-      Store.append_result!(store, %{
-        repo_commit: "abc123",
-        task_state_hash: kept_hash,
-        project_path: "apps/demo",
-        task: "test",
-        status: "passed",
-        output_tail: String.duplicate("x", 4_096)
-      })
-
-      Store.append_result!(store, %{
-        task_state_hash: stale_hash,
-        project_path: "apps/old",
-        task: "test",
-        status: "passed"
-      })
-
-      Store.prune!(store, keep_task_state_hashes: [kept_hash])
-
-      assert Store.covered?(store, kept_hash)
-      refute Store.covered?(store, stale_hash)
-      refute File.exists?(Path.join(store.root, "results.ndjson"))
-      refute File.exists?(Path.join(store.root, "commits"))
-      refute File.exists?(Path.join(store.root, "output"))
-      refute File.exists?(Path.join([store.root, "indexes", "by_project"]))
-    end)
-  end
-
-  test "audit store retention keeps append streams when explicitly requested" do
-    with_tmp_workspace(fn root ->
-      store = Store.new(root, retention: :audit)
-      task_state_hash = Hash.hash("task", %{project: "apps/demo", task: "test"})
-
-      Store.append_result!(store, %{
-        repo_commit: "abc123",
-        task_state_hash: task_state_hash,
-        project_path: "apps/demo",
-        task: "test",
-        status: "passed"
-      })
-
-      assert File.exists?(Path.join(store.root, "results.ndjson"))
-      assert File.exists?(Path.join([store.root, "commits", "abc123.ndjson"]))
-      assert Store.covered?(store, task_state_hash)
-    end)
-  end
-
-  test "store defaults ignore process env and use explicit options" do
-    with_tmp_workspace(fn root ->
-      store = Store.new(root)
-
-      audit_store =
-        Store.new(root, store_dir: Path.join(root, "custom_state"), retention: "audit")
-
-      assert store.root == Path.join(root, ".blitz/test_state_v1")
-      assert store.retention == :compact
-      assert audit_store.root == Path.join(root, "custom_state")
-      assert audit_store.retention == :audit
-    end)
-  end
-
-  test "git metadata and file discovery ignore the blitz store" do
-    with_tmp_workspace(fn root ->
-      git!(root, ["init"])
-      git!(root, ["config", "user.email", "test@example.com"])
-      git!(root, ["config", "user.name", "Test User"])
-
-      File.write!(Path.join(root, "mix.exs"), "defmodule Demo.MixProject do\nend\n")
-      git!(root, ["add", "mix.exs"])
-      git!(root, ["commit", "-m", "initial"])
-
-      File.mkdir_p!(Path.join([root, ".blitz", "test_state_v1"]))
-      File.write!(Path.join([root, ".blitz", "test_state_v1", "results.ndjson"]), "{}\n")
-
-      refute Git.metadata(root).dirty?
-      assert {:ok, []} = Git.changed_files(root)
-      assert {:ok, files} = Git.repo_files(root)
-      refute Enum.any?(files, &String.starts_with?(&1, ".blitz/"))
-    end)
-  end
-
-  test "task-specific hashes skip compile for docs-only changes" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      workspace = workspace_config(root)
-      store = Store.new(root)
-
-      compile_hash = task_state_hash(workspace, :compile, "apps/demo")
-      docs_hash = task_state_hash(workspace, :docs, "apps/demo")
-
-      Store.append_result!(store, passed_record(compile_hash, "apps/demo", :compile))
-      Store.append_result!(store, passed_record(docs_hash, "apps/demo", :docs))
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\n")
-
-      compile_decision =
-        decision(workspace, :compile, "apps/demo", changed_files: ["apps/demo/README.md"])
-
-      docs_decision =
-        decision(workspace, :docs, "apps/demo", changed_files: ["apps/demo/README.md"])
-
-      assert compile_decision.decision == :skip
-      assert docs_decision.decision == :run
-      assert docs_decision.reason =~ "README.md"
-
-      Store.append_result!(
-        store,
-        passed_record(docs_decision.task_state_hash, "apps/demo", :docs)
-      )
-
-      covered_docs_decision =
-        decision(workspace, :docs, "apps/demo", changed_files: ["apps/demo/README.md"])
-
-      assert covered_docs_decision.decision == :skip
-      assert covered_docs_decision.reason == "exact passed task state exists"
-    end)
-  end
-
-  test "deps_get hash ignores lockfile output while compile keeps it" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      workspace = workspace_config(root)
-
-      deps_get_before = task_state_hash(workspace, :deps_get, "apps/demo")
-      compile_before = task_state_hash(workspace, :compile, "apps/demo")
-
-      File.write!(Path.join(root, "apps/demo/mix.lock"), "%{\"jason\": :updated}\n")
-
-      assert task_state_hash(workspace, :deps_get, "apps/demo") == deps_get_before
-      refute task_state_hash(workspace, :compile, "apps/demo") == compile_before
-    end)
-  end
-
-  test "deps_get hash ignores local dependency source while compile keeps it" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      workspace = workspace_config(root)
-
-      deps_get_before = task_state_hash(workspace, :deps_get, "apps/bravo")
-      compile_before = task_state_hash(workspace, :compile, "apps/bravo")
-
-      File.write!(Path.join(root, "apps/alpha/lib/apps_alpha.ex"), """
-      defmodule AppsAlpha do
-        def ok?, do: :changed
+      mapper = fn command ->
+        send(parent, {:mapped, command.id})
+        noop(command)
       end
-      """)
 
-      assert task_state_hash(workspace, :deps_get, "apps/bravo") == deps_get_before
-      refute task_state_hash(workspace, :compile, "apps/bravo") == compile_before
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "stable fixture v2",
+        runner_opts: @quiet
+      ]
+
+      assert [%{selected: 1}, %{selected: 1}] = Impact.run_many!(config, [:compile, :test], opts)
+      assert_received {:mapped, "."}
+      flush_mapped()
+
+      assert [
+               %{selected: 0, skipped: 1, total: 1, executed_results: []},
+               %{selected: 0, skipped: 1, total: 1, executed_results: []}
+             ] =
+               Impact.run_many!(config, [:compile, :test], opts)
+
+      assert_received {:mapped, "."}
+      refute File.exists?(Path.join(Store.new(root).root, "baselines"))
+      refute File.exists?(Path.join(Store.new(root).root, "manifests"))
     end)
   end
 
-  test "child project docs hash changes when existing child README content changes" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nFirst\n")
+  test "unkeyed mapper cannot inherit evidence from a same-name closure" do
+    workspace(fn _root, config ->
+      for code <- ["true", "printf changed"] do
+        mapper = fn command -> %{command | command: "sh", args: ["-c", code]} end
 
-      workspace = workspace_config(root)
-      docs_before = task_state_hash(workspace, :docs, "apps/demo")
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nSecond\n")
-
-      refute task_state_hash(workspace, :docs, "apps/demo") == docs_before
+        assert %{selected: 1, skipped: 0, executed_results: [%{reusable: false}]} =
+                 Impact.run!(config, :compile, [], command_mapper: mapper, runner_opts: @quiet)
+      end
     end)
   end
 
-  test "sibling repository source changes alter external project task hashes" do
-    with_tmp_workspace(fn root ->
-      sibling_root = root <> "_sibling"
+  test "warm evidence is rechecked after a ready-boundary callback changes inputs" do
+    workspace(fn root, config ->
+      counter = :ets.new(:ready_boundary_callback, [:set, :public])
+      :ets.insert(counter, [{:calls, 0}, {:armed, false}])
+
+      mapper = fn command ->
+        calls = :ets.update_counter(counter, :calls, 1)
+
+        if :ets.lookup_element(counter, :armed, 2) and calls == 2 do
+          File.write!(Path.join(root, "lib/sample.ex"), "# changed at ready boundary\n")
+        end
+
+        noop(command)
+      end
+
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "ready boundary fixture",
+        runner_opts: @quiet
+      ]
 
       try do
-        create_mix_project!(root, ".")
-        create_mix_project!(sibling_root, ".")
-        init_git!(root)
-        init_git!(sibling_root)
-
-        workspace =
-          root
-          |> workspace_config()
-          |> Keyword.put(:projects, [".", sibling_root])
-
-        compile_before = task_state_hash(workspace, :compile, sibling_root)
-
-        File.write!(Path.join(sibling_root, "lib/root.ex"), """
-        defmodule Root do
-          def ok?, do: :changed
-        end
-        """)
-
-        refute task_state_hash(workspace, :compile, sibling_root) == compile_before
+        assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
+        :ets.insert(counter, [{:calls, 0}, {:armed, true}])
+        assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], opts)
       after
-        File.rm_rf!(sibling_root)
+        :ets.delete(counter)
       end
     end)
   end
 
-  test "operator source overlay changes invalidate dependency-sensitive task state" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
+  test "changing explicit mapper key changes identity" do
+    workspace(fn _root, config ->
+      opts = [command_mapper: &noop/1, command_mapper_cache_key: "v1"]
+      before = decision(config, :compile, ".", opts)
+
+      after_key =
+        decision(config, :compile, ".", Keyword.put(opts, :command_mapper_cache_key, "v2"))
+
+      assert is_binary(before.task_state_hash)
+      refute before.task_state_hash == after_key.task_state_hash
+    end)
+  end
+
+  test "only the exact current index authorizes a skip; missing and corrupt indexes run" do
+    workspace(fn root, config ->
+      seed!(config, [:compile])
+      state = decision(config, :compile, ".")
+      assert state.decision == :skip
+      assert state.coverage_source == :exact_task_state
+      refute Map.has_key?(state, :baseline_available?)
+      path = Store.index_path(Store.new(root), state.task_state_hash)
+      File.rm!(path)
+      assert decision(config, :compile, ".").decision == :run
+      File.write!(path, ~s({"status":"passed","output":"fake hash"))
+      assert decision(config, :compile, ".").decision == :run
+    end)
+  end
+
+  test "dirty documentation preserves exact non-doc task states" do
+    workspace(fn root, config ->
+      create_project(root, "apps/demo")
+      config = Keyword.put(config, :projects, [".", "apps/*"])
+      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs])
+      File.write!(Path.join(root, "apps/demo/README.md"), "# changed\n")
+
+      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer] do
+        assert decision(config, task, "apps/demo").decision == :skip
+      end
+
+      assert decision(config, :docs, "apps/demo").decision == :run
+      assert decision(config, :docs, ".").decision == :skip
+    end)
+  end
+
+  test "test-only edits affect owner format test and credo while compile remains exact" do
+    workspace(fn root, config ->
+      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs])
+      File.write!(Path.join(root, "test/sample_test.exs"), "# test input change\n")
+
+      for task <- [:format, :test, :credo],
+          do: assert(decision(config, task, ".").decision == :run)
+
+      for task <- [:deps_get, :compile, :dialyzer, :docs],
+          do: assert(decision(config, task, ".").decision == :skip)
+    end)
+  end
+
+  test "source changes propagate through two-hop paths but acquisition ignores source-only edits" do
+    workspace(fn root, config ->
+      create_project(root, "apps/c")
+      create_project(root, "apps/b", ~s([{:c, path: "../c"}]))
+      create_project(root, "apps/a", ~s([{:b, path: "../b"}]))
+      create_project(root, "apps/unrelated")
+      config = Keyword.put(config, :projects, ["apps/*"])
+      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs])
+
+      File.write!(
+        Path.join(root, "apps/c/lib/sample.ex"),
+        "defmodule C do\n  def value, do: 2\nend\n"
+      )
+
+      for task <- [:format, :compile, :test, :credo, :dialyzer, :docs],
+          project <- ["apps/a", "apps/b", "apps/c"] do
+        assert decision(config, task, project).decision == :run
+      end
+
+      for project <- ["apps/a", "apps/b", "apps/c", "apps/unrelated"] do
+        assert decision(config, :deps_get, project).decision == :skip
+      end
+
+      assert decision(config, :compile, "apps/unrelated").decision == :skip
+    end)
+  end
+
+  test "upstream lock and mix declarations change dependency-sensitive and acquisition keys" do
+    workspace(fn root, config ->
+      create_project(root, "apps/leaf")
+      create_project(root, "apps/parent", ~s([{:leaf, path: "../leaf"}]))
+      config = Keyword.put(config, :projects, ["apps/*"])
+
+      before =
+        for task <- [:deps_get, :compile, :test, :credo, :docs],
+            into: %{},
+            do: {task, decision(config, task, "apps/parent").task_state_hash}
+
+      File.write!(Path.join(root, "apps/leaf/mix.lock"), "%{}\n\n")
+
+      for {task, hash} <- before do
+        assert is_binary(hash)
+        refute decision(config, task, "apps/parent").task_state_hash == hash
+      end
+
+      seed!(config, [:compile])
+      File.write!(Path.join(root, "apps/leaf/mix.exs"), project_source("leaf", "[]", "0.1.1"))
+      assert decision(config, :compile, "apps/parent").decision == :run
+    end)
+  end
+
+  test "a clean workspace root does not hide an external sibling edit" do
+    workspace(fn root, config ->
+      sibling = root <> "_sibling"
+
+      try do
+        create_project(sibling, ".")
+        init_git(root)
+        init_git(sibling)
+        config = Keyword.put(config, :projects, [".", sibling])
+        seed!(config, [:compile])
+        File.write!(Path.join(sibling, "lib/sample.ex"), "# sibling changed\n")
+        refute Git.metadata(root).dirty?
+        assert decision(config, :compile, sibling).decision == :run
+        assert decision(config, :compile, ".").decision == :skip
+      after
+        File.rm_rf!(sibling)
+      end
+    end)
+  end
+
+  test "explicit invalid Git base cannot reuse a matching exact hash" do
+    workspace(fn root, config ->
+      init_git(root)
+      seed!(config, [:compile])
+      result = decision(config, :compile, ".", base: "this-ref-does-not-exist")
+      assert result.decision == :run
+      assert result.coverage_source == :unknown_inputs
+      assert result.task_state_hash == nil
+    end)
+  end
+
+  test "malformed lock is unknown, never a stable empty dependency identity" do
+    workspace(fn root, config ->
+      seed!(config, [:compile])
+      File.write!(Path.join(root, "mix.lock"), "this is not a literal map")
+      result = decision(config, :compile, ".")
+      assert result.decision == :run
+      assert result.task_state_hash == nil
+      assert result.coverage_source == :unknown_inputs
+    end)
+  end
+
+  test "operator overlays require explicit policy and apply to custom task keys too" do
+    workspace(fn root, config ->
       File.write!(Path.join(root, ".gitignore"), ".mix_workspace_ops/\n")
-      init_git!(root)
-      workspace = workspace_config(root)
-      before = task_state_hash(workspace, :compile, "apps/demo")
+      init_git(root)
       overlay = Path.join(root, ".mix_workspace_ops/sources.tsv")
       File.mkdir_p!(Path.dirname(overlay))
 
-      File.write!(
-        overlay,
-        "mix_workspace_ops\t1\ncatalog_digest\tone\ntarget\tdemo\nmode\tlocal\n"
-      )
+      config =
+        put_task(config, :custom,
+          args: ["custom"],
+          cache_key: "consumer validation",
+          preflight?: false
+        )
 
-      local = task_state_hash(workspace, :compile, "apps/demo")
-      refute local == before
-
-      File.write!(
-        overlay,
-        "mix_workspace_ops\t1\ncatalog_digest\ttwo\ntarget\tdemo\nmode\tgit\n"
-      )
-
-      refute task_state_hash(workspace, :compile, "apps/demo") == local
+      plain = decision(config, :compile, ".").task_state_hash
+      opts = [impact_policy: [workspace_invalidators: [".mix_workspace_ops/sources.tsv"]]]
+      explicit = decision(config, :compile, ".", opts).task_state_hash
+      custom = decision(config, :custom, ".", opts).task_state_hash
+      File.write!(overlay, "source\tchanged\n")
+      assert decision(config, :compile, ".").task_state_hash == plain
+      refute decision(config, :compile, ".", opts).task_state_hash == explicit
+      refute decision(config, :custom, ".", opts).task_state_hash == custom
     end)
   end
 
-  test "run_many writes a clean commit manifest and skips the next identical clean pipeline before mapping commands" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      git!(root, ["init"])
-      git!(root, ["config", "user.email", "test@example.com"])
-      git!(root, ["config", "user.name", "Test User"])
-      git!(root, ["add", "."])
-      git!(root, ["commit", "-m", "initial"])
+  test "root mix.exs remains a generic invalidator for every configured task" do
+    workspace(fn root, config ->
+      create_project(root, "apps/demo")
+      config = Keyword.put(config, :projects, ["apps/demo"])
+      seed!(config, [:compile, :test])
+      File.write!(Path.join(root, "mix.exs"), project_source("sample", "[]", "0.2.0"))
 
-      workspace = workspace_config(root)
-      parent = self()
+      for task <- [:compile, :test],
+          do: assert(decision(config, task, "apps/demo").decision == :run)
+    end)
+  end
 
-      mapper = fn %Command{} = command ->
-        send(parent, {:mapped, command.id})
-        %Command{command | command: "sh", args: ["-c", "true"]}
+  test "resource profiles and presentation options are excluded at every semantic layer" do
+    workspace(fn _root, config ->
+      seed!(config, [:compile])
+      before = decision(config, :compile, ".")
+
+      config =
+        put_task(config, :compile,
+          args: ["compile"],
+          preflight?: false,
+          resources: [cpu: 64, memory_mib: 999_999, priority: 25]
+        )
+
+      after_resources =
+        decision(config, :compile, ".",
+          runner_opts: [
+            budget: [cpu: 1],
+            timeout: 1,
+            announce?: false,
+            emit_output?: false,
+            diagnostics: :trace
+          ]
+        )
+
+      assert after_resources.task_state_hash == before.task_state_hash
+      assert after_resources.decision == :skip
+
+      assert %{selected: 0, skipped: 1} =
+               Impact.run!(config, :compile, [],
+                 runner_opts: Keyword.put(@quiet, :budget, cpu: 1, memory_mib: 512)
+               )
+    end)
+  end
+
+  test "effective env argv and callback key participate in identity" do
+    workspace(fn _root, config ->
+      one =
+        put_task(config, :compile,
+          args: ["compile"],
+          env: [{"X", "one"}, {"X", nil}],
+          preflight?: false
+        )
+
+      same = put_task(config, :compile, args: ["compile"], env: [{"X", nil}], preflight?: false)
+
+      changed =
+        put_task(config, :compile,
+          args: ["compile", "--force"],
+          env: [{"X", nil}],
+          preflight?: false
+        )
+
+      assert decision(one, :compile, ".").task_state_hash ==
+               decision(same, :compile, ".").task_state_hash
+
+      refute decision(same, :compile, ".").task_state_hash ==
+               decision(changed, :compile, ".").task_state_hash
+
+      unkeyed =
+        put_task(config, :compile, args: ["compile"], env: fn _ -> [] end, preflight?: false)
+
+      assert decision(unkeyed, :compile, ".").coverage_source == :uncacheable
+
+      keyed =
+        put_task(config, :compile,
+          args: ["compile"],
+          env: fn _ -> [] end,
+          cache_key: "v1",
+          preflight?: false
+        )
+
+      assert decision(keyed, :compile, ".").classification.reusable?
+    end)
+  end
+
+  test "format validators accept extra paths but never migrate or ambiguous writing options" do
+    assert ImpactPolicy.check_format?([
+             "--check-formatted",
+             "lib/a.ex",
+             "--dot-formatter",
+             ".formatter.exs"
+           ])
+
+    assert ImpactPolicy.check_format?(["--check-formatted=true", "lib/*.ex"])
+    refute ImpactPolicy.check_format?(["--check-formatted", "--migrate"])
+    refute ImpactPolicy.check_format?(["--check-formatted", "--unknown-write-option"])
+    refute ImpactPolicy.check_format?(["--check-formatted=false"])
+
+    workspace(fn _root, config ->
+      mutating =
+        put_task(config, :format,
+          args: ["format"],
+          cache_key: "cannot-authorize-writer",
+          preflight?: false
+        )
+
+      assert decision(mutating, :format, ".").coverage_source == :uncacheable
+    end)
+  end
+
+  test "external formatter targets need declared inputs and mutations have global scope" do
+    workspace(fn root, config ->
+      create_project(root, "apps/one")
+      create_project(root, "apps/two")
+      config = Keyword.put(config, :projects, ["apps/one", "apps/two"])
+
+      checked =
+        put_task(config, :format,
+          args: ["format", "--check-formatted", "../two/lib/sample.ex"],
+          preflight?: false
+        )
+
+      result = decision(checked, :format, "apps/one")
+      refute result.classification.reusable?
+      assert result.classification.kind == :validation
+      assert result.classification.unknown_read_scope?
+
+      declared =
+        decision(checked, :format, "apps/one",
+          impact_policy: [workspace_invalidators: ["apps/two/lib/sample.ex"]]
+        )
+
+      assert declared.classification.reusable?
+      assert declared.classification.unknown_read_scope?
+
+      mutable =
+        put_task(config, :format, args: ["format", "../two/lib/sample.ex"], preflight?: false)
+
+      assert decision(mutable, :format, "apps/one").classification.kind == :opaque_writer
+    end)
+  end
+
+  test "aggregate documentation inputs also cover an explicitly keyed custom validator" do
+    workspace(fn root, config ->
+      create_project(root, "apps/other")
+      config = Keyword.put(config, :projects, [".", "apps/other"])
+
+      opts = [
+        only_projects: ["."],
+        command_mapper: &noop/1,
+        command_mapper_cache_key: "aggregate docs validation",
+        runner_opts: @quiet,
+        impact_policy: [aggregate_docs_projects: ["."]]
+      ]
+
+      assert %{selected: 1} = Impact.run!(config, :docs, [], opts)
+      assert decision(config, :docs, ".", opts).decision == :skip
+      File.write!(Path.join(root, "apps/other/README.md"), "# changed aggregate documentation\n")
+      assert decision(config, :docs, ".", opts).decision == :run
+    end)
+  end
+
+  test "a forced failed attempt revokes the prior exact pass" do
+    workspace(fn root, config ->
+      marker = root <> ".failure"
+      on_exit(fn -> File.rm(marker) end)
+
+      mapper = fn command ->
+        %{command | command: "sh", args: ["-c", "test ! -e \"$1\"", "check", marker]}
       end
 
-      assert [%{selected: 1, skipped: 0, total: 1}] =
-               Impact.run_many!(workspace, [{:compile, []}], command_mapper: mapper)
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "failure fixture",
+        runner_opts: @quiet
+      ]
 
-      assert_received {:mapped, "."}
+      assert %{selected: 1} = Impact.run!(config, :test, [], opts)
+      assert decision(config, :test, ".", opts).decision == :skip
+      File.write!(marker, "fail")
 
-      assert [%{selected: 0, skipped: 1, total: 1, fast_skipped?: true}] =
-               Impact.run_many!(workspace, [{:compile, []}], command_mapper: mapper)
+      assert_raise Blitz.Error, fn ->
+        Impact.run!(config, :test, [], Keyword.put(opts, :force, true))
+      end
 
-      refute_received {:mapped, _}
+      assert decision(config, :test, ".", opts).decision == :run
+    end)
+  end
+
+  test "successful exit after changing an input is audited as non-reusable" do
+    workspace(fn root, config ->
+      source = Path.join(root, "lib/sample.ex")
+
+      mapper = fn command ->
+        %{
+          command
+          | command: "sh",
+            args: ["-c", "printf '\\n# changed\\n' >> \"$1\"", "write", source]
+        }
+      end
+
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "mutation detection fixture",
+        runner_opts: @quiet
+      ]
+
+      assert %{executed_results: [%{status: "passed", reusable: false}]} =
+               Impact.run!(config, :test, [], opts)
+
+      assert decision(config, :test, ".", opts).decision == :run
+    end)
+  end
+
+  test "cache false artifact producers always execute and do not imply artifact caching" do
+    workspace(fn root, config ->
+      config = put_task(config, :compile, args: ["compile"], cache?: false, preflight?: false)
+      artifact = Path.join(root, "_build/materialized")
+
+      mapper = fn command ->
+        %{
+          command
+          | command: "sh",
+            args: [
+              "-c",
+              "mkdir -p \"$1\"; touch \"$2\"",
+              "produce",
+              Path.dirname(artifact),
+              artifact
+            ]
+        }
+      end
+
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "artifact fixture",
+        runner_opts: @quiet
+      ]
+
+      for _ <- 1..2 do
+        assert %{selected: 1, skipped: 0, executed_results: [%{reusable: false}]} =
+                 Impact.run!(config, :compile, [], opts)
+
+        assert File.regular?(artifact)
+        File.rm!(artifact)
+      end
+    end)
+  end
+
+  test "formatter mutation causes downstream ready-state revalidation" do
+    workspace(fn root, config ->
+      config = put_task(config, :format, args: ["format"], preflight?: false)
+      File.write!(Path.join(root, ".formatter.exs"), "[inputs: [\"lib/*.ex\"]]\n")
+      File.write!(Path.join(root, "lib/sample.ex"), "defmodule Sample do\ndef value,do: 1\nend\n")
+      seed!(config, [:test])
+      assert decision(config, :test, ".").decision == :skip
+
+      assert [%{selected: 1}, %{selected: 1, skipped: 0}] =
+               Impact.run_many!(config, [:format, :test], runner_opts: @quiet)
+
+      assert decision(config, :test, ".").decision == :skip
+    end)
+  end
+
+  test "repeated task occurrences with distinct arguments retain separate outcomes" do
+    workspace(fn _root, config ->
+      mapper = fn command ->
+        %{command | command: "sh", args: ["-c", "true", Enum.join(command.args, " ")]}
+      end
+
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "occurrence fixture",
+        runner_opts: @quiet
+      ]
+
+      assert [
+               %{selected: 1, executed_results: [first]},
+               %{selected: 1, executed_results: [second]}
+             ] =
+               Impact.run_many!(config, [{:test, ["one"]}, {:test, ["two"]}], opts)
+
+      refute first.task_state_hash == second.task_state_hash
+
+      assert [%{skipped: 1}, %{skipped: 1}] =
+               Impact.run_many!(config, [{:test, ["one"]}, {:test, ["two"]}], opts)
+    end)
+  end
+
+  test "only_projects excludes execution without excluding dependency inputs" do
+    workspace(fn root, config ->
+      create_project(root, "apps/leaf")
+      create_project(root, "apps/consumer", ~s([{:leaf, path: "../leaf"}]))
+      config = Keyword.put(config, :projects, ["apps/*"])
+      opts = [only_projects: ["apps/consumer"]]
+      before = decision(config, :compile, "apps/consumer", opts).task_state_hash
+      File.write!(Path.join(root, "apps/leaf/lib/sample.ex"), "# new source\n")
+      refute decision(config, :compile, "apps/consumer", opts).task_state_hash == before
+
+      assert_raise ArgumentError, fn ->
+        Impact.plan(config, :compile, [], only_projects: ["typo"])
+      end
+    end)
+  end
+
+  test "dry-run is provisional after a writer and never creates a store" do
+    workspace(fn root, config ->
+      config = put_task(config, :format, args: ["format"], preflight?: false)
+
+      output =
+        capture_io(fn ->
+          assert [_, %{deferred: 1}] = Impact.run_many!(config, [:format, :test], dry_run: true)
+        end)
+
+      assert output =~ "provisional"
+      assert output =~ "source="
+      refute output =~ "baseline="
+      refute File.exists?(Store.new(root).root)
+    end)
+  end
+
+  test "run-wide overrides and unknown options fail before store mutation" do
+    workspace(fn root, config ->
+      for option <- [:runner_opts, :retention, :base, :changed_files, :store_dir, :impact_policy] do
+        assert_raise ArgumentError, fn ->
+          Impact.run_many!(config, [{:test, [], [{option, []}]}])
+        end
+      end
+
+      assert_raise ArgumentError, fn -> Impact.run!(config, :test, [], forc: true) end
+
+      assert_raise ArgumentError, ~r/removed in 0.6.0/, fn ->
+        Impact.plan(config, :test, [], impact_policy: [deps_get_lockfile_self_invalidation: true])
+      end
+
+      refute File.exists?(Store.new(root).root)
+    end)
+  end
+
+  test "known read-only opt-out invalidates its own task while preserving unrelated passes" do
+    workspace(fn _root, config ->
+      seed!(config, [:compile, :test])
+      original_test = decision(config, :test, ".")
+      opted = put_task(config, :compile, args: ["compile"], cache?: false, preflight?: false)
+      Impact.run!(opted, :compile, [], runner_opts: @quiet)
+      assert decision(config, :compile, ".").decision == :run
+      assert decision(config, :test, ".").task_state_hash == original_test.task_state_hash
+      assert decision(config, :test, ".").decision == :skip
+    end)
+  end
+
+  test "an opaque unkeyed environment callback cannot preserve unrelated evidence" do
+    workspace(fn root, config ->
+      create_project(root, "apps/other")
+      config = Keyword.put(config, :projects, [".", "apps/other"])
+      seed!(config, [:compile, :test])
+
+      callback =
+        put_task(config, :compile, args: ["compile"], preflight?: false, env: fn _ -> [] end)
+
+      assert decision(callback, :compile, ".").classification.kind == :opaque_writer
+      Impact.run!(callback, :compile, [], only_projects: ["."], runner_opts: @quiet)
+      assert decision(config, :test, "apps/other").decision == :run
+    end)
+  end
+
+  test "a selected writer revokes evidence for an unselected potential dependent" do
+    workspace(fn root, config ->
+      create_project(root, "apps/leaf")
+      create_project(root, "apps/parent", ~s([{:leaf, path: "../leaf"}]))
+      config = Keyword.put(config, :projects, ["apps/leaf", "apps/parent"])
+      seed!(config, [:compile])
+      assert decision(config, :compile, "apps/parent").decision == :skip
+
+      Impact.run!(config, :deps_get, [],
+        only_projects: ["apps/leaf"],
+        force: true,
+        runner_opts: @quiet
+      )
+
+      assert decision(config, :compile, "apps/parent").decision == :run
     end)
   end
 
   @tag :scheduler_regression
-  test "run_many overlaps task families across projects while keeping per-project order" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      init_git!(root)
+  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 768
+  test "ordinary read-only same-id pipelines overlap independent projects" do
+    workspace(fn root, config ->
+      create_project(root, "apps/alpha")
+      config = Keyword.put(config, :projects, [".", "apps/alpha"])
 
-      workspace = workspace_config(root)
-
-      mapper = fn %Command{} = command ->
-        task = task_name_from_args(command.args)
-        label = task <> "_" <> command.id
+      mapper = fn command ->
+        label = hd(command.args) <> "_" <> command.id
         fixture = Gate.command(command.id, label)
-        %Command{command | command: fixture.command, args: fixture.args}
+        %{command | command: fixture.command, args: fixture.args}
       end
 
       Gate.with_gate(fn gate ->
         task =
           Gate.run(gate, fn ->
-            Impact.run_many!(workspace, [{:compile, []}, {:test, []}], command_mapper: mapper)
+            Impact.run_many!(config, [:compile, :test],
+              command_mapper: mapper,
+              command_mapper_cache_key: "gate read-only validation",
+              runner_opts: [budget: [cpu: 2]]
+            )
           end)
 
-        %{"compile_." => root_compile, "compile_apps/alpha" => alpha_compile} =
+        %{"compile_." => root_gate, "compile_apps/alpha" => alpha} =
           Gate.starts(gate, ["compile_.", "compile_apps/alpha"])
 
-        Gate.release(alpha_compile)
+        Gate.release(alpha)
         Gate.completion(gate, "apps/alpha")
         %{"test_apps/alpha" => alpha_test} = Gate.starts(gate, ["test_apps/alpha"])
         Gate.release(alpha_test)
         Gate.completion(gate, "apps/alpha")
-        Gate.release(root_compile)
+        Gate.release(root_gate)
         Gate.completion(gate, ".")
         %{"test_." => root_test} = Gate.starts(gate, ["test_."])
         Gate.release(root_test)
-
         assert [%{selected: 2}, %{selected: 2}] = Gate.await(task)
       end)
     end)
   end
 
-  test "clean run writes a baseline ledger with project task entries" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
+  defp decision(config, task, project, opts \\ []) do
+    Impact.plan(config, task, [], opts).stages
+    |> Enum.flat_map(& &1.decisions)
+    |> Enum.find(&(&1.task == task and &1.command.id == project and &1.occurrence?))
+  end
 
-      workspace = workspace_config(root)
+  defp seed!(config, tasks) do
+    decisions =
+      Enum.flat_map(tasks, fn task ->
+        Impact.plan(config, task).stages
+        |> Enum.flat_map(& &1.decisions)
+        |> Enum.filter(& &1.occurrence?)
+      end)
 
-      seed_clean_baseline!(workspace)
+    Store.with_lease(Store.new(config[:root]), fn store ->
+      Enum.each(decisions, fn item ->
+        assert is_binary(item.task_state_hash), inspect(item)
 
-      baseline_path = Path.join([Store.new(root).root, "baselines", "current.json"])
-      assert File.exists?(baseline_path)
-
-      baseline = File.read!(baseline_path)
-      assert baseline =~ ~s("schema":"blitz-clean-baseline-v1")
-      assert baseline =~ ~s("project_path":"apps/demo")
-      assert baseline =~ ~s("task":"compile")
-      assert baseline =~ ~s("task_state_hash":)
+        Store.record!(
+          store,
+          Map.merge(Impact.expected_identity(item), %{
+            status: "passed",
+            reusable: true,
+            exit_code: 0,
+            duration_ms: 0,
+            output_tail: []
+          })
+        )
+      end)
     end)
   end
 
-  test "dirty README with only baseline coverage skips non-doc tasks" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      init_git!(root)
+  defp noop(%Command{} = command), do: %{command | command: "sh", args: ["-c", "true"]}
 
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer] do
-        task_decision = baseline_decision(workspace, task, "apps/demo")
-        assert task_decision.decision == :skip
-        assert task_decision.reason =~ "baseline"
-      end
-
-      docs_decision = baseline_decision(workspace, :docs, "apps/demo")
-      assert docs_decision.decision == :run
-      assert docs_decision.reason =~ "README.md"
-    end)
+  defp flush_mapped do
+    receive do
+      {:mapped, _} -> flush_mapped()
+    after
+      0 -> :ok
+    end
   end
 
-  test "first dirty README execution from clean baseline runs only owner docs" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      create_mix_project!(root, "apps/other", readme: "# Other\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      log_path = Path.join(root, "executed.log")
-      mapper = recording_command_mapper(log_path)
-      task_specs = ci_task_specs_with_root_test_split()
-
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
-      File.rm!(log_path)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
-
-      assert read_executions(log_path) == [%{task: "docs", project: "apps/demo"}]
-
-      File.rm!(log_path)
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
-
-      assert read_executions(log_path) == []
-    end)
-  end
-
-  test "first dirty child README execution skips root tasks even when root depends on child" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".", deps: ~s([{:apps_demo, path: "apps/demo"}]))
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      create_mix_project!(root, "apps/other", readme: "# Other\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      log_path = Path.join(root, "executed.log")
-      mapper = recording_command_mapper(log_path)
-      task_specs = ci_task_specs_with_root_test_split()
-
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
-      File.rm!(log_path)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
-
-      assert read_executions(log_path) == [%{task: "docs", project: "apps/demo"}]
-    end)
-  end
-
-  test "decisions expose exact, clean baseline, impacted, and missing baseline sources" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      compile_decision = baseline_decision(workspace, :compile, "apps/demo")
-      assert compile_decision.decision == :skip
-      assert compile_decision.coverage_source == :clean_baseline
-      assert compile_decision.reason == "clean baseline passed; not impacted"
-
-      docs_decision = baseline_decision(workspace, :docs, "apps/demo")
-      assert docs_decision.decision == :run
-      assert docs_decision.coverage_source == :impacted
-      assert docs_decision.reason =~ "apps/demo/README.md"
-    end)
-
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nChanged\n")
-
-      compile_decision = baseline_decision(workspace, :compile, "apps/demo")
-      assert compile_decision.decision == :run
-      assert compile_decision.coverage_source == :missing_clean_baseline
-      assert compile_decision.reason == "missing clean baseline coverage"
-    end)
-  end
-
-  test "dirty source file selects owner and reverse dependents but skips unrelated baseline projects" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      create_mix_project!(root, "apps/charlie")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/alpha/lib/apps_alpha.ex"), """
-      defmodule AppsAlpha do
-        def ok?, do: :changed
-      end
-      """)
-
-      assert baseline_decision(workspace, :compile, "apps/alpha").decision == :run
-      assert baseline_decision(workspace, :compile, "apps/bravo").decision == :run
-
-      for project <- ["apps/alpha", "apps/bravo", "apps/charlie"] do
-        deps_get_decision = baseline_decision(workspace, :deps_get, project)
-        assert deps_get_decision.decision == :skip
-        assert deps_get_decision.reason =~ "baseline"
-      end
-
-      charlie_decision = baseline_decision(workspace, :compile, "apps/charlie")
-      assert charlie_decision.decision == :skip
-      assert charlie_decision.reason =~ "baseline"
-    end)
-  end
-
-  test "first dirty source execution cascades dependency-sensitive tasks only" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      create_mix_project!(root, "apps/charlie")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      log_path = Path.join(root, "executed.log")
-      mapper = recording_command_mapper(log_path)
-      task_specs = ci_task_specs_with_root_test_split()
-
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
-      File.rm!(log_path)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/alpha/lib/apps_alpha.ex"), """
-      defmodule AppsAlpha do
-        def ok?, do: :changed
-      end
-      """)
-
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
-
-      executions = read_executions(log_path)
-
-      assert projects_for(executions, "deps_get") == []
-      assert projects_for(executions, "format") == ["apps/alpha"]
-      assert projects_for(executions, "credo") == ["apps/alpha"]
-
-      for task <- ["compile", "test", "dialyzer", "docs"] do
-        assert projects_for(executions, task) == ["apps/alpha", "apps/bravo"]
-      end
-
-      refute Enum.any?(executions, &(&1.project == "apps/charlie"))
-      refute Enum.any?(executions, &(&1.project == "."))
-
-      for task <- [:compile, :test, :dialyzer, :docs],
-          project <- ["apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.reason =~ "apps/alpha/lib/apps_alpha.ex"
-      end
-    end)
-  end
-
-  test "dirty test file selects only owner test surface with baseline coverage" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      create_test_file!(root, "apps/demo", "assert true\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      create_test_file!(root, "apps/demo", "assert 1 == 1\n")
-
-      assert baseline_decision(workspace, :format, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :test, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :credo, "apps/demo").decision == :run
-
-      for task <- [:deps_get, :compile, :dialyzer, :docs] do
-        task_decision = baseline_decision(workspace, task, "apps/demo")
-        assert task_decision.decision == :skip
-        assert task_decision.reason =~ "baseline"
-      end
-    end)
-  end
-
-  test "dirty mix.exs recomputes graph and selects owner plus reverse dependents" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      create_mix_project!(root, "apps/charlie")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      File.write!(
-        Path.join(root, "apps/alpha/mix.exs"),
-        mix_project_source("apps/alpha", "[]", "0.1.1")
-      )
-
-      assert baseline_decision(workspace, :compile, "apps/alpha").decision == :run
-      assert baseline_decision(workspace, :compile, "apps/bravo").decision == :run
-
-      charlie_decision = baseline_decision(workspace, :compile, "apps/charlie")
-      assert charlie_decision.decision == :skip
-      assert charlie_decision.reason =~ "baseline"
-    end)
-  end
-
-  test "first dirty mix.exs execution cascades dependency-sensitive tasks only" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      create_mix_project!(root, "apps/charlie")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      log_path = Path.join(root, "executed.log")
-      mapper = recording_command_mapper(log_path)
-      task_specs = ci_task_specs_with_root_test_split()
-
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
-      File.rm!(log_path)
-      remove_compact_task_state_index!(root)
-
-      File.write!(
-        Path.join(root, "apps/alpha/mix.exs"),
-        mix_project_source("apps/alpha", "[]", "0.1.1")
-      )
-
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
-
-      executions = read_executions(log_path)
-
-      assert projects_for(executions, "deps_get") == ["apps/alpha", "apps/bravo"]
-      assert projects_for(executions, "format") == ["apps/alpha"]
-      assert projects_for(executions, "credo") == ["apps/alpha"]
-
-      for task <- ["compile", "test", "dialyzer", "docs"] do
-        assert projects_for(executions, task) == ["apps/alpha", "apps/bravo"]
-      end
-
-      refute Enum.any?(executions, &(&1.project == "apps/charlie"))
-      refute Enum.any?(executions, &(&1.project == "."))
-    end)
-  end
-
-  test "dirty mix.lock selects dependency-sensitive tasks but not deps_get lock output churn" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/demo/mix.lock"), "%{\"jason\": {:hex, :jason}}\n")
-
-      deps_get_decision = baseline_decision(workspace, :deps_get, "apps/demo")
-      assert deps_get_decision.decision == :skip
-      assert deps_get_decision.reason =~ "baseline"
-
-      assert baseline_decision(workspace, :compile, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :test, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :dialyzer, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :docs, "apps/demo").decision == :run
-    end)
-  end
-
-  test "hex and git lock entry changes alter dependency-sensitive task hashes" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      workspace = workspace_config(root)
-
-      compile_before = task_state_hash(workspace, :compile, "apps/demo")
-      test_before = task_state_hash(workspace, :test, "apps/demo")
-      dialyzer_before = task_state_hash(workspace, :dialyzer, "apps/demo")
-      docs_before = task_state_hash(workspace, :docs, "apps/demo")
-
-      File.write!(
-        Path.join(root, "apps/demo/mix.lock"),
-        ~s(%{"jason": {:hex, :jason, "1.4.4", "abc", [], [], "hexpm", "checksum-a"}}\n)
-      )
-
-      compile_hex = task_state_hash(workspace, :compile, "apps/demo")
-      test_hex = task_state_hash(workspace, :test, "apps/demo")
-      dialyzer_hex = task_state_hash(workspace, :dialyzer, "apps/demo")
-      docs_hex = task_state_hash(workspace, :docs, "apps/demo")
-
-      refute compile_hex == compile_before
-      refute test_hex == test_before
-      refute dialyzer_hex == dialyzer_before
-      refute docs_hex == docs_before
-
-      File.write!(
-        Path.join(root, "apps/demo/mix.lock"),
-        ~s(%{"jason": {:git, "https://example.invalid/jason.git", "0123456789abcdef", []}}\n)
-      )
-
-      refute task_state_hash(workspace, :compile, "apps/demo") == compile_hex
-      refute task_state_hash(workspace, :test, "apps/demo") == test_hex
-      refute task_state_hash(workspace, :dialyzer, "apps/demo") == dialyzer_hex
-      refute task_state_hash(workspace, :docs, "apps/demo") == docs_hex
-    end)
-  end
-
-  test "unlocked git dependencies do not receive deterministic skip evidence" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(
-        root,
-        ".",
-        deps: ~s([{:jason, git: "https://example.invalid/jason.git", branch: "main"}])
-      )
-
-      init_git!(root)
-      workspace = workspace_config(root)
-
-      seed_clean_baseline!(workspace, [{:deps_get, []}, {:compile, []}])
-
-      refute task_state_hash(workspace, :deps_get, ".") ==
-               task_state_hash(workspace, :deps_get, ".")
-
-      refute task_state_hash(workspace, :compile, ".") ==
-               task_state_hash(workspace, :compile, ".")
-
-      compile_decision = baseline_decision(workspace, :compile, ".")
-      assert compile_decision.decision == :run
-      assert compile_decision.coverage_source == :missing_clean_baseline
-      assert compile_decision.baseline_available?
-    end)
-  end
-
-  test "workspace invalidator selects every project with explicit reason" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo")
-      File.mkdir_p!(Path.join(root, "build_support"))
-      File.write!(Path.join(root, "build_support/dependency_resolver.exs"), "# resolver\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "build_support/dependency_resolver.exs"), "# changed\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- [".", "apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.decision == :run
-        assert decision.reason == "workspace configuration changed"
-      end
-    end)
-  end
-
-  test "workspace contract invalidator selects every project with exact entries present" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo")
-      File.mkdir_p!(Path.join(root, "build_support"))
-      File.write!(Path.join(root, "build_support/workspace_contract.exs"), "# contract\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "build_support/workspace_contract.exs"), "# changed\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- [".", "apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.decision == :run
-        assert decision.coverage_source == :impacted
-        assert decision.reason == "workspace configuration changed"
-      end
-    end)
-  end
-
-  test "root mix.exs invalidator selects every project with explicit reason" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(
-        Path.join(root, "mix.exs"),
-        mix_project_source(".", "[]", "0.1.1")
-      )
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- [".", "apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.decision == :run
-        assert decision.reason == "workspace configuration changed"
-      end
-    end)
-  end
-
-  test "dry-run output exposes coverage source and missing baseline diagnostics" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-      remove_compact_task_state_index!(root)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      output =
-        capture_io(fn ->
-          Impact.run!(workspace, :compile, [], dry_run: true, command_mapper: &noop_command/1)
-        end)
-
-      assert output =~ "source=clean_baseline"
-      assert output =~ "baseline=true"
-      assert output =~ "clean baseline passed; not impacted"
-    end)
-
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nChanged\n")
-
-      output =
-        capture_io(fn ->
-          Impact.run!(workspace, :compile, [], dry_run: true, command_mapper: &noop_command/1)
-        end)
-
-      assert output =~ "source=missing_clean_baseline"
-      assert output =~ "baseline=false"
-      assert output =~ "missing clean baseline coverage"
-    end)
-  end
-
-  test "dirty workspace without baseline runs with missing clean baseline coverage reason" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nChanged\n")
-
-      compile_decision = baseline_decision(workspace, :compile, "apps/demo")
-      assert compile_decision.decision == :run
-      assert compile_decision.reason == "missing clean baseline coverage"
-      assert compile_decision.coverage_source == :missing_clean_baseline
-    end)
-  end
-
-  test "compact pruning keeps current baseline and removes stale audit artifacts" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      store = Store.new(root)
-      File.mkdir_p!(Path.join([store.root, "commits"]))
-      File.mkdir_p!(Path.join([store.root, "output"]))
-      File.write!(Path.join(store.root, "results.ndjson"), "stale\n")
-
-      Store.prune!(store)
-
-      assert File.exists?(Path.join([store.root, "baselines", "current.json"]))
-      refute File.exists?(Path.join(store.root, "results.ndjson"))
-      refute File.exists?(Path.join(store.root, "commits"))
-      refute File.exists?(Path.join(store.root, "output"))
-    end)
-  end
-
-  defp task_state_hash(workspace, task, project_path) do
-    workspace
-    |> Impact.plan(task, [])
-    |> decision_for(task, project_path)
-    |> Map.fetch!(:task_state_hash)
-  end
-
-  defp decision(workspace, task, project_path, opts) do
-    workspace
-    |> Impact.plan(task, [], opts)
-    |> decision_for(task, project_path)
-  end
-
-  defp baseline_decision(workspace, task, project_path, opts \\ []) do
-    decision(
-      workspace,
-      task,
-      project_path,
-      Keyword.put_new(opts, :command_mapper, &noop_command/1)
-    )
-  end
-
-  defp decision_for(plan, task, project_path) do
-    plan.stages
-    |> Enum.find(&(&1.task == task))
-    |> Map.fetch!(:decisions)
-    |> Enum.find(&(&1.command.id == project_path))
-  end
-
-  defp passed_record(task_state_hash, project_path, task) do
-    %{
-      task_state_hash: task_state_hash,
-      project_path: project_path,
-      task: Atom.to_string(task),
-      status: "passed"
-    }
-  end
-
-  defp workspace_config(root) do
-    [
+  defp workspace(fun) do
+    root = Path.join(System.tmp_dir!(), "blitz_state_v2_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    create_project(root, ".")
+
+    config = [
       root: root,
-      projects: [".", "apps/*"],
+      projects: ["."],
       tasks: [
-        deps_get: [args: ["deps.get"]],
-        format: [args: ["format"]],
-        compile: [args: ["compile"]],
-        test: [args: ["test"]],
-        credo: [args: ["credo"]],
-        dialyzer: [args: ["dialyzer"]],
-        docs: [args: ["docs"]]
+        deps_get: [args: ["deps.get"], preflight?: false],
+        format: [args: ["format", "--check-formatted"], preflight?: false],
+        compile: [args: ["compile"], preflight?: false],
+        test: [args: ["test"], mix_env: "test", preflight?: false],
+        credo: [args: ["credo"], preflight?: false],
+        dialyzer: [args: ["dialyzer"], preflight?: false],
+        docs: [args: ["docs"], preflight?: false]
       ]
     ]
-  end
-
-  defp with_tmp_workspace(fun) do
-    root =
-      System.tmp_dir!()
-      |> Path.join("blitz_test_state_#{System.unique_integer([:positive])}")
-
-    File.rm_rf!(root)
-    File.mkdir_p!(root)
 
     try do
-      fun.(root)
+      fun.(root, config)
     after
       File.rm_rf!(root)
     end
   end
 
-  defp create_mix_project!(workspace_root, relative_path, opts \\ []) do
-    project_root =
-      case relative_path do
-        "." -> workspace_root
-        path -> Path.join(workspace_root, path)
-      end
+  defp put_task(config, task, value),
+    do: Keyword.update!(config, :tasks, &Keyword.put(&1, task, value))
 
-    File.mkdir_p!(Path.join(project_root, "lib"))
-
-    deps = Keyword.get(opts, :deps, "[]")
-    version = Keyword.get(opts, :version, "0.1.0")
+  defp create_project(root, relative, deps \\ "[]") do
+    path = Path.expand(relative, root)
+    name = if relative == ".", do: "sample", else: Path.basename(relative)
+    File.mkdir_p!(Path.join(path, "lib"))
+    File.mkdir_p!(Path.join(path, "test"))
+    File.write!(Path.join(path, "mix.exs"), project_source(name, deps, "0.1.0"))
+    File.write!(Path.join(path, "mix.lock"), "%{}\n")
 
     File.write!(
-      Path.join(project_root, "mix.exs"),
-      mix_project_source(relative_path, deps, version)
+      Path.join(path, "lib/sample.ex"),
+      "defmodule #{Macro.camelize(name)} do\n  def value, do: 1\nend\n"
     )
 
-    if readme = Keyword.get(opts, :readme) do
-      File.write!(Path.join(project_root, "README.md"), readme)
-    end
+    File.write!(Path.join(path, "test/test_helper.exs"), "ExUnit.start()\n")
 
-    File.write!(Path.join(project_root, "lib/#{app_slug(relative_path)}.ex"), """
-    defmodule #{module_name(relative_path)} do
-      def ok?, do: true
-    end
-    """)
+    File.write!(
+      Path.join(path, "test/sample_test.exs"),
+      "defmodule #{Macro.camelize(name)}Test do\n  use ExUnit.Case\n  test \"ok\", do: assert(true)\nend\n"
+    )
+
+    File.write!(Path.join(path, "README.md"), "# #{name}\n")
   end
 
-  defp mix_project_source(relative_path, deps, version) do
+  defp project_source(name, deps, version) do
     """
-    defmodule #{module_name(relative_path)}.MixProject do
+    defmodule #{Macro.camelize(name)}.MixProject do
       use Mix.Project
-
-      def project do
-        [
-          app: :#{app_slug(relative_path)},
-          version: "#{version}",
-          elixir: "~> 1.18",
-          deps: #{deps}
-        ]
-      end
+      def project, do: [app: :#{name}, version: "#{version}", elixir: "~> 1.18", deps: #{deps}]
     end
     """
   end
 
-  defp create_test_file!(workspace_root, relative_path, assertion) do
-    project_root = Path.join(workspace_root, relative_path)
-    File.mkdir_p!(Path.join(project_root, "test"))
-
-    File.write!(Path.join(project_root, "test/#{app_slug(relative_path)}_test.exs"), """
-    defmodule #{module_name(relative_path)}Test do
-      use ExUnit.Case
-
-      test "sample" do
-        #{assertion}
-      end
+  defp init_git(root) do
+    for args <- [
+          ["init"],
+          ["config", "user.email", "test@example.com"],
+          ["config", "user.name", "Blitz Test"],
+          ["add", "."],
+          ["commit", "-m", "fixture"]
+        ] do
+      {output, code} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
+      assert code == 0, output
     end
-    """)
-  end
-
-  defp seed_clean_baseline!(workspace, task_specs \\ ci_task_specs(), opts \\ []) do
-    opts = Keyword.put_new(opts, :command_mapper, &noop_command/1)
-    Impact.run_many!(workspace, task_specs, opts)
-  end
-
-  defp ci_task_specs do
-    [
-      {:deps_get, []},
-      {:format, []},
-      {:compile, []},
-      {:test, []},
-      {:credo, []},
-      {:dialyzer, []},
-      {:docs, []}
-    ]
-  end
-
-  defp ci_task_specs_with_root_test_split do
-    [
-      {:deps_get, []},
-      {:format, []},
-      {:compile, []},
-      {:test, [],
-       [only_projects: ["apps/alpha", "apps/bravo", "apps/charlie", "apps/demo", "apps/other"]]},
-      {:test, [], [only_projects: ["."]]},
-      {:credo, []},
-      {:dialyzer, []},
-      {:docs, []}
-    ]
-  end
-
-  defp noop_command(%Command{} = command),
-    do: %Command{command | command: "sh", args: ["-c", "true"]}
-
-  defp recording_command_mapper(log_path) do
-    fn %Command{} = command ->
-      task = task_name_from_args(command.args)
-
-      %Command{
-        command
-        | command: "sh",
-          args: [
-            "-c",
-            "printf '%s\\t%s\\n' \"$1\" \"$2\" >> \"$3\"",
-            "record",
-            task,
-            command.id,
-            log_path
-          ]
-      }
-    end
-  end
-
-  defp task_name_from_args(["deps.get" | _rest]), do: "deps_get"
-  defp task_name_from_args([task | _rest]), do: task
-  defp task_name_from_args([]), do: "unknown"
-
-  defp read_executions(log_path) do
-    if File.exists?(log_path) do
-      log_path
-      |> File.read!()
-      |> String.split("\n", trim: true)
-      |> Enum.map(fn line ->
-        [task, project] = String.split(line, "\t", parts: 2)
-        %{task: task, project: project}
-      end)
-      |> Enum.sort_by(&{&1.task, &1.project})
-    else
-      []
-    end
-  end
-
-  defp projects_for(executions, task) do
-    executions
-    |> Enum.filter(&(&1.task == task))
-    |> Enum.map(& &1.project)
-    |> Enum.sort()
-  end
-
-  defp remove_compact_task_state_index!(root) do
-    root
-    |> Store.new()
-    |> Map.fetch!(:root)
-    |> Path.join("indexes/task_states.ndjson")
-    |> File.rm()
-  end
-
-  defp init_git!(root) do
-    git!(root, ["init"])
-    git!(root, ["config", "user.email", "test@example.com"])
-    git!(root, ["config", "user.name", "Test User"])
-    git!(root, ["add", "."])
-    git!(root, ["commit", "-m", "initial"])
-  end
-
-  defp git!(root, args) do
-    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-    assert status == 0, output
-    output
-  end
-
-  defp module_name(relative_path) do
-    relative_path
-    |> String.replace(".", "root")
-    |> String.split(~r/[^a-zA-Z0-9]+/u, trim: true)
-    |> Enum.map_join(&String.capitalize/1)
-  end
-
-  defp app_slug(relative_path) do
-    relative_path
-    |> String.replace(".", "root")
-    |> String.replace(~r/[^a-zA-Z0-9]+/u, "_")
-    |> String.trim("_")
-    |> String.downcase()
   end
 end

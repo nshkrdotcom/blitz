@@ -4,15 +4,24 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
   alias Blitz.TestState.Store
 
   @moduledoc """
-  Prune compact Blitz test-state artifacts.
+  Prune the v2 Blitz evidence indexes under the exclusive store lease.
+
+  Compact retention keeps the latest eight distinct states for each workspace,
+  project and task, ordered by publication sequence. Existing audit streams and
+  historical v1 state are preserved. Audit retention leaves its indexes intact.
+  An explicit `--store-dir` is resolved to its `v2` subdirectory.
+
+  A busy or stale `.lease` is never stolen. Remove it manually only after verifying
+  that no process is using the store, or choose a separate store directory.
 
   Usage:
 
       mix blitz.test_state.prune
       mix blitz.test_state.prune --store-dir /tmp/blitz-test-state
+      mix blitz.test_state.prune --retention audit
   """
 
-  @shortdoc "Prune compact Blitz test-state artifacts"
+  @shortdoc "Prune v2 Blitz evidence indexes, preserving audit history"
 
   @impl Mix.Task
   def run(args) do
@@ -20,7 +29,8 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
       OptionParser.parse(args,
         strict: [
           store_dir: :string,
-          root: :string
+          root: :string,
+          retention: :string
         ]
       )
 

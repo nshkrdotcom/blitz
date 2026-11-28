@@ -2,9 +2,27 @@ defmodule Blitz.MixWorkspace do
   @moduledoc """
   Plan isolated Mix commands for a workspace. Task configuration describes
   resource demand; Blitz owns admission and hardware discovery.
+
+  Configure `:root`, ordered `:projects`, `:tasks`, and optional `:isolation`.
+  Tasks accept `:args`, `:color`, `:env`, `:mix_env`, `:preflight?`, partial
+  `:resources`, `:cache?`, and `:cache_key`. Environment overrides use last-wins
+  semantics, including nil unsets. A function/MFA environment callback needs a
+  nonempty semantic key before impact evidence can be reused.
+
+  `run!/4` forwards the same options as `Blitz.run/2`, defaults `fail_fast?` to
+  true, and returns `:ok`. `plan/3` creates normal stage plans, with a standard
+  acquisition preflight only for positively missing applicable dependencies.
+  `Blitz.MixWorkspace.Impact` adds exact validation evidence and resolves its
+  conditional preflight slots again at execution readiness.
+
+  Default isolation sets project-local dependency/build paths, inherits the
+  standard Hex home, and clears `HEX_API_KEY`. Consumers remain responsible for
+  any shared databases, ports or mutable external artifacts.
   """
 
   alias Blitz.Command
+  alias Blitz.MixWorkspace.Acquisition
+  alias Blitz.TestState.FileFingerprint
 
   @default_isolation %{
     deps_path: true,
@@ -68,8 +86,8 @@ defmodule Blitz.MixWorkspace do
     workspace = load!(config)
     task_config = task!(workspace, task)
     projects = paths(workspace)
-    preflight = if task_config.preflight?, do: preflight(workspace, projects), else: []
     commands = Enum.map(projects, &build_command(workspace, &1, task, task_config, args))
+    preflight = if task_config.preflight?, do: preflight(workspace, commands), else: []
 
     [%{task: :deps_get, commands: preflight}, %{task: task, commands: commands}]
     |> Enum.reject(&(&1.commands == []))
@@ -79,9 +97,29 @@ defmodule Blitz.MixWorkspace do
   def run!(task, args) when is_atom(task), do: run!(load!(), task, args)
 
   @doc "Run a configured task through the common scheduler."
-  def run!(config, task, args) do
-    config |> plan(task, args) |> Blitz.run!(fail_fast?: true)
+  def run!(config, task, args), do: run!(config, task, args, [])
+
+  @doc "Run a configured task with the same options as `Blitz.run/2`."
+  @spec run!(workspace_config(), task_name(), [String.t()], [Blitz.option()]) :: :ok
+  def run!(config, task, args, runner_opts) do
+    Blitz.Runner.validate_options!(runner_opts)
+    config |> plan(task, args) |> Blitz.run!(Keyword.put_new(runner_opts, :fail_fast?, true))
     :ok
+  end
+
+  @doc false
+  def command(workspace, project, task, args \\ []) do
+    workspace = load!(workspace)
+    build_command(workspace, project, task, task!(workspace, task), args)
+  end
+
+  @doc false
+  def task_config!(workspace, task), do: task!(load!(workspace), task)
+
+  @doc false
+  def command_with_overrides(workspace, project, task, args \\ []) do
+    workspace = load!(workspace)
+    command_details(workspace, project, task, task!(workspace, task), args)
   end
 
   @doc "Resolve a CLI task name without creating atoms."
@@ -135,18 +173,39 @@ defmodule Blitz.MixWorkspace do
   end
 
   defp paths(workspace) do
-    workspace.projects
-    |> Enum.flat_map(fn spec ->
-      absolute = Path.expand(spec, workspace.root)
+    paths =
+      workspace.projects
+      |> Enum.flat_map(fn spec ->
+        absolute = Path.expand(spec, workspace.root)
+        wildcard? = String.contains?(spec, ["*", "?", "["])
+        matches = if wildcard?, do: Path.wildcard(absolute), else: [absolute]
 
-      matches =
-        if String.contains?(spec, ["*", "?", "["]), do: Path.wildcard(absolute), else: [absolute]
+        if not wildcard? and not File.regular?(Path.join(absolute, "mix.exs")),
+          do: Mix.raise("workspace project is missing mix.exs: #{absolute}")
 
-      matches
-      |> Enum.filter(&File.regular?(Path.join(&1, "mix.exs")))
-      |> Enum.map(&Path.relative_to(&1, workspace.root))
+        matches
+        |> Enum.filter(&File.regular?(Path.join(&1, "mix.exs")))
+        |> Enum.map(&Path.relative_to(&1, workspace.root))
+      end)
+      |> Enum.uniq()
+
+    Enum.reduce(paths, %{}, fn project, seen ->
+      case FileFingerprint.canonical_root(Path.expand(project, workspace.root)) do
+        {:ok, canonical} ->
+          if Map.has_key?(seen, canonical),
+            do:
+              Mix.raise(
+                "duplicate workspace directory aliases: #{seen[canonical]} and #{project}"
+              )
+
+          Map.put(seen, canonical, project)
+
+        {:unknown, reason} ->
+          Mix.raise("cannot resolve workspace project #{project}: #{inspect(reason)}")
+      end
     end)
-    |> Enum.uniq()
+
+    paths
   end
 
   defp normalize_task!(name, config) do
@@ -154,11 +213,20 @@ defmodule Blitz.MixWorkspace do
 
     validate_keys!(
       config,
-      [:args, :color, :env, :mix_env, :preflight?, :resources],
+      [:args, :color, :env, :mix_env, :preflight?, :resources, :cache?, :cache_key],
       "tasks.#{name}"
     )
 
     mix_env = Map.get(config, :mix_env, :inherit)
+    resources = Map.new(Map.get(config, :resources, %{}))
+    Command.demand!("mix", resources)
+    key = Map.get(config, :cache_key)
+
+    unless is_nil(key) or (is_binary(key) and byte_size(key) > 0 and String.valid?(key)),
+      do: Mix.raise("tasks.#{name}.cache_key must be a nonempty string or nil")
+
+    unless is_list(Map.get(config, :args)),
+      do: Mix.raise("tasks.#{name}.args must be a list")
 
     %{
       args: Enum.map(Map.fetch!(config, :args), &to_string/1),
@@ -166,7 +234,9 @@ defmodule Blitz.MixWorkspace do
       env: Map.get(config, :env),
       mix_env: if(mix_env in [nil, :inherit], do: :inherit, else: to_string(mix_env)),
       preflight?: boolean!(config, :preflight?, name != :deps_get),
-      resources: Command.demand!("mix", Map.get(config, :resources, %{}))
+      resources: resources,
+      cache?: boolean!(config, :cache?, true),
+      cache_key: key
     }
   end
 
@@ -174,6 +244,12 @@ defmodule Blitz.MixWorkspace do
     config = Map.new(config)
     validate_keys!(config, Map.keys(@default_isolation), "isolation")
     isolation = Map.merge(@default_isolation, config)
+    Enum.each([:deps_path, :build_path], &boolean!(isolation, &1, true))
+
+    unless is_nil(isolation.hex_home) or is_binary(isolation.hex_home),
+      do: Mix.raise("isolation.hex_home must be a path or nil")
+
+    unless is_list(isolation.unset_env), do: Mix.raise("isolation.unset_env must be a list")
     %{isolation | unset_env: Enum.map(isolation.unset_env, &to_string/1)}
   end
 
@@ -193,6 +269,11 @@ defmodule Blitz.MixWorkspace do
   end
 
   defp environment(workspace, project_path, task, config) do
+    {env, _explicit} = environment_details(workspace, project_path, task, config)
+    env
+  end
+
+  defp environment_details(workspace, project_path, task, config) do
     project_root = Path.expand(project_path, workspace.root)
     isolation = workspace.isolation
     mix_env = if config.mix_env == :inherit, do: to_string(Mix.env()), else: config.mix_env
@@ -218,10 +299,16 @@ defmodule Blitz.MixWorkspace do
       task_config: config
     }
 
-    env ++ Enum.map(isolation.unset_env, &{&1, nil}) ++ callback_env(config.env, context)
+    explicit = callback_env(config.env, context) |> Map.new() |> Enum.sort()
+
+    effective =
+      (env ++ Enum.map(isolation.unset_env, &{&1, nil}) ++ explicit) |> Map.new() |> Enum.sort()
+
+    {effective, explicit}
   end
 
   defp callback_env(nil, _context), do: []
+  defp callback_env(env, _context) when is_list(env) or is_map(env), do: normalize_env(env)
   defp callback_env(fun, context) when is_function(fun, 1), do: normalize_env(fun.(context))
 
   defp callback_env({module, function}, context),
@@ -239,24 +326,34 @@ defmodule Blitz.MixWorkspace do
         {to_string(key), if(is_nil(value), do: nil, else: to_string(value))}
       end)
 
-  defp preflight(workspace, projects) do
-    projects
-    |> Enum.filter(fn path ->
-      root = Path.expand(path, workspace.root)
-      File.exists?(Path.join(root, "mix.lock")) and not File.dir?(Path.join(root, "deps"))
+  defp preflight(workspace, commands) do
+    Enum.flat_map(commands, fn command ->
+      case Acquisition.needed?(workspace, command) do
+        {{:missing, _reasons}, state} -> [Acquisition.build!(workspace, command, state)]
+        {_known_or_unknown, _state} -> []
+      end
     end)
-    |> Enum.map(&build_command(workspace, &1, :deps_get, task!(workspace, :deps_get), []))
   end
 
   defp build_command(workspace, project, task, config, args) do
-    Blitz.command(
-      id: project,
-      command: "mix",
-      args: arguments(config, args),
-      cd: Path.expand(project, workspace.root),
-      env: environment(workspace, project, task, config),
-      resources: config.resources
-    )
+    {command, _explicit} = command_details(workspace, project, task, config, args)
+    command
+  end
+
+  defp command_details(workspace, project, task, config, args) do
+    {env, explicit} = environment_details(workspace, project, task, config)
+
+    command =
+      Blitz.command(
+        id: project,
+        command: "mix",
+        args: arguments(config, args),
+        cd: Path.expand(project, workspace.root),
+        env: env,
+        resources: config.resources
+      )
+
+    {command, explicit}
   end
 
   defp boolean!(config, key, default) do

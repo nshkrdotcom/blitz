@@ -1,44 +1,73 @@
 defmodule Blitz.TestState.Json do
   @moduledoc false
 
-  def encode!(value), do: encode(value)
+  # This is a transport wrapper, never the canonical semantic hash encoding.
+  @spec encode!(term()) :: String.t()
+  def encode!(value), do: value |> normalize() |> JSON.encode!()
 
-  defp encode(map) when is_map(map) do
-    contents =
-      map
-      |> Enum.map(fn {key, value} -> {key_to_string(key), value} end)
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map_join(",", fn {key, value} -> encode(key) <> ":" <> encode(value) end)
+  @spec decode(binary()) :: {:ok, term()} | {:error, term()}
+  def decode(binary) when is_binary(binary) do
+    decoders = [
+      object_start: fn _acc -> %{} end,
+      object_push: fn key, value, acc ->
+        if Map.has_key?(acc, key), do: throw(:duplicate_json_key)
+        Map.put(acc, key, value)
+      end,
+      object_finish: fn acc, parent -> {acc, parent} end
+    ]
 
-    "{" <> contents <> "}"
+    case JSON.decode(binary, nil, decoders) do
+      {value, nil, rest} ->
+        if whitespace?(rest), do: {:ok, value}, else: {:error, :trailing_data}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  rescue
+    _error in [ArgumentError, UnicodeConversionError] -> {:error, :invalid_json}
+  catch
+    :duplicate_json_key -> {:error, :duplicate_json_key}
   end
 
-  defp encode(list) when is_list(list) do
-    "[" <> Enum.map_join(list, ",", &encode/1) <> "]"
+  @spec decode!(binary()) :: term()
+  def decode!(binary) do
+    case decode(binary) do
+      {:ok, value} -> value
+      {:error, reason} -> raise ArgumentError, "invalid JSON: #{inspect(reason)}"
+    end
   end
 
-  defp encode(true), do: "true"
-  defp encode(false), do: "false"
-  defp encode(nil), do: "null"
+  @spec normalize(term()) :: term()
+  def normalize(value) when is_nil(value) or is_boolean(value) or is_number(value), do: value
+  def normalize(value) when is_binary(value), do: Blitz.OutputBuffer.safe_text(value)
+  def normalize(value) when is_atom(value), do: Atom.to_string(value)
+  def normalize(value) when is_list(value), do: Enum.map(value, &normalize/1)
 
-  defp encode(binary) when is_binary(binary) do
-    "\"" <> escape(binary) <> "\""
+  def normalize(value) when is_tuple(value) do
+    %{"type" => "tuple", "items" => value |> Tuple.to_list() |> Enum.map(&normalize/1)}
   end
 
-  defp encode(atom) when is_atom(atom), do: encode(Atom.to_string(atom))
-  defp encode(integer) when is_integer(integer), do: Integer.to_string(integer)
-  defp encode(float) when is_float(float), do: Float.to_string(float)
+  def normalize(%_{}), do: raise(ArgumentError, "JSON metadata must not contain structs")
 
-  defp key_to_string(key) when is_atom(key), do: Atom.to_string(key)
-  defp key_to_string(key) when is_binary(key), do: key
-  defp key_to_string(key), do: inspect(key)
-
-  defp escape(binary) do
-    binary
-    |> String.replace("\\", "\\\\")
-    |> String.replace("\"", "\\\"")
-    |> String.replace("\n", "\\n")
-    |> String.replace("\r", "\\r")
-    |> String.replace("\t", "\\t")
+  def normalize(value) when is_map(value) do
+    Enum.reduce(value, %{}, fn {key, item}, acc ->
+      key = normalize_key!(key)
+      if Map.has_key?(acc, key), do: raise(ArgumentError, "ambiguous JSON object key")
+      Map.put(acc, key, normalize(item))
+    end)
   end
+
+  def normalize(_value), do: raise(ArgumentError, "unsupported JSON metadata")
+
+  defp normalize_key!(key) when is_atom(key), do: Atom.to_string(key)
+
+  defp normalize_key!(key) when is_binary(key) do
+    if String.valid?(key), do: key, else: raise(ArgumentError, "invalid UTF-8 JSON key")
+  end
+
+  defp normalize_key!(_key), do: raise(ArgumentError, "JSON object keys must be strings or atoms")
+
+  defp whitespace?(<<>>), do: true
+  defp whitespace?(<<byte, rest::binary>>) when byte in [9, 10, 13, 32], do: whitespace?(rest)
+  defp whitespace?(_rest), do: false
 end

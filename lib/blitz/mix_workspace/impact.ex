@@ -1,725 +1,1154 @@
 defmodule Blitz.MixWorkspace.Impact do
   @moduledoc """
-  Impact-aware execution for `Blitz.MixWorkspace`.
+  Current-input validation evidence for isolated Mix workspace pipelines.
 
-  This layer computes deterministic task state for each planned workspace
-  command, skips exact states that already have a passed result, and persists
-  command results under `.blitz/test_state_v1`.
+  `plan/4` is advisory. Live runs hold an exclusive local v2 store lease and
+  resolve every task at its ready boundary in the common scheduler. A skip
+  requires complete current inputs, materialized dependencies and the latest
+  passed exact record. Passing evidence is published only after verification.
+  This is not a build, PLT or documentation artifact cache.
+
+  Outer options are `:dry_run`, `:force`, `:only_projects`, `:changed_files`,
+  `:base`, `:head`, `:store_dir`, `:retention`, `:impact_policy`,
+  `:command_mapper`, `:command_mapper_cache_key`, `:runner_opts`, and `:explain`.
+  Individual task specifications may override only force, selected projects,
+  mapper and mapper key. Runner options use `Blitz.run/2` validation and default
+  fail-fast to true. An explicit runner diagnostics choice overrides explain's
+  default trace setting. Dry runs perform bounded inspection without creating
+  evidence, acquiring a write lease or executing the planned commands.
+
+  Each specification returns its own summary with actual executed/skipped/total
+  counts. `executed_results` holds persisted result maps, including non-reusable
+  successful executions. A conditional preflight that is not needed has no
+  occurrence in those counts. Failures persist actual outcomes and raise
+  `Blitz.Error`. V1 evidence, root-clean shortcuts and baseline fallback are not
+  read. Opaque callback keys are consumer contracts, not automatic proofs.
   """
 
-  alias Blitz.MixWorkspace.ProjectState
+  alias Blitz.{MixWorkspace, Resources, Result, Runner}
+  alias Blitz.MixWorkspace.{Acquisition, DependencyState, ImpactPolicy, ProjectState}
   alias Blitz.TestState.{Git, Hash, Store}
 
-  @closure_tasks [:compile, :test, :dialyzer, :docs, :deps_get]
-  @all_known_tasks [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs]
-
   @type task_spec :: atom() | {atom(), [String.t()]} | {atom(), [String.t()], keyword()}
+  @type summary :: %{
+          required(:selected) => non_neg_integer(),
+          required(:skipped) => non_neg_integer(),
+          required(:total) => non_neg_integer(),
+          optional(:executed_results) => [map()],
+          optional(:deferred) => non_neg_integer()
+        }
 
-  def run!(workspace_config, task, args \\ [], opts \\ []) when is_atom(task) do
-    workspace_config
-    |> plan(task, args, opts)
-    |> then(&execute_plans!([&1], opts))
-    |> hd()
+  @doc "Plan one task without executing commands, acquiring a lease or writing state."
+  @spec plan(MixWorkspace.workspace_config(), atom(), [String.t()], keyword()) :: map()
+  def plan(config, task, args \\ [], opts \\ []) do
+    opts = ImpactPolicy.options!(opts)
+    workspace = MixWorkspace.load!(config)
+    specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
+    store = Store.new(workspace.root, opts)
+
+    with_context(workspace, store, opts, fn context ->
+      [plan] = specs |> build_plans(context) |> defer_after_writers()
+      Map.drop(plan, [:entries])
+    end)
   end
 
-  def run_many!(workspace_config, task_specs, opts \\ []) do
-    workspace = Blitz.MixWorkspace.load!(workspace_config)
+  @doc "Run one task and return its actual per-occurrence summary."
+  @spec run!(MixWorkspace.workspace_config(), atom(), [String.t()], keyword()) :: summary()
+  def run!(config, task, args \\ [], opts \\ []) when is_atom(task) do
+    [summary] = run_many!(config, [{task, args}], opts)
+    summary
+  end
+
+  @doc "Run task specifications through one scheduler, retaining one summary per spec."
+  @spec run_many!(MixWorkspace.workspace_config(), [task_spec()], keyword()) :: [summary()]
+  def run_many!(config, task_specs, opts \\ []),
+    do: run_many_internal!(config, task_specs, opts, [])
+
+  @doc false
+  def run_many_internal!(config, task_specs, opts, internal_opts) do
+    opts = ImpactPolicy.options!(opts)
+    workspace = MixWorkspace.load!(config)
+    specs = ImpactPolicy.specs!(workspace, task_specs, opts)
     store = Store.new(workspace.root, opts)
-    git = Git.metadata(workspace.root)
-    task_specs = Enum.map(task_specs, &normalize_task_spec/1)
-    pipeline_hash = pipeline_hash(workspace, task_specs, opts, git)
 
-    if pipeline_fast_skip?(store, pipeline_hash, opts, git) do
-      fast_pipeline_summary!(store, pipeline_hash)
+    if Keyword.get(opts, :dry_run, false) do
+      with_context(workspace, store, opts, internal_opts, fn context ->
+        specs |> build_plans(context) |> defer_after_writers() |> Enum.map(&dry_summary/1)
+      end)
     else
-      context = build_context(workspace, store, git, opts)
+      Store.with_lease(store, fn leased ->
+        with_context(workspace, leased, opts, internal_opts, fn context ->
+          planning_started = System.monotonic_time(:millisecond)
+          plans = build_plans(specs, context)
 
-      plans =
-        Enum.map(task_specs, fn {task, args, task_opts} ->
-          plan_with_context(context, task, args, Keyword.merge(opts, task_opts))
+          :ets.insert(
+            context.memo,
+            {:planning_ms, System.monotonic_time(:millisecond) - planning_started}
+          )
+
+          {stages, entries} = execution_inputs(plans)
+          context = Map.put(context, :entries, entries)
+          runner_opts = runner_opts(opts)
+
+          case Runner.run_with_adapter(stages, runner_opts, __MODULE__, context, internal_opts) do
+            {:ok, _grouped, outcomes} -> live_summaries(plans, outcomes, runner_opts)
+            {:error, error, _grouped, _outcomes} -> raise error
+          end
         end)
-
-      summaries = execute_plans!(plans, opts)
-      maybe_write_pipeline_manifest!(store, pipeline_hash, plans, summaries, opts, git)
-      summaries
+      end)
     end
   end
 
-  def plan(workspace_config, task, args \\ [], opts \\ []) do
-    workspace = Blitz.MixWorkspace.load!(workspace_config)
-    store = Store.new(workspace.root, opts)
-    git = Git.metadata(workspace.root)
-    context = build_context(workspace, store, git, opts)
+  defp with_context(workspace, store, opts, fun),
+    do: with_context(workspace, store, opts, [], fun)
 
-    plan_with_context(context, task, args, opts)
-  end
+  defp with_context(workspace, store, opts, internal_opts, fun) do
+    started = System.monotonic_time(:millisecond)
+    memo = :ets.new(:blitz_impact_context, [:set, :public])
+    :ets.insert(memo, [{:generation, 0}, {:executions, 0}])
+    provider = Keyword.get(internal_opts, :provider, Resources)
+    ceilings = opts |> Keyword.get(:runner_opts, []) |> Keyword.get(:budget, [])
 
-  defp build_context(workspace, store, git, opts) do
-    project_states = ProjectState.snapshot_all(workspace)
-    project_paths = Blitz.MixWorkspace.project_paths(workspace)
-    graph = ProjectState.local_dependency_graph(project_states)
-    impact_policy = Keyword.get(opts, :impact_policy, [])
-    impacted = impacted_by_task(workspace, project_paths, graph, impact_policy, opts)
-    workspace_state_hash = workspace_state_hash(workspace, impact_policy)
-    baseline = latest_clean_baseline(store, workspace_state_hash)
+    capacity =
+      if is_atom(provider), do: provider.detect(ceilings), else: provider.detect.(ceilings)
 
-    %{
+    context = %{
       workspace: workspace,
       store: store,
-      git: git,
-      project_states: project_states,
-      impacted: impacted,
-      workspace_state_hash: workspace_state_hash,
-      baseline: baseline,
-      graph: graph
+      opts: opts,
+      memo: memo,
+      counters: memo,
+      entries: %{},
+      inspection_available?: true,
+      internal_opts: internal_opts,
+      planning_capacity: capacity,
+      git: Git.metadata(workspace.root, counters: memo, store_dir: store.root)
     }
-  end
 
-  defp latest_clean_baseline(store, workspace_state_hash) do
-    case Store.latest_clean_baseline(store, workspace_state_hash) do
-      {:ok, baseline} -> baseline
-      :error -> nil
+    try do
+      fun.(context)
+    after
+      emit_metrics(context, started)
+      :ets.delete(memo)
     end
   end
 
-  defp plan_with_context(context, task, args, opts) do
-    workspace = context.workspace
+  defp emit_metrics(context, started) do
+    keys = [
+      :file_opens,
+      :file_bytes,
+      :tree_visits,
+      :git_subprocesses,
+      :inspector_subprocesses,
+      :planning_ms
+    ]
 
-    stages =
-      workspace
-      |> Blitz.MixWorkspace.plan(task, args)
-      |> Enum.map(fn stage ->
-        commands =
-          stage.commands
-          |> filter_projects(Keyword.get(opts, :only_projects))
-          |> Enum.map(&map_command(&1, opts))
+    counters =
+      Map.new(keys, fn key ->
+        value =
+          case :ets.lookup(context.memo, key) do
+            [{^key, value}] -> value
+            [] -> 0
+          end
 
-        decisions =
-          Enum.map(commands, fn command ->
-            decision(
-              command,
-              stage.task,
-              context.store,
-              context.project_states,
-              context.workspace_state_hash,
-              context.impacted,
-              context.baseline,
-              opts
-            )
-          end)
-
-        stage
-        |> Map.put(:commands, commands)
-        |> Map.put(:decisions, decisions)
+        {key, value}
       end)
 
-    %{
-      workspace: workspace,
-      store: context.store,
-      task: task,
-      stages: stages,
-      workspace_state_hash: context.workspace_state_hash,
-      git: context.git,
-      graph: context.graph
-    }
-  end
+    store_metrics = if context.store.lease, do: Store.metrics(context.store), else: %{}
 
-  defp normalize_task_spec(task) when is_atom(task), do: {task, [], []}
+    fields =
+      Map.merge(counters, store_metrics)
+      |> Map.put(:elapsed_ms, System.monotonic_time(:millisecond) - started)
+      |> Map.put(:prune_observation, :before_teardown)
 
-  defp normalize_task_spec({task, args}) when is_atom(task) and is_list(args),
-    do: {task, args, []}
-
-  defp normalize_task_spec({task, args, opts})
-       when is_atom(task) and is_list(args) and is_list(opts),
-       do: {task, args, opts}
-
-  defp filter_projects(commands, nil), do: commands
-
-  defp filter_projects(commands, project_paths) do
-    allowed = MapSet.new(project_paths)
-    Enum.filter(commands, &MapSet.member?(allowed, &1.id))
-  end
-
-  defp map_command(command, opts) do
-    case Keyword.get(opts, :command_mapper) do
-      nil -> command
-      mapper when is_function(mapper, 1) -> Blitz.Command.new(mapper.(command))
+    case Keyword.get(context.internal_opts, :event_sink) do
+      fun when is_function(fun, 2) -> fun.(:impact_metrics, fields)
+      pid when is_pid(pid) -> send(pid, {:blitz_event, :impact_metrics, fields})
+      _ -> :ok
     end
   end
 
-  defp execute_plans!(plans, opts) do
-    if Keyword.get(opts, :dry_run, false) do
-      Enum.map(plans, fn plan ->
-        print_dry_run!(plan)
-        summary(plan)
-      end)
-    else
-      run_selected_plans!(plans)
-    end
+  defp runner_opts(opts) do
+    runner = Keyword.get(opts, :runner_opts, []) |> Keyword.put_new(:fail_fast?, true)
+    if opts[:explain], do: Keyword.put_new(runner, :diagnostics, :trace), else: runner
   end
 
-  defp run_selected_plans!([]), do: []
-
-  defp run_selected_plans!(plans) do
-    store = plans |> List.first() |> Map.fetch!(:store)
-    Store.ensure_store!(store)
-
-    {stage_inputs, stage_refs} = build_stage_inputs(plans)
-
-    {run_error, grouped_results} =
-      case Blitz.run(stage_inputs, fail_fast?: true) do
-        {:ok, grouped} -> {nil, grouped}
-        {:error, error, grouped} -> {error, grouped}
-      end
-
-    executed_by_plan = persist_stage_results!(plans, stage_refs, grouped_results)
-
-    if run_error, do: raise(run_error)
-
-    Store.prune!(store)
-
-    plans
+  defp build_plans(specs, context) do
+    specs
     |> Enum.with_index()
-    |> Enum.map(fn {plan, plan_index} ->
-      plan
-      |> summary()
-      |> Map.put(:executed_results, Map.get(executed_by_plan, plan_index, []))
-      |> tap(&print_summary!/1)
-    end)
-  end
+    |> Enum.map(fn {{task, args, opts}, spec_index} ->
+      projects = ImpactPolicy.selected_projects!(context.workspace, opts[:only_projects])
+      config = MixWorkspace.task_config!(context.workspace, task)
+      entries = Enum.map(projects, &initial_command(context, spec_index, &1, task, args, opts))
+      prime_initial_snapshots(entries, context)
+      entries = Enum.map(entries, &initial_entry(&1, context))
 
-  defp build_stage_inputs(plans) do
-    plans
-    |> Enum.with_index()
-    |> Enum.flat_map(fn {plan, plan_index} ->
-      Enum.flat_map(plan.stages, fn stage ->
-        case Enum.filter(stage.decisions, &(&1.decision in [:run, :force_run])) do
-          [] ->
-            []
-
-          selected ->
-            [
-              {%{
-                 commands: Enum.map(selected, & &1.command)
-               }, %{plan_index: plan_index, task: stage.task, decisions: selected}}
-            ]
+      conditional =
+        if config.preflight? do
+          Enum.map(entries, &initial_preflight(&1, context))
+        else
+          []
         end
-      end)
+
+      stages =
+        [{:deps_get, conditional}, {task, entries}]
+        |> Enum.reject(fn {_name, entries} -> entries == [] end)
+        |> Enum.map(fn {name, entries} ->
+          %{
+            task: name,
+            commands: Enum.map(entries, & &1.command),
+            decisions: Enum.map(entries, & &1.decision),
+            entries: entries
+          }
+        end)
+
+      %{
+        workspace: context.workspace,
+        store: context.store,
+        task: task,
+        stages: Enum.map(stages, &Map.drop(&1, [:entries])),
+        entries: Enum.map(stages, & &1.entries),
+        git: context.git,
+        graph: Map.new(entries, &{&1.project, Map.get(&1.state, :local_dependencies, [])}),
+        workspace_state_hash:
+          Hash.hash("workspace", ImpactPolicy.semantic_workspace(context.workspace, task, opts))
+      }
     end)
-    |> Enum.unzip()
   end
 
-  defp persist_stage_results!(plans, stage_refs, grouped_results) do
-    stage_refs
-    |> Enum.zip(grouped_results)
-    |> Enum.reduce(%{}, fn {stage_ref, results}, executed_by_plan ->
-      plan = Enum.at(plans, stage_ref.plan_index)
-      decision_by_id = Map.new(stage_ref.decisions, &{&1.command.id, &1})
-      persisted = persist_results!(plan, stage_ref.task, results, decision_by_id)
-
-      Map.update(executed_by_plan, stage_ref.plan_index, persisted, &(&1 ++ persisted))
-    end)
-  end
-
-  defp decision(
-         command,
-         task,
-         store,
-         project_states,
-         workspace_state_hash,
-         impacted,
-         baseline,
-         opts
-       ) do
-    project_state = Map.fetch!(project_states, command.id)
-    project_task_hash = ProjectState.task_hash(project_state, task)
-    env_hash = Hash.hash("env", Enum.sort(command.env))
-
-    command_hash =
-      Hash.hash("command", %{
-        command: command.command,
-        args: command.args,
-        cd: command.cd,
-        env_hash: env_hash,
-        resources: command.resources
-      })
-
-    task_state_hash =
-      Hash.hash("task_state", %{
-        workspace_state_hash: workspace_state_hash,
-        project_task_hash: project_task_hash,
-        command_hash: command_hash
-      })
-
-    covered? = Store.covered?(store, task_state_hash)
-    force? = Keyword.get(opts, :force, false)
-    impacted? = impacted?(impacted, task, command.id)
-    baseline_covered? = baseline_covered?(baseline, command.id, task, task_state_hash)
-
-    {decision, reason, coverage_source} =
-      cond do
-        force? -> {:force_run, "force requested", :force}
-        covered? -> {:skip, "exact passed task state exists", :exact_task_state}
-        impacted? -> {:run, impact_reason(impacted, task, command.id), :impacted}
-        baseline_covered? -> {:skip, "clean baseline passed; not impacted", :clean_baseline}
-        is_nil(baseline) -> {:run, "missing clean baseline coverage", :missing_clean_baseline}
-        true -> {:run, "missing clean baseline coverage", :missing_clean_baseline}
-      end
+  defp initial_command(context, spec_index, project, task, args, opts) do
+    original = MixWorkspace.command(context.workspace, project, task, args)
+    command = mapped!(original, opts)
 
     %{
-      decision: decision,
-      reason: reason,
-      command: command,
+      spec_index: spec_index,
+      project: project,
       task: task,
-      task_state_hash: task_state_hash,
-      project_task_hash: project_task_hash,
+      args: args,
+      opts: opts,
+      original: original,
+      command: command,
+      conditional?: false,
+      required?: true
+    }
+  end
+
+  defp initial_entry(entry, context) do
+    state = initial_snapshot(entry, context)
+    decision = decide(entry, state, context)
+    Map.merge(entry, %{state: state, decision: decision, classification: decision.classification})
+  end
+
+  defp initial_preflight(dependent, context) do
+    materialization = prerequisites(dependent.command, dependent.state)
+    required? = match?({:missing, _}, materialization)
+    config = context.workspace.tasks[:deps_get]
+
+    original =
+      cond do
+        required? -> Acquisition.build!(context.workspace, dependent.command, dependent.state)
+        config -> MixWorkspace.command(context.workspace, dependent.project, :deps_get, [])
+        true -> dependent.command
+      end
+
+    command = if required?, do: mapped!(original, dependent.opts), else: original
+
+    entry = %{
+      dependent
+      | task: :deps_get,
+        original: original,
+        command: command,
+        conditional?: true,
+        required?: required?
+    }
+
+    entry = Map.put(entry, :dependent, Map.drop(dependent, [:state, :decision, :classification]))
+
+    decision =
+      if required? do
+        fetch_state = initial_snapshot(entry, context)
+        validate_preflight_scope!(dependent.state, command, fetch_state)
+
+        decide(entry, fetch_state, context)
+        |> preflight_decision()
+        |> Map.merge(%{
+          decision: :run,
+          coverage_source: :prerequisite,
+          reason: "dependency materialization is required",
+          occurrence?: true
+        })
+      else
+        %{
+          dependent.decision
+          | command: command,
+            task: :deps_get,
+            decision: :skip,
+            reason: prerequisite_reason(materialization),
+            coverage_source: :prerequisite
+        }
+        |> Map.put(:occurrence?, false)
+        |> Map.put(:deferred?, match?({:unknown, _}, materialization))
+      end
+
+    classification =
+      if required?,
+        do: decision.classification,
+        else: %{kind: :acquisition, task: :deps_get, reusable?: false, reason: nil}
+
+    %{entry | decision: decision, classification: classification}
+  end
+
+  defp execution_inputs(plans) do
+    pairs =
+      Enum.flat_map(plans, fn plan ->
+        Enum.zip(plan.stages, plan.entries)
+      end)
+
+    stages = Enum.map(pairs, fn {stage, _entries} -> Map.take(stage, [:task, :commands]) end)
+
+    entries =
+      pairs
+      |> Enum.flat_map(&elem(&1, 1))
+      |> Enum.with_index()
+      |> Map.new(fn {e, i} -> {i, e} end)
+
+    {stages, entries}
+  end
+
+  @doc false
+  def conflict(item, context) do
+    entry = Map.fetch!(context.entries, item.index)
+    conflict_scope(entry, entry.state, entry.classification, context)
+  end
+
+  @doc false
+  def prepared_conflict(_item, metadata, context) do
+    scope =
+      conflict_scope(metadata.entry, metadata.state, metadata.decision.classification, context)
+
+    if metadata.occurrence? and metadata.decision.decision != :skip,
+      do: scope,
+      else: %{scope | writes: []}
+  end
+
+  defp conflict_scope(entry, state, classification, context) do
+    roots = Map.get(state, :dependency_roots, [])
+    own = Path.expand(entry.project, context.workspace.root)
+    own_roots = Enum.uniq([own, Map.get(state, :root, own)])
+
+    readers =
+      Enum.map(Enum.uniq(own_roots ++ roots), &{:root, &1}) ++
+        Enum.map(invalidator_paths(context.workspace, entry.opts), &{:file, &1})
+
+    readers = if Map.get(classification, :unknown_read_scope?, false), do: :all, else: readers
+
+    opaque_preparation? =
+      classification.kind == :opaque_writer or
+        opaque_callbacks?(entry, context.workspace)
+
+    writes =
+      cond do
+        opaque_preparation? ->
+          :all
+
+        classification.kind in [:writer, :acquisition] and
+            (state.status != :ok or own == context.workspace.root) ->
+          :all
+
+        classification.kind in [:writer, :acquisition] ->
+          Enum.map(own_roots, &{:root, &1})
+
+        true ->
+          []
+      end
+
+    %{reads: readers, writes: writes, prepare_read_only?: not opaque_preparation?}
+  end
+
+  defp opaque_callbacks?(entry, workspace) do
+    entries = [entry | if(entry.conditional?, do: [entry.dependent], else: [])]
+
+    Enum.any?(entries, fn candidate ->
+      config = workspace.tasks[candidate.task]
+      env = if config, do: config.env
+      opaque_env? = (is_function(env) or is_tuple(env)) and is_nil(config.cache_key)
+
+      opaque_mapper? =
+        not is_nil(candidate.opts[:command_mapper]) and
+          is_nil(candidate.opts[:command_mapper_cache_key])
+
+      opaque_env? or opaque_mapper?
+    end)
+  end
+
+  @doc false
+  def prepare(item, context) do
+    Store.with_worker(context.store, fn store ->
+      context = %{context | store: store}
+      entry = Map.fetch!(context.entries, item.index)
+
+      if entry.conditional?,
+        do: prepare_preflight(entry, context),
+        else: prepare_task(entry, context)
+    end)
+  end
+
+  defp prepare_task(entry, context) do
+    entry = refresh_command(entry, context)
+    state = ready_snapshot(entry, context)
+    decision = decide(entry, state, context)
+    metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
+    explain(decision, entry.opts)
+
+    if decision.decision == :skip do
+      {:skip, metadata}
+    else
+      revoke_before_attempt!(metadata, context)
+      note_attempt(context, decision.classification)
+      {:run, entry.command, metadata}
+    end
+  end
+
+  defp prepare_preflight(entry, context) do
+    dependent = refresh_command(entry.dependent, context)
+    state = ready_snapshot(dependent, context)
+    status = prerequisites(dependent.command, state)
+
+    case status do
+      {:missing, _reasons} ->
+        original = Acquisition.build!(context.workspace, dependent.command, state)
+        command = mapped!(original, entry.opts)
+        entry = %{entry | original: original, command: command, required?: true}
+        fetch_state = ready_snapshot(entry, context)
+        validate_preflight_scope!(state, command, fetch_state)
+        decision = decide(entry, fetch_state, context) |> preflight_decision()
+
+        decision = %{
+          decision
+          | decision: :run,
+            coverage_source: :prerequisite,
+            reason: "dependency materialization is required"
+        }
+
+        metadata = %{
+          entry: entry,
+          state: fetch_state,
+          decision: decision,
+          occurrence?: true,
+          dependent: dependent,
+          required_preflight?: true
+        }
+
+        explain(decision, entry.opts)
+        revoke_before_attempt!(metadata, context)
+        note_attempt(context, decision.classification)
+        {:run, command, metadata}
+
+      _ ->
+        metadata = %{
+          entry: entry,
+          state: state,
+          occurrence?: false,
+          decision: %{entry.decision | reason: prerequisite_reason(status)}
+        }
+
+        if match?({:unknown, _}, status), do: explain(metadata.decision, entry.opts)
+        {:skip, metadata}
+    end
+  end
+
+  defp preflight_decision(%{classification: %{kind: :acquisition}} = decision), do: decision
+
+  defp preflight_decision(decision) do
+    classification = %{
+      decision.classification
+      | kind: :opaque_writer,
+        reusable?: false,
+        reason: "custom acquisition cannot publish standard materialization evidence"
+    }
+
+    %{decision | classification: classification}
+  end
+
+  defp validate_preflight_scope!(dependent_state, command, fetch_state) do
+    command_scope =
+      if ImpactPolicy.standard_task(command) == :deps_get,
+        do: DependencyState.compatible_acquisition?(dependent_state, command),
+        else: :ok
+
+    Enum.each(
+      [command_scope, DependencyState.compatible_scopes?(dependent_state, fetch_state)],
+      fn
+        {:error, reason} -> Mix.raise(reason)
+        _known_or_uncertain -> :ok
+      end
+    )
+  end
+
+  @doc false
+  def finish(item, result, metadata, context) do
+    Store.with_worker(context.store, fn store ->
+      context = %{context | store: store}
+      metadata = metadata || fallback_metadata(item, context)
+      finalize(result, metadata, context)
+    end)
+  end
+
+  defp finalize(result, metadata, context) do
+    entry = metadata.entry
+    pre = metadata.decision
+    post_entry = refresh_command(entry, context)
+    post_state = fresh_snapshot(post_entry, context)
+    post = decide(post_entry, post_state, context, false)
+    result = verify_prerequisite(result, metadata, post_state, context)
+    {reusable?, key, reason} = reuse_outcome(result, metadata, post, post_state)
+
+    if key && key != pre.task_state_hash && pre.task_state_hash do
+      Store.revoke_scope!(context.store, expected_identity(pre), :unverified)
+    end
+
+    record = %{
+      workspace_id: context.store.workspace_id,
+      project_path: entry.project,
+      task: Atom.to_string(entry.task),
+      stage: Atom.to_string(entry.task),
+      task_state_hash: key || pre.task_state_hash,
+      command_hash: pre.command_hash,
+      workspace_state_hash: pre.workspace_state_hash,
+      project_state_hash: pre.project_task_hash,
+      env_hash: pre.env_hash,
+      command: result.command,
+      args: result.args,
+      cwd: result.cd,
+      status: if(Result.failed?(result), do: "failed", else: "passed"),
+      reusable: reusable?,
+      reuse_reason: reason,
+      exit_code: result.exit_code,
+      failure_kind: result.failure_kind,
+      failure_reason: result.failure_reason,
+      admission_reason: result.admission_reason,
+      duration_ms: result.duration_ms,
+      queue_wait_ms: result.queue_wait_ms,
+      output_tail: result.output_tail,
+      observation: %{
+        before: Map.get(metadata.state, :status),
+        after: Map.get(post_state, :status),
+        repo_observed: "after_execution"
+      },
+      repo_commit: nil,
+      repo_tree: nil,
+      dirty: nil
+    }
+
+    # A new Git observation is audit metadata only; no clean-tree authority.
+    git =
+      if context.inspection_available?,
+        do:
+          Git.metadata(context.workspace.root,
+            counters: context.counters,
+            store_dir: context.store.root
+          ),
+        else: %{}
+
+    record =
+      Map.merge(record, %{
+        repo_commit: Map.get(git, :commit),
+        repo_tree: Map.get(git, :tree),
+        dirty: Map.get(git, :dirty?)
+      })
+
+    record = Store.record!(context.store, record)
+    metadata = Map.put(metadata, :record, record)
+    if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
+  end
+
+  defp verify_prerequisite(%Result{failure_kind: nil} = result, metadata, post_state, context) do
+    if Map.get(metadata, :required_preflight?, false) or
+         metadata.decision.classification.kind == :acquisition do
+      {command, state} =
+        if Map.get(metadata, :required_preflight?, false) do
+          dependent = refresh_command(metadata.dependent, context)
+          {dependent.command, fresh_snapshot(dependent, context)}
+        else
+          {metadata.entry.command, post_state}
+        end
+
+      case prerequisites(command, state) do
+        {:missing, reasons} ->
+          %{
+            result
+            | failure_kind: :startup_error,
+              failure_reason:
+                "dependency acquisition exited successfully but required artifacts are missing: #{inspect(reasons)}"
+          }
+
+        _ ->
+          result
+      end
+    else
+      result
+    end
+  end
+
+  defp verify_prerequisite(result, _metadata, _post_state, _context), do: result
+
+  defp reuse_outcome(result, metadata, post, post_state) do
+    pre = metadata.decision
+    acquisition? = pre.classification.kind == :acquisition
+
+    stable_declarations? =
+      is_binary(metadata.state[:declaration_stability_hash]) and
+        metadata.state[:declaration_stability_hash] == post_state[:declaration_stability_hash]
+
+    stable_command? = is_binary(pre.command_hash) and pre.command_hash == post.command_hash
+
+    cond do
+      Result.failed?(result) ->
+        {false, pre.task_state_hash, "command failed"}
+
+      not pre.classification.reusable? ->
+        {false, pre.task_state_hash, pre.classification.reason}
+
+      acquisition? and stable_declarations? and stable_command? and post.known? and
+          DependencyState.materialization(post_state, metadata.entry.command) == {:ok, :present} ->
+        {true, post.task_state_hash, "verified post-acquisition materialization"}
+
+      acquisition? ->
+        {false, pre.task_state_hash, "acquisition inputs or materialization remain uncertain"}
+
+      pre.known? and post.known? and pre.task_state_hash == post.task_state_hash ->
+        {true, pre.task_state_hash, "stable validation inputs"}
+
+      true ->
+        {false, pre.task_state_hash, "inputs changed or became unknown during execution"}
+    end
+  end
+
+  defp fallback_metadata(item, context) do
+    entry = Map.fetch!(context.entries, item.index)
+    %{entry: entry, state: entry.state, decision: entry.decision, occurrence?: true}
+  end
+
+  defp revoke_before_attempt!(metadata, context) do
+    decision = metadata.decision
+    entry = metadata.entry
+
+    cond do
+      decision.classification.kind == :opaque_writer ->
+        Store.revoke_scope!(context.store, :all, :unverified)
+
+      decision.classification.kind in [:writer, :acquisition] ->
+        revoke_writer!(metadata, context)
+
+      not decision.known? or not decision.classification.reusable? ->
+        Store.revoke_scope!(
+          context.store,
+          %{project_path: entry.project, task: Atom.to_string(entry.task)},
+          :unverified
+        )
+
+      true ->
+        :ok
+    end
+
+    if decision.task_state_hash && decision.command_hash,
+      do: Store.pending!(context.store, expected_identity(decision))
+
+    :ok
+  end
+
+  defp revoke_writer!(metadata, context) do
+    own = Path.expand(metadata.entry.project, context.workspace.root)
+    canonical = Map.get(metadata.state, :root, own)
+
+    if metadata.state.status != :ok or own == context.workspace.root do
+      Store.revoke_scope!(context.store, :all, :unverified)
+    else
+      entries = Map.values(context.entries)
+      inspected = Enum.map(entries, & &1.project) |> Enum.uniq()
+
+      affected =
+        entries
+        |> Enum.filter(fn entry ->
+          entry.project == metadata.entry.project or entry.state.status != :ok or
+            canonical in Map.get(entry.state, :dependency_roots, []) or
+            Enum.any?(invalidator_paths(context.workspace, entry.opts), &within?(&1, own))
+        end)
+        |> Enum.map(& &1.project)
+
+      # Unselected projects have no proven disjoint closure in this invocation.
+      # Invalidate their project scopes without starting extra Mix inspections.
+      unselected = MixWorkspace.project_paths(context.workspace) -- inspected
+
+      Enum.each(
+        Enum.uniq(affected ++ unselected),
+        &Store.revoke_scope!(context.store, %{project_path: &1}, :unverified)
+      )
+    end
+  end
+
+  defp note_attempt(context, classification) do
+    :ets.update_counter(context.memo, :executions, 1)
+
+    if classification.kind in [:writer, :opaque_writer, :acquisition],
+      do: :ets.update_counter(context.memo, :generation, 1)
+  end
+
+  defp decide(entry, state, context, coverage? \\ true) do
+    config = MixWorkspace.task_config!(context.workspace, entry.task)
+
+    classification =
+      ImpactPolicy.classify(
+        entry.command,
+        config,
+        state,
+        Keyword.put(
+          entry.opts,
+          :declared_input_paths,
+          invalidator_paths(context.workspace, entry.opts)
+        )
+      )
+
+    project_hash = ProjectState.task_hash(state, classification.task)
+
+    project_hash =
+      if project_hash && state[:aggregate_docs_hash],
+        do: Hash.hash("aggregate-project-task", {project_hash, state.aggregate_docs_hash}),
+        else: project_hash
+
+    semantic = ImpactPolicy.semantic_workspace(context.workspace, entry.task, entry.opts)
+    workspace_hash = Hash.hash("workspace", semantic)
+
+    {command_hash, env_hash} =
+      if context.inspection_available? do
+        ImpactPolicy.command_identity(entry.command, state)
+      else
+        {nil, Hash.hash("effective-env", entry.command.env)}
+      end
+
+    git_known? =
+      context.inspection_available? and
+        explicit_git_known?(
+          context.workspace.root,
+          Keyword.put(entry.opts, :counters, context.counters)
+        )
+
+    known? =
+      state.status == :ok and git_known? and is_binary(project_hash) and
+        is_binary(workspace_hash) and is_binary(command_hash)
+
+    materialization = prerequisites(entry.command, state)
+
+    task_hash =
+      if known? do
+        Hash.hash("task-state", %{
+          workspace: workspace_hash,
+          project: project_hash,
+          command: command_hash,
+          task: entry.task,
+          project_path: entry.project
+        })
+      end
+
+    base = %{
+      command: entry.command,
+      task: entry.task,
+      task_state_hash: task_hash,
+      project_task_hash: project_hash,
       command_hash: command_hash,
       env_hash: env_hash,
+      workspace_state_hash: workspace_hash,
+      known?: known?,
+      classification: classification,
+      materialization: materialization,
+      occurrence?: true
+    }
+
+    evidence =
+      if coverage? and known? and classification.reusable? and
+           materialization == {:ok, :present},
+         do: Store.lookup(context.store, expected_identity(base)),
+         else: {:error, :not_eligible}
+
+    covered? = match?({:ok, %{status: "passed", reusable: true}}, evidence)
+
+    {impacted?, impact_reason} =
+      if context.inspection_available?,
+        do: impact_reason(entry, state, context),
+        else: {true, "inspection unavailable"}
+
+    {decision, reason, source} =
+      cond do
+        entry.opts[:force] ->
+          {:force_run, "force requested", :force}
+
+        not known? ->
+          {:run, "unknown inputs: #{inspect(state[:reason] || :git_or_command_identity)}",
+           :unknown_inputs}
+
+        not classification.reusable? ->
+          {:run, classification.reason, :uncacheable}
+
+        materialization != {:ok, :present} ->
+          {:run, prerequisite_reason(materialization), :prerequisite}
+
+        covered? ->
+          {:skip, "exact passed task state exists", :exact_task_state}
+
+        impacted? ->
+          {:run, impact_reason, :impacted}
+
+        true ->
+          {:run, evidence_reason(evidence), :missing_evidence}
+      end
+
+    Map.merge(base, %{
+      decision: decision,
+      reason: reason,
+      coverage_source: source,
       covered?: covered?,
       impacted?: impacted?,
-      baseline_covered?: baseline_covered?,
-      baseline_available?: not is_nil(baseline),
-      coverage_source: coverage_source
+      evidence_status: evidence_status(evidence)
+    })
+  end
+
+  defp evidence_reason({:ok, %{status: status}}), do: "latest exact evidence is #{status}"
+  defp evidence_reason({:error, {:file, :enoent}}), do: "missing exact passing evidence"
+  defp evidence_reason({:error, reason}), do: "exact evidence is unavailable: #{inspect(reason)}"
+  defp evidence_status({:ok, %{status: status}}), do: status
+  defp evidence_status({:error, reason}), do: {:unavailable, reason}
+
+  @doc false
+  def expected_identity(decision) do
+    %{
+      task_state_hash: decision.task_state_hash,
+      project_path: decision.command.id,
+      task: Atom.to_string(decision.task),
+      command_hash: decision.command_hash
     }
   end
 
-  defp baseline_covered?(nil, _project, _task, _task_state_hash), do: false
+  defp mapped!(original, opts) do
+    command = ImpactPolicy.map_command(original, opts)
 
-  defp baseline_covered?(baseline, project, task, task_state_hash) do
-    Store.covered_by_baseline?(baseline, project, task, task_state_hash)
+    if Path.expand(command.cd || File.cwd!()) != Path.expand(original.cd),
+      do: raise(ArgumentError, "command_mapper must preserve the project working directory")
+
+    command
   end
 
-  defp persist_results!(plan, task, results, decision_by_id) do
-    Enum.map(results, fn result ->
-      decision = Map.fetch!(decision_by_id, result.id)
-
-      record = %{
-        repo_commit: plan.git.commit,
-        repo_tree: plan.git.tree,
-        dirty: plan.git.dirty?,
-        workspace_state_hash: plan.workspace_state_hash,
-        project_state_hash: decision.project_task_hash,
-        task_state_hash: decision.task_state_hash,
-        project_path: result.id,
-        task: Atom.to_string(task),
-        stage: Atom.to_string(task),
-        command: result.command,
-        args: result.args,
-        cwd: result.cd,
-        env_hash: decision.env_hash,
-        status: result_status(result),
-        exit_code: result.exit_code,
-        failure_kind: result.failure_kind && Atom.to_string(result.failure_kind),
-        failure_reason: result.failure_reason,
-        duration_ms: result.duration_ms,
-        output_tail: result.output_tail
-      }
-
-      Store.append_result!(plan.store, record)
-    end)
-  end
-
-  defp result_status(%Blitz.Result{failure_kind: nil}), do: "passed"
-  defp result_status(_result), do: "failed"
-
-  defp workspace_state_hash(workspace, impact_policy) do
-    Hash.hash("workspace_state", %{
-      project_paths: Blitz.MixWorkspace.project_paths(workspace),
-      tasks: workspace.tasks,
-      isolation: workspace.isolation,
-      impact_policy: normalize_impact_policy(impact_policy),
-      workspace_invalidators: workspace_invalidator_state(workspace.root, impact_policy),
-      elixir: System.version(),
-      otp: System.otp_release(),
-      blitz: blitz_version(),
-      impact_module: module_md5(__MODULE__)
-    })
-  end
-
-  defp pipeline_hash(workspace, task_specs, opts, git) do
-    Hash.hash("pipeline_state", %{
-      repo_commit: git.commit,
-      repo_tree: git.tree,
-      workspace: workspace,
-      operator_source_state: operator_source_state(workspace.root),
-      task_specs: task_specs,
-      opts: Keyword.drop(opts, [:dry_run, :force, :store_dir]),
-      elixir: System.version(),
-      otp: System.otp_release(),
-      blitz: blitz_version(),
-      impact_module: module_md5(__MODULE__)
-    })
-  end
-
-  defp blitz_version do
-    case Application.spec(:blitz, :vsn) do
-      nil -> nil
-      vsn -> List.to_string(vsn)
-    end
-  end
-
-  defp module_md5(module) do
-    module.module_info(:md5)
-    |> Base.encode16(case: :lower)
-  end
-
-  defp pipeline_fast_skip?(store, pipeline_hash, opts, git) do
-    clean_pipeline_cache_enabled?(opts, git) and
-      match?({:ok, _manifest}, Store.passed_pipeline_manifest(store, pipeline_hash))
-  end
-
-  defp clean_pipeline_cache_enabled?(opts, git) do
-    git.repo? and git.dirty? == false and not Keyword.get(opts, :dry_run, false) and
-      not Keyword.get(opts, :force, false) and not Keyword.has_key?(opts, :base) and
-      not Keyword.has_key?(opts, :head) and not Keyword.has_key?(opts, :changed_files)
-  end
-
-  defp fast_pipeline_summary!(store, pipeline_hash) do
-    {:ok, manifest} = Store.passed_pipeline_manifest(store, pipeline_hash)
-    total = manifest.total_commands
-    summary = %{selected: 0, skipped: total, total: total, fast_skipped?: true}
-    print_summary!(summary)
-    [summary]
-  end
-
-  defp maybe_write_pipeline_manifest!(store, pipeline_hash, plans, summaries, opts, git) do
-    if pipeline_manifest_write_enabled?(opts, git) do
-      task_state_hashes = task_state_hashes(plans)
-
-      Store.write_pipeline_manifest!(store, %{
-        pipeline_hash: pipeline_hash,
-        repo_commit: git.commit,
-        repo_tree: git.tree,
-        status: "passed",
-        total_commands: length(task_state_hashes),
-        summaries: Enum.map(summaries, &Map.drop(&1, [:executed_results])),
-        task_state_hashes: task_state_hashes
-      })
-
-      Store.write_clean_baseline!(store, %{
-        pipeline_hash: pipeline_hash,
-        repo_commit: git.commit,
-        repo_tree: git.tree,
-        workspace_state_hash: List.first(plans).workspace_state_hash,
-        project_paths: Blitz.MixWorkspace.project_paths(List.first(plans).workspace),
-        entries: task_state_entries(plans)
-      })
-
-      Store.prune!(store,
-        keep_task_state_hashes: task_state_hashes,
-        keep_pipeline_hashes: [pipeline_hash]
-      )
-    end
-  end
-
-  defp pipeline_manifest_write_enabled?(opts, git) do
-    git.repo? and git.dirty? == false and not Keyword.get(opts, :dry_run, false) and
-      not Keyword.has_key?(opts, :base) and not Keyword.has_key?(opts, :head) and
-      not Keyword.has_key?(opts, :changed_files)
-  end
-
-  defp task_state_hashes(plans) do
-    plans
-    |> task_state_entries()
-    |> Enum.map(& &1.task_state_hash)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp task_state_entries(plans) do
-    plans
-    |> Enum.flat_map(& &1.stages)
-    |> Enum.flat_map(& &1.decisions)
-    |> Enum.map(fn decision ->
-      %{
-        project_path: decision.command.id,
-        task: Atom.to_string(decision.task),
-        task_state_hash: decision.task_state_hash,
-        project_task_hash: decision.project_task_hash,
-        command_hash: decision.command_hash,
-        env_hash: decision.env_hash
-      }
-    end)
-    |> Enum.uniq_by(&{&1.project_path, &1.task, &1.task_state_hash})
-    |> Enum.sort_by(&{&1.project_path, &1.task, &1.task_state_hash})
-  end
-
-  defp impacted_by_task(workspace, project_paths, graph, impact_policy, opts) do
-    case changed_files(workspace.root, opts) do
-      :unknown ->
-        all_projects_all_tasks(project_paths, "git state unknown")
-
-      {:ok, []} ->
-        %{}
-
-      {:ok, files} ->
-        if Enum.any?(files, &workspace_invalidator?(&1, impact_policy)) do
-          all_projects_all_tasks(project_paths, "workspace configuration changed")
-        else
-          build_impacted(files, project_paths, graph, impact_policy)
-        end
-    end
-  end
-
-  defp changed_files(root, opts) do
-    result =
-      case Keyword.fetch(opts, :changed_files) do
-        {:ok, files} -> {:ok, files}
-        :error -> Git.changed_files(root, opts)
-      end
-
-    case result do
-      {:ok, files} -> {:ok, normalize_changed_files(files)}
-      :unknown -> :unknown
-    end
-  end
-
-  defp normalize_changed_files(files) do
-    files
-    |> Enum.reject(&blitz_store_path?/1)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp blitz_store_path?(path) do
-    path == ".blitz" or String.starts_with?(path, ".blitz/")
-  end
-
-  defp build_impacted(files, project_paths, graph, impact_policy) do
-    Enum.reduce(files, %{}, &put_file_impacts(&2, &1, project_paths, graph, impact_policy))
-  end
-
-  defp put_file_impacts(impacted, file, project_paths, graph, impact_policy) do
-    project = owning_project(project_paths, file)
-
-    Enum.reduce(tasks_for_file(file, impact_policy), impacted, fn task, acc ->
-      projects = impacted_projects(task, file, project, graph, impact_policy)
-      put_task_impacts(acc, task, file, projects)
-    end)
-  end
-
-  defp put_task_impacts(impacted, task, file, projects) do
-    Enum.reduce(projects, impacted, fn project, acc ->
-      put_impact(acc, task, project, "changed #{file}")
-    end)
-  end
-
-  defp impacted_projects(task, file, project, graph, impact_policy) do
-    projects =
-      if closure_task?(task) and dependency_affecting_file?(file) do
-        reverse_closure(graph, [project])
+  defp refresh_command(entry, context) do
+    original =
+      if entry.conditional? do
+        entry.original
       else
-        [project]
+        MixWorkspace.command(context.workspace, entry.project, entry.task, entry.args)
       end
 
-    projects
-    |> add_aggregate_docs_projects(task, file, impact_policy)
-    |> Enum.uniq()
-    |> Enum.sort()
+    %{entry | original: original, command: mapped!(original, entry.opts)}
   end
 
-  defp all_projects_all_tasks(project_paths, reason) do
-    Enum.reduce(@all_known_tasks, %{}, fn task, impacted ->
-      Enum.reduce(project_paths, impacted, &put_impact(&2, task, &1, reason))
-    end)
-  end
+  defp initial_snapshot(entry, context) do
+    key = initial_snapshot_key(entry, context)
 
-  defp put_impact(impacted, task, project, reason) do
-    Map.update(impacted, task, %{project => reason}, &Map.put(&1, project, reason))
-  end
+    case :ets.lookup(context.memo, key) do
+      [{^key, state}] ->
+        state
 
-  defp impacted?(impacted, task, project) do
-    impacted
-    |> Map.get(task, %{})
-    |> Map.has_key?(project)
-  end
-
-  defp impact_reason(impacted, task, project) do
-    impacted
-    |> Map.get(task, %{})
-    |> Map.get(project, "impacted by change")
-  end
-
-  defp add_aggregate_docs_projects(projects, :docs, file, impact_policy) do
-    if docs_related_file?(file) do
-      projects ++ Keyword.get(impact_policy, :aggregate_docs_projects, [])
-    else
-      projects
+      [] ->
+        state = fresh_snapshot(entry, context, planning_capacity: context.planning_capacity)
+        :ets.insert(context.memo, {key, state})
+        state
     end
   end
 
-  defp add_aggregate_docs_projects(projects, _task, _file, _impact_policy), do: projects
+  defp initial_snapshot_key(entry, context) do
+    inspection = inspection_command(entry)
 
-  defp workspace_invalidator?(file, impact_policy) do
-    file in workspace_invalidator_files(impact_policy)
+    {:initial_snapshot, entry.project, inspection.command, entry.command.env, inspection.args,
+     invalidator_paths(context.workspace, entry.opts)}
   end
 
-  defp workspace_invalidator_files(impact_policy) do
-    [
-      "mix.exs",
-      ".mix_workspace_ops/sources.tsv",
-      "build_support/dependency_resolver.exs",
-      "build_support/workspace_contract.exs"
-    ]
-    |> Kernel.++(Keyword.get(impact_policy, :workspace_invalidators, []))
-    |> Enum.map(&to_string/1)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
+  defp prime_initial_snapshots(entries, context) do
+    missing = Enum.reject(entries, &:ets.member(context.memo, initial_snapshot_key(&1, context)))
 
-  defp operator_source_state(root) do
-    path = Path.join(root, ".mix_workspace_ops/sources.tsv")
+    case missing do
+      [] ->
+        :ok
 
-    case File.read(path) do
-      {:ok, contents} -> %{status: "present", hash: Hash.hash("operator_source", contents)}
-      {:error, :enoent} -> %{status: "missing"}
-      {:error, reason} -> %{status: "error", reason: inspect(reason)}
-    end
-  end
+      [first | _] ->
+        commands = Map.new(missing, &{&1.project, &1.command})
 
-  defp workspace_invalidator_state(root, impact_policy) do
-    impact_policy
-    |> workspace_invalidator_files()
-    |> Enum.map(fn file ->
-      path = Path.join(root, file)
+        originals =
+          Map.new(missing, fn entry ->
+            {entry.project, inspection_command(entry)}
+          end)
 
-      case File.read(path) do
-        {:ok, contents} -> %{path: file, status: "present", hash: Hash.hash("file", contents)}
-        {:error, :enoent} -> %{path: file, status: "missing"}
-        {:error, reason} -> %{path: file, status: "error", reason: inspect(reason)}
-      end
-    end)
-  end
+        opts = [
+          commands: commands,
+          inspection_command: originals,
+          store_dir: context.store.root,
+          memo: context.memo,
+          counters: context.counters,
+          generation: :ets.lookup_element(context.memo, :generation, 2),
+          planning_capacity: context.planning_capacity,
+          workspace_invalidators: invalidator_paths(context.workspace, first.opts)
+        ]
 
-  defp normalize_impact_policy(impact_policy) do
-    impact_policy
-    |> Keyword.update(:workspace_invalidators, [], fn files ->
-      files
-      |> Enum.map(&to_string/1)
-      |> Enum.uniq()
-      |> Enum.sort()
-    end)
-    |> Enum.sort_by(fn {key, _value} -> key end)
-  end
+        states = ProjectState.snapshot_all(context.workspace, opts)
 
-  defp owning_project(project_paths, file) do
-    project_paths
-    |> Enum.reject(&(&1 == "."))
-    |> Enum.sort_by(&byte_size/1, :desc)
-    |> Enum.find(".", fn project ->
-      file == project or String.starts_with?(file, project <> "/")
-    end)
-  end
-
-  defp tasks_for_file(file, impact_policy) do
-    dependency_tasks_for_file(file, impact_policy) ||
-      local_tasks_for_file(file) ||
-      @all_known_tasks
-  end
-
-  defp dependency_tasks_for_file(file, impact_policy) do
-    cond do
-      mix_exs_file?(file) -> @all_known_tasks
-      mix_lock_file?(file) -> mix_lock_tasks(impact_policy)
-      true -> nil
-    end
-  end
-
-  defp mix_lock_tasks(impact_policy) do
-    if Keyword.get(impact_policy, :deps_get_lockfile_self_invalidation, false) do
-      [:deps_get, :compile, :test, :dialyzer, :docs]
-    else
-      [:compile, :test, :dialyzer, :docs]
-    end
-  end
-
-  defp local_tasks_for_file(file) do
-    cond do
-      docs_related_file?(file) -> [:docs]
-      format_config_file?(file) -> [:format]
-      credo_config_file?(file) -> [:credo]
-      test_file?(file) -> [:format, :test, :credo]
-      elixir_source_file?(file) -> [:format, :compile, :test, :credo, :dialyzer, :docs]
-      true -> nil
-    end
-  end
-
-  defp mix_exs_file?(file), do: String.ends_with?(file, "mix.exs")
-  defp mix_lock_file?(file), do: String.ends_with?(file, "mix.lock")
-
-  defp docs_related_file?(file) do
-    String.ends_with?(file, ".md") or String.contains?(file, "/docs/") or
-      String.contains?(file, "/guides/")
-  end
-
-  defp format_config_file?(file), do: String.ends_with?(file, ".formatter.exs")
-  defp credo_config_file?(file), do: String.ends_with?(file, ".credo.exs")
-  defp test_file?(file), do: String.contains?(file, "/test/")
-  defp elixir_source_file?(file), do: String.ends_with?(file, [".ex", ".exs"])
-
-  defp dependency_affecting_file?(file) do
-    String.ends_with?(file, ["mix.exs", "mix.lock", ".ex", ".exs"]) or
-      String.contains?(file, "/lib/") or String.contains?(file, "/src/") or
-      String.contains?(file, "/priv/") or String.contains?(file, "/config/")
-  end
-
-  defp closure_task?(task), do: task in @closure_tasks
-
-  defp reverse_closure(graph, projects) do
-    reverse =
-      Enum.reduce(graph, %{}, fn {project, deps}, acc ->
-        Enum.reduce(deps, acc, fn dep, dep_acc ->
-          Map.update(dep_acc, dep, [project], &[project | &1])
+        Enum.each(missing, fn entry ->
+          state = add_aggregate_docs(Map.fetch!(states, entry.project), entry, context, opts)
+          :ets.insert(context.memo, {initial_snapshot_key(entry, context), state})
         end)
+    end
+  end
+
+  defp ready_snapshot(entry, context), do: fresh_snapshot(entry, context)
+
+  defp fresh_snapshot(entry, context, extra_opts \\ [])
+
+  defp fresh_snapshot(entry, %{inspection_available?: false}, _extra_opts) do
+    %{
+      status: :unknown,
+      reason: :inspection_capacity_unavailable,
+      aliases: [],
+      dependency_roots: [],
+      project_path: entry.project,
+      materialization: {:unknown, :inspection_unavailable}
+    }
+  end
+
+  defp fresh_snapshot(entry, context, extra_opts) do
+    original = inspection_command(entry)
+
+    opts =
+      [
+        store_dir: context.store.root,
+        workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
+        memo: context.memo,
+        counters: context.counters,
+        generation: :ets.lookup_element(context.memo, :generation, 2),
+        inspection_command: original
+      ]
+      |> Keyword.merge(extra_opts)
+
+    state = ProjectState.snapshot(context.workspace, entry.command, opts)
+    add_aggregate_docs(state, entry, context, opts)
+  end
+
+  defp inspection_command(entry) do
+    original =
+      if Path.basename(entry.command.command) == "mix", do: entry.command, else: entry.original
+
+    %{original | env: entry.command.env, cd: entry.command.cd}
+  end
+
+  defp add_aggregate_docs(state, entry, context, opts) do
+    policy = ImpactPolicy.policy!(Keyword.get(entry.opts, :impact_policy, []))
+    aggregate? = entry.task == :docs and entry.project in policy[:aggregate_docs_projects]
+
+    if aggregate? do
+      commands =
+        Map.new(MixWorkspace.project_paths(context.workspace), fn project ->
+          {project, MixWorkspace.command(context.workspace, project, :docs, entry.args)}
+        end)
+
+      aggregate_opts =
+        opts
+        |> Keyword.put(:commands, commands)
+        |> Keyword.put(:inspection_command, commands)
+        |> Keyword.put_new(:planning_capacity, %{cpu_millicpus: 1000, memory_mib: 384})
+
+      states = ProjectState.snapshot_all(context.workspace, aggregate_opts)
+      hashes = states |> Enum.map(fn {id, value} -> {id, value[:docs_hash]} end) |> Enum.sort()
+      known? = Enum.all?(states, fn {_id, value} -> value.status == :ok end)
+      aggregate_hash = Hash.hash("aggregate-docs", hashes)
+
+      if known?,
+        do:
+          state
+          |> Map.put(:docs_hash, aggregate_hash)
+          |> Map.put(:aggregate_docs_hash, aggregate_hash),
+        else: %{state | status: :unknown, reason: :aggregate_docs_unknown}
+    else
+      state
+    end
+  end
+
+  defp prerequisites(command, state) do
+    if ImpactPolicy.standard_task(command) do
+      case DependencyState.materialization(state, command) do
+        {:unknown, _reason} = unknown ->
+          if DependencyState.known_prerequisite_missing?(state),
+            do: {:missing, [:known_missing_acquisition_inputs]},
+            else: unknown
+
+        status ->
+          status
+      end
+    else
+      # Explicit keyed custom validation contracts own their prerequisites.
+      if state.status == :ok, do: {:ok, :present}, else: {:unknown, state[:reason]}
+    end
+  end
+
+  defp prerequisite_reason({:ok, :present}), do: "no dependency preflight needed"
+
+  defp prerequisite_reason({:missing, reasons}),
+    do: "missing dependency materialization: #{inspect(reasons)}"
+
+  defp prerequisite_reason({:unknown, reason}), do: "bootstrap uncertainty: #{inspect(reason)}"
+
+  defp invalidator_paths(workspace, opts) do
+    policy = ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))
+
+    ["mix.exs" | policy[:workspace_invalidators]]
+    |> Enum.map(&Path.expand(&1, workspace.root))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp explicit_git_known?(root, opts) do
+    if opts[:base] || opts[:head], do: match?({:ok, _}, Git.changed_files(root, opts)), else: true
+  end
+
+  defp impact_reason(entry, state, context) do
+    changes =
+      case Keyword.fetch(entry.opts, :changed_files) do
+        {:ok, files} ->
+          {:ok, files}
+
+        :error ->
+          Git.changed_files(
+            context.workspace.root,
+            Keyword.put(entry.opts, :counters, context.counters)
+          )
+      end
+
+    case changes do
+      {:ok, files} ->
+        absolute = Enum.map(files, &Path.expand(&1, context.workspace.root))
+        invalidators = invalidator_paths(context.workspace, entry.opts)
+
+        roots = [
+          Path.expand(entry.project, context.workspace.root)
+          | Map.get(state, :dependency_roots, [])
+        ]
+
+        file =
+          Enum.find(absolute, fn file ->
+            file in invalidators or Enum.any?(roots, &within?(file, &1))
+          end)
+
+        if file,
+          do: {true, "changed #{Path.relative_to(file, context.workspace.root)}"},
+          else: {false, nil}
+
+      _ ->
+        {true, "change inspection unknown; current exact inputs still required"}
+    end
+  end
+
+  defp within?(path, root), do: path == root or String.starts_with?(path, root <> "/")
+
+  defp defer_after_writers(plans) do
+    {plans, _writer?} =
+      Enum.map_reduce(plans, false, fn plan, prior_writer? ->
+        {stages, writer?} =
+          Enum.map_reduce(plan.stages, prior_writer?, fn stage, earlier_writer? ->
+            decisions =
+              Enum.map(stage.decisions, fn decision ->
+                if earlier_writer? and decision.occurrence?,
+                  do: Map.put(decision, :deferred?, true),
+                  else: decision
+              end)
+
+            stage_writer? =
+              Enum.any?(
+                decisions,
+                &(&1.occurrence? and
+                    &1.classification.kind in [:writer, :opaque_writer, :acquisition] and
+                    &1.decision != :skip)
+              )
+
+            {%{stage | decisions: decisions}, earlier_writer? or stage_writer?}
+          end)
+
+        {%{plan | stages: stages}, writer?}
       end)
 
-    do_reverse_closure(reverse, projects, %{})
-    |> Map.keys()
-    |> Enum.sort()
+    plans
   end
 
-  defp do_reverse_closure(_reverse, [], seen), do: seen
+  defp dry_summary(plan) do
+    IO.puts("Blitz impact dry-run (provisional): #{plan.task}; store=#{plan.store.root}")
+    decisions = Enum.flat_map(plan.stages, & &1.decisions)
+    Enum.each(decisions, &print_decision/1)
+    actual = Enum.filter(decisions, & &1.occurrence?)
 
-  defp do_reverse_closure(reverse, [project | rest], seen) do
-    if Map.has_key?(seen, project) do
-      do_reverse_closure(reverse, rest, seen)
-    else
-      dependents = Map.get(reverse, project, [])
-      do_reverse_closure(reverse, rest ++ dependents, Map.put(seen, project, true))
-    end
-  end
-
-  defp print_dry_run!(plan) do
-    IO.puts("Blitz impact dry-run")
-
-    plan.stages
-    |> Enum.flat_map(& &1.decisions)
-    |> Enum.each(fn decision ->
-      IO.puts(
-        "#{decision.decision} #{decision.task} #{decision.command.id} #{Hash.short(decision.task_state_hash)} source=#{decision.coverage_source} baseline=#{decision.baseline_available?} #{decision.reason}"
-      )
-    end)
-
-    plan
-    |> summary()
-    |> print_summary!()
-  end
-
-  defp summary(%{stages: stages}) do
-    decisions = Enum.flat_map(stages, & &1.decisions)
-
-    %{
-      selected: Enum.count(decisions, &(&1.decision in [:run, :force_run])),
-      skipped: Enum.count(decisions, &(&1.decision == :skip)),
-      total: length(decisions)
+    summary = %{
+      selected: Enum.count(actual, &(&1.decision != :skip)),
+      skipped: Enum.count(actual, &(&1.decision == :skip and not Map.get(&1, :deferred?, false))),
+      total: length(actual),
+      deferred: Enum.count(decisions, &Map.get(&1, :deferred?, false))
     }
+
+    print_summary(summary)
+    summary
   end
 
-  defp print_summary!(summary) do
+  defp live_summaries(plans, outcomes, runner_opts) do
+    Enum.with_index(plans)
+    |> Enum.map(fn {_plan, index} ->
+      actual =
+        outcomes
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.map(&elem(&1, 1))
+        |> Enum.filter(fn outcome ->
+          meta = outcome[:metadata]
+
+          is_map(meta) and is_map(meta[:entry]) and meta.entry.spec_index == index and
+            Map.get(meta, :occurrence?, false) and outcome.status != :blocked
+        end)
+
+      records =
+        Enum.flat_map(actual, fn outcome ->
+          case outcome.metadata[:record] do
+            nil -> []
+            record -> [record]
+          end
+        end)
+
+      selected = Enum.count(actual, &(&1.status == :executed))
+      skipped = Enum.count(actual, &(&1.status == :skipped))
+
+      summary = %{
+        selected: selected,
+        skipped: skipped,
+        total: selected + skipped,
+        executed_results: records
+      }
+
+      if Keyword.get(runner_opts, :announce?, true), do: print_summary(summary)
+      summary
+    end)
+  end
+
+  defp explain(decision, opts), do: if(opts[:explain], do: print_decision(decision))
+
+  defp print_decision(decision) do
+    deferred =
+      if Map.get(decision, :deferred?, false), do: " provisional-after-predecessor", else: ""
+
+    IO.puts(
+      "#{decision.decision} #{decision.task} #{decision.command.id} #{Hash.short(decision.task_state_hash)} source=#{decision.coverage_source} #{decision.reason}#{deferred}"
+    )
+  end
+
+  defp print_summary(summary) do
     IO.puts(
       "Blitz impact summary: selected=#{summary.selected} skipped=#{summary.skipped} total=#{summary.total}"
     )
-
-    summary
   end
 end

@@ -1,124 +1,333 @@
 defmodule Blitz.TestState.Git do
   @moduledoc false
 
-  @spec metadata(String.t()) :: map()
-  def metadata(root) do
-    if git_repo?(root) do
-      %{
-        repo?: true,
-        commit: cmd(root, ["rev-parse", "HEAD"]),
-        tree: cmd(root, ["rev-parse", "HEAD^{tree}"]),
-        dirty?: dirty?(root)
-      }
-    else
-      %{repo?: false, commit: nil, tree: nil, dirty?: nil}
+  alias Blitz.TestState.Probe
+
+  @spec metadata(String.t(), keyword()) :: map()
+  def metadata(root, opts \\ []) do
+    case discovery(root, opts) do
+      {:ok, :nonrepo} ->
+        %{repo?: false, commit: nil, tree: nil, dirty?: nil, status: :ok, reason: nil}
+
+      {:ok, {:repo, repository}} ->
+        with {:ok, commit} <- run(root, ["rev-parse", "--verify", "HEAD"], opts),
+             {:ok, tree} <- run(root, ["rev-parse", "--verify", "HEAD^{tree}"], opts),
+             {:ok, status} <-
+               run(
+                 root,
+                 ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
+                 opts
+               ),
+             {:ok, paths} <- parse_status(status) do
+          %{
+            repo?: true,
+            root: repository,
+            commit: trim_final_newline(commit),
+            tree: trim_final_newline(tree),
+            dirty?: reject_excluded(relative_status(paths, repository, root), root, opts) != [],
+            status: :ok,
+            reason: nil
+          }
+        else
+          {:unknown, reason} -> unknown_metadata(reason, true)
+        end
+
+      {:unknown, reason} ->
+        unknown_metadata(reason, nil)
     end
   end
 
   @spec changed_files(String.t(), keyword()) :: {:ok, [String.t()]} | :unknown
   def changed_files(root, opts \\ []) do
-    if git_repo?(root) do
-      base = Keyword.get(opts, :base)
-      head = Keyword.get(opts, :head)
+    with {:ok, {:repo, _repository}} <- discovery(root, opts),
+         {:ok, difference} <- selected_diff(root, opts),
+         {:ok, unstaged} <- diff(root, ["HEAD"], opts),
+         {:ok, staged} <- diff(root, ["--cached", "HEAD"], opts),
+         {:ok, untracked} <-
+           paths(root, ["ls-files", "-z", "--others", "--exclude-standard", "--", "."], opts) do
+      {:ok, reject_excluded(difference ++ unstaged ++ staged ++ untracked, root, opts)}
+    else
+      _unknown -> :unknown
+    end
+  end
 
-      files =
-        cond do
-          base && head ->
-            diff_files(root, [base, head])
+  @spec repo_files(String.t(), keyword()) :: {:ok, [String.t()]} | :unknown
+  def repo_files(root, opts \\ []) do
+    case files(root, opts) do
+      {:ok, files} when is_list(files) -> {:ok, files}
+      _unknown -> :unknown
+    end
+  end
 
-          base ->
-            diff_files(root, [base, "HEAD"]) ++ working_tree_files(root)
-
-          true ->
-            working_tree_files(root)
+  @spec files(String.t(), keyword()) :: {:ok, [String.t()]} | {:unknown, term()} | {:ok, :nonrepo}
+  def files(root, opts \\ []) do
+    case discovery(root, opts) do
+      {:ok, {:repo, _repository}} ->
+        with {:ok, entries} <-
+               paths(
+                 root,
+                 ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+                 opts
+               ),
+             :ok <- reject_gitlinks(root, opts) do
+          {:ok, reject_excluded(entries, root, opts)}
         end
 
-      {:ok, files |> reject_blitz_store() |> Enum.uniq() |> Enum.sort()}
+      other ->
+        other
+    end
+  end
+
+  @spec discovery(String.t(), keyword()) ::
+          {:ok, :nonrepo | {:repo, String.t()}} | {:unknown, term()}
+  def discovery(root, opts \\ []) do
+    root = Path.expand(root)
+
+    case Keyword.get(opts, :observation_cache) do
+      nil ->
+        discover(root, opts)
+
+      table ->
+        case :ets.lookup(table, {:git_discovery, root}) do
+          [{{:git_discovery, ^root}, value}] ->
+            value
+
+          [] ->
+            value = discover(root, opts)
+            :ets.insert(table, {{:git_discovery, root}, value})
+            value
+        end
+    end
+  end
+
+  defp discover(root, opts) do
+    with {:ok, %{type: :directory}} <- File.stat(root),
+         {:ok, expected?} <- repository_marker?(root) do
+      case run(root, ["rev-parse", "--show-toplevel"], opts) do
+        {:ok, path} when byte_size(path) > 1 -> validate_repository_root(path, root)
+        {:unknown, _reason} = unknown when expected? -> unknown
+        {:unknown, _reason} -> {:ok, :nonrepo}
+        _other -> {:unknown, :malformed_repository_root}
+      end
     else
-      :unknown
+      {:error, reason} -> {:unknown, {:repository_root, reason}}
+      {:ok, _stat} -> {:unknown, :repository_root_not_directory}
+      {:unknown, _reason} = unknown -> unknown
     end
   end
 
-  @spec repo_files(String.t()) :: {:ok, [String.t()]} | :unknown
-  def repo_files(root) do
-    if git_repo?(root) do
-      {:ok,
-       (ls_files(root, []) ++ ls_files(root, ["--others", "--exclude-standard"]))
-       |> reject_blitz_store()
-       |> Enum.uniq()}
+  @spec parse_paths(binary()) :: {:ok, [String.t()]} | {:unknown, term()}
+  def parse_paths(""), do: {:ok, []}
+
+  def parse_paths(bytes) when is_binary(bytes) do
+    if :binary.last(bytes) == 0 do
+      paths = bytes |> :binary.split(<<0>>, [:global]) |> Enum.drop(-1)
+
+      if Enum.all?(paths, &safe_relative?/1),
+        do: {:ok, paths},
+        else: {:unknown, :malformed_git_path}
     else
-      :unknown
+      {:unknown, :unterminated_git_paths}
     end
   end
 
-  defp git_repo?(root) do
-    case System.cmd("git", ["-C", root, "rev-parse", "--is-inside-work-tree"],
-           stderr_to_stdout: true
-         ) do
-      {"true\n", 0} -> true
-      _other -> false
-    end
-  rescue
-    ErlangError -> false
-  end
+  @spec parse_status(binary()) :: {:ok, [String.t()]} | {:unknown, term()}
+  def parse_status(""), do: {:ok, []}
 
-  defp dirty?(root) do
-    case System.cmd("git", ["-C", root, "status", "--porcelain"], stderr_to_stdout: true) do
-      {output, 0} ->
-        output
-        |> split_lines()
-        |> Enum.reject(&blitz_status_line?/1)
-        |> Enum.any?()
-
-      _other ->
-        nil
+  def parse_status(bytes) do
+    if :binary.last(bytes) == 0 do
+      bytes |> :binary.split(<<0>>, [:global]) |> Enum.drop(-1) |> status_entries([])
+    else
+      {:unknown, :unterminated_git_status}
     end
   end
 
-  defp working_tree_files(root) do
-    diff_files(root, ["HEAD"]) ++
-      diff_files(root, ["--cached", "HEAD"]) ++
-      ls_files(root, ["--others", "--exclude-standard"])
-  end
+  defp status_entries([], files), do: {:ok, Enum.reverse(files)}
 
-  defp diff_files(root, args) do
-    case System.cmd("git", ["-C", root, "diff", "--name-only" | args], stderr_to_stdout: true) do
-      {output, 0} -> split_lines(output)
-      _other -> []
+  defp status_entries([<<x, y, 32, path::binary>> | rest], files)
+       when x in ~c" MADRCU?!" and y in ~c" MADRCU?!" do
+    cond do
+      not safe_relative?(path) -> {:unknown, :malformed_git_status}
+      x in ~c"RC" or y in ~c"RC" -> renamed_status(rest, path, files)
+      true -> status_entries(rest, [path | files])
     end
   end
 
-  defp ls_files(root, args) do
-    case System.cmd("git", ["-C", root, "ls-files" | args], stderr_to_stdout: true) do
-      {output, 0} -> split_lines(output)
-      _other -> []
+  defp status_entries(_entries, _files), do: {:unknown, :malformed_git_status}
+
+  defp renamed_status([source | rest], destination, files) do
+    if safe_relative?(source),
+      do: status_entries(rest, [source, destination | files]),
+      else: {:unknown, :malformed_git_rename}
+  end
+
+  defp renamed_status(_rest, _path, _files), do: {:unknown, :malformed_git_rename}
+
+  defp selected_diff(root, opts) do
+    base = Keyword.get(opts, :base)
+    head = Keyword.get(opts, :head)
+
+    if Enum.all?([base, head], &(is_nil(&1) or valid_reference?(&1))) do
+      selected_diff(root, base, head, opts)
+    else
+      {:unknown, :invalid_git_reference}
     end
   end
 
-  defp cmd(root, args) do
-    case System.cmd("git", ["-C", root | args], stderr_to_stdout: true) do
-      {output, 0} -> String.trim(output)
-      _other -> nil
+  defp selected_diff(root, base, head, opts) do
+    case {base, head} do
+      {nil, nil} -> {:ok, []}
+      {nil, head} -> diff(root, ["HEAD", head], opts)
+      {base, nil} -> diff(root, [base, "HEAD"], opts)
+      {base, head} -> diff(root, [base, head], opts)
     end
   end
 
-  defp split_lines(output) do
-    output
-    |> String.split("\n", trim: true)
-    |> Enum.reject(&(&1 == ""))
+  defp diff(root, refs, opts) do
+    if Enum.all?(
+         refs,
+         &((is_binary(&1) and &1 != "" and not String.starts_with?(&1, "-")) or &1 == "--cached")
+       ) do
+      paths(
+        root,
+        ["diff", "--name-only", "--relative", "-z", "--no-renames"] ++ refs ++ ["--", "."],
+        opts
+      )
+    else
+      {:unknown, :invalid_git_reference}
+    end
   end
 
-  defp reject_blitz_store(files) do
-    Enum.reject(files, &blitz_store_path?/1)
+  defp paths(root, args, opts) do
+    with {:ok, bytes} <- run(root, args, opts), do: parse_paths(bytes)
   end
 
-  defp blitz_store_path?(path) do
-    path == ".blitz" or String.starts_with?(path, ".blitz/")
+  defp reject_gitlinks(root, opts) do
+    with {:ok, bytes} <- run(root, ["ls-files", "--stage", "-z", "--", "."], opts),
+         :ok <- terminated_index(bytes) do
+      records = :binary.split(bytes, <<0>>, [:global])
+
+      Enum.reduce_while(records, :ok, fn
+        "", :ok ->
+          {:cont, :ok}
+
+        record, :ok ->
+          case :binary.split(record, <<9>>) do
+            [header, path] ->
+              case String.split(header, " ") do
+                [mode, object, stage]
+                when mode in ["100644", "100755", "120000", "160000"] and
+                       stage in ["0", "1", "2", "3"] ->
+                  cond do
+                    not Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, object) or
+                        not safe_relative?(path) ->
+                      {:halt, {:unknown, :malformed_git_index}}
+
+                    stage != "0" ->
+                      {:halt, {:unknown, :unmerged_git_index}}
+
+                    mode == "160000" and not declared_gitlink?(root, path, opts) ->
+                      {:halt, {:unknown, :undeclared_gitlink}}
+
+                    true ->
+                      {:cont, :ok}
+                  end
+
+                _other ->
+                  {:halt, {:unknown, :malformed_git_index}}
+              end
+
+            _other ->
+              {:halt, {:unknown, :malformed_git_index}}
+          end
+      end)
+    end
   end
 
-  defp blitz_status_line?(line) do
-    line
-    |> String.slice(3..-1//1)
-    |> blitz_store_path?()
+  defp terminated_index(""), do: :ok
+
+  defp terminated_index(bytes),
+    do: if(:binary.last(bytes) == 0, do: :ok, else: {:unknown, :unterminated_git_index})
+
+  defp declared_gitlink?(root, path, opts) do
+    absolute = Path.expand(path, root)
+    Enum.any?(Keyword.get(opts, :declared_roots, []), &(Path.expand(&1) == absolute))
+  end
+
+  defp run(root, args, opts) do
+    if table = Keyword.get(opts, :counters),
+      do: :ets.update_counter(table, :git_subprocesses, 1, {:git_subprocesses, 0})
+
+    case Keyword.get(opts, :runner) do
+      runner when is_function(runner, 2) ->
+        runner.(root, args)
+
+      nil ->
+        case System.find_executable("git") do
+          nil -> {:unknown, :git_unavailable}
+          executable -> Probe.capture(executable, ["-C", root | args], root)
+        end
+    end
+  end
+
+  defp repository_marker?(root) do
+    case File.lstat(Path.join(root, ".git")) do
+      {:ok, _stat} -> {:ok, true}
+      {:error, :enoent} -> ancestor_repository_marker(root)
+      {:error, reason} -> {:unknown, {:repository_discovery, reason}}
+    end
+  end
+
+  defp ancestor_repository_marker(root) do
+    parent = Path.dirname(root)
+    if root == parent, do: {:ok, false}, else: repository_marker?(parent)
+  end
+
+  defp reject_excluded(files, root, opts) do
+    excluded = [Path.join(root, ".blitz") | List.wrap(Keyword.get(opts, :store_dir))]
+
+    files
+    |> Enum.reject(fn file ->
+      path = Path.expand(file, root)
+      Enum.any?(excluded, &within?(path, Path.expand(&1, root)))
+    end)
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp within?(path, root), do: path == root or String.starts_with?(path, root <> "/")
+
+  defp safe_relative?(path) do
+    path != "" and Path.type(path) == :relative and
+      not Enum.any?(Path.split(path), &(&1 in ["..", "."]))
+  end
+
+  defp validate_repository_root(bytes, root) do
+    path = trim_final_newline(bytes)
+
+    if Path.type(path) == :absolute and not String.contains?(path, <<0>>) and
+         within?(Path.expand(root), Path.expand(path)) and File.dir?(path),
+       do: {:ok, {:repo, path}},
+       else: {:unknown, :malformed_repository_root}
+  end
+
+  defp valid_reference?(reference),
+    do: is_binary(reference) and reference != "" and not String.starts_with?(reference, "-")
+
+  defp relative_status(paths, repository, root) do
+    paths
+    |> Enum.map(&Path.expand(&1, repository))
+    |> Enum.filter(&within?(&1, Path.expand(root)))
+    |> Enum.map(&Path.relative_to(&1, root))
+  end
+
+  defp trim_final_newline(bytes) do
+    if String.ends_with?(bytes, "\n"),
+      do: binary_part(bytes, 0, byte_size(bytes) - 1),
+      else: bytes
+  end
+
+  defp unknown_metadata(reason, repo?) do
+    %{repo?: repo?, commit: nil, tree: nil, dirty?: nil, status: :unknown, reason: reason}
   end
 end

@@ -1,273 +1,876 @@
 defmodule Blitz.MixWorkspace.DependencyState do
   @moduledoc false
 
+  alias Blitz.{Command, MixWorkspace}
+  alias Blitz.MixWorkspace.MixInspector
   alias Blitz.TestState.{FileFingerprint, Hash}
 
-  @spec snapshot(String.t(), String.t(), [String.t()], map()) :: map()
-  def snapshot(root, project_path, active_project_paths, basic_project_states) do
-    project_root = project_root(root, project_path)
-    lock = read_lock(project_root)
-
-    deps =
-      project_root
-      |> declared_deps()
-      |> Enum.map(
-        &dependency_entry(
-          &1,
-          root,
-          project_root,
-          active_project_paths,
-          basic_project_states,
-          lock
-        )
-      )
-      |> Enum.sort_by(&Map.get(&1, :app))
-
-    %{
-      dependencies: deps,
-      dependency_declaration_hash:
-        Hash.hash("dependency_declaration_state", deps_get_entries(deps)),
-      dependency_hash: Hash.hash("dependency_state", deps),
-      local_dependencies: local_dependencies(deps)
-    }
+  @spec snapshot_all(map(), map(), keyword()) :: map()
+  def snapshot_all(workspace, commands, opts \\ []) do
+    with_observation_cache(opts, &snapshot_all_with_cache(workspace, commands, &1))
   end
 
-  defp dependency_entry(dep, root, project_root, active_project_paths, basic_project_states, lock) do
-    {app, requirement, opts} = normalize_dep(dep)
-    lock_entry = Map.get(lock, Atom.to_string(app)) || Map.get(lock, app)
+  defp snapshot_all_with_cache(workspace, commands, opts) do
+    active = active_roots!(workspace)
 
-    declared = declared_source(requirement, opts)
+    selected_roots =
+      Enum.flat_map(commands, fn {_id, command} ->
+        case FileFingerprint.canonical_root(command.cd || Path.expand(command.id, workspace.root)) do
+          {:ok, root} -> [root]
+          {:unknown, _reason} -> []
+        end
+      end)
 
-    resolved =
-      resolved_source(
-        app,
-        opts,
-        lock_entry,
-        root,
-        project_root,
-        active_project_paths,
-        basic_project_states
-      )
+    seeds = initial_snapshots(Map.take(active, selected_roots), active, opts)
 
-    %{
-      app: Atom.to_string(app),
-      declared: declared,
-      resolved: resolved
+    context = %{
+      nodes: %{},
+      active: active,
+      workspace: workspace,
+      opts: opts,
+      seeds: seeds,
+      extra: nil
     }
+
+    {keys, context} =
+      Enum.reduce(commands, {%{}, context}, fn {id, command}, {keys, context} ->
+        {key, context} = enumerate(command, id, context, MapSet.new())
+        {Map.put(keys, id, key), context}
+      end)
+
+    {states, _memo} =
+      Enum.map_reduce(keys, %{}, fn {id, key}, memo ->
+        {state, memo} = state_with_closures(key, id, context, memo)
+        {{id, state}, memo}
+      end)
+
+    Map.new(states)
   end
 
-  defp normalize_dep({app, opts}) when is_atom(app) and is_list(opts), do: {app, nil, opts}
-  defp normalize_dep({app, requirement}) when is_atom(app), do: {app, requirement, []}
+  @spec snapshot(map(), Command.t(), keyword()) :: map()
+  def snapshot(workspace, command, opts \\ []) do
+    with_observation_cache(opts, &snapshot_with_cache(workspace, command, &1))
+  end
 
-  defp normalize_dep({app, requirement, opts}) when is_atom(app),
-    do: {app, requirement, opts || []}
+  defp snapshot_with_cache(workspace, command, opts) do
+    active = active_roots!(workspace)
 
-  defp declared_source(requirement, opts) do
-    cond do
-      path = Keyword.get(opts, :path) ->
-        %{kind: "path", path: to_string(path)}
+    context = %{
+      nodes: %{},
+      active: active,
+      workspace: workspace,
+      opts: opts,
+      seeds: %{},
+      extra: nil
+    }
 
-      git = Keyword.get(opts, :git) ->
-        %{
-          kind: "git",
-          git: to_string(git),
-          ref: git_ref(opts),
-          subdir: optional_string(opts, :subdir)
-        }
+    {key, context} = enumerate(command, command.id, context, MapSet.new())
+    state(key, command.id, context)
+  end
 
-      github = Keyword.get(opts, :github) ->
-        %{
-          kind: "git",
-          github: to_string(github),
-          ref: git_ref(opts),
-          subdir: optional_string(opts, :subdir)
-        }
-
-      true ->
-        %{kind: "hex", requirement: requirement_string(requirement)}
+  @spec materialization(map(), Command.t() | nil) ::
+          {:ok, :present} | {:missing, [term()]} | {:unknown, term()}
+  def materialization(state, command \\ nil) do
+    with :ok <- same_materialization_context(state, command),
+         %{"materialization" => materialization} <- Map.get(state, :inspection),
+         %{"status" => "ok", "required" => required} <- materialization do
+      Enum.reduce_while(required, {:ok, []}, fn entry, {:ok, missing} ->
+        case check_required(entry) do
+          :ok -> {:cont, {:ok, missing}}
+          {:missing, reason} -> {:cont, {:ok, [reason | missing]}}
+          {:unknown, _reason} = unknown -> {:halt, unknown}
+        end
+      end)
+      |> case do
+        {:ok, []} -> {:ok, :present}
+        {:ok, missing} -> {:missing, Enum.reverse(missing)}
+        unknown -> unknown
+      end
+    else
+      {:unknown, _reason} = unknown -> unknown
+      %{"status" => "unknown", "reason" => reason} -> {:unknown, {:materialization, reason}}
+      _other -> {:unknown, :unknown_materialization_scope}
     end
   end
 
-  defp requirement_string(requirement), do: optional_to_string(requirement)
+  @spec acquisition_scope(map(), Command.t() | nil) :: {:ok, map()} | {:unknown, term()}
+  def acquisition_scope(state, command \\ nil) do
+    with :ok <- same_materialization_context(state, command),
+         scope when is_map(scope) <- Map.get(state, :acquisition_scope) do
+      {:ok, scope}
+    else
+      {:unknown, _reason} = unknown -> unknown
+      _other -> {:unknown, :unknown_acquisition_scope}
+    end
+  end
 
-  defp resolved_source(
-         app,
-         opts,
-         lock_entry,
-         root,
-         project_root,
-         active_project_paths,
-         basic_project_states
-       ) do
+  @spec compatible_acquisition?(map(), Command.t()) ::
+          :ok | {:error, String.t()} | {:unknown, term()}
+  def compatible_acquisition?(state, command) do
+    with scope when is_map(scope) <- Map.get(state, :acquisition_scope),
+         {:ok, restriction} <- MixInspector.acquisition_restriction(command.args),
+         true <- restriction.acquisition? do
+      env = Map.new(command.env)
+      requested_env = env["MIX_ENV"]
+      requested_target = env["MIX_TARGET"]
+      deps_path = env["MIX_DEPS_PATH"]
+      root = Path.expand(command.cd || File.cwd!())
+
+      cond do
+        FileFingerprint.canonical_root(root) != {:ok, scope.root} ->
+          {:error, "dependency preflight cwd differs from the dependent project"}
+
+        requested_env && requested_env != scope.env ->
+          {:error, "dependency preflight MIX_ENV conflicts with the dependent command"}
+
+        requested_target && requested_target != scope.target ->
+          {:error, "dependency preflight MIX_TARGET conflicts with the dependent command"}
+
+        deps_path && Path.expand(deps_path, root) != scope.deps_path ->
+          {:error, "dependency preflight MIX_DEPS_PATH conflicts with the dependent command"}
+
+        restriction.only && restriction.only != scope.env ->
+          {:error,
+           "dependency preflight --only #{restriction.only} cannot cover the dependent #{scope.env} environment"}
+
+        true ->
+          :ok
+      end
+    else
+      false -> {:unknown, :nonstandard_acquisition_command}
+      {:unknown, _reason} = unknown -> unknown
+      _other -> {:unknown, :unknown_acquisition_scope}
+    end
+  end
+
+  @spec compatible_scopes?(map(), map()) :: :ok | {:error, String.t()} | {:unknown, term()}
+  def compatible_scopes?(%{acquisition_scope: downstream}, %{acquisition_scope: acquisition})
+      when is_map(downstream) and is_map(acquisition) do
+    fields = [:root, :env, :target, :deps_path, :lockfile, :declarations_hash]
+    difference = Enum.find(fields, &(Map.get(downstream, &1) != Map.get(acquisition, &1)))
+
     cond do
-      path = Keyword.get(opts, :path) ->
-        resolved_path(path, root, project_root, active_project_paths, basic_project_states)
+      difference ->
+        {:error,
+         "dependency preflight #{difference} differs from the downstream acquisition scope"}
 
-      Keyword.has_key?(opts, :git) or Keyword.has_key?(opts, :github) ->
-        git_state = %{
-          kind: "git",
-          app: Atom.to_string(app),
-          lock: inspect(lock_entry),
-          unsafe_unlocked?: is_nil(lock_entry)
-        }
+      not Map.get(acquisition, :acquisition?, false) ->
+        {:unknown, :nonstandard_acquisition_scope}
 
-        if is_nil(lock_entry) do
-          Map.put(git_state, :unsafe_nonce, unsafe_nonce())
-        else
-          git_state
+      acquisition.only && acquisition.only != downstream.env ->
+        {:error,
+         "dependency preflight --only #{acquisition.only} cannot materialize downstream #{downstream.env} dependencies"}
+
+      true ->
+        :ok
+    end
+  end
+
+  def compatible_scopes?(_downstream, _acquisition), do: {:unknown, :unknown_acquisition_scope}
+
+  @spec known_prerequisite_missing?(map()) :: boolean()
+  def known_prerequisite_missing?(state) do
+    case Map.get(state, :inspection) do
+      %{"declarations" => declarations, "lock" => lock, "paths" => paths} ->
+        context = state.inspection["context"]
+        scope = Map.get(state, :acquisition_scope, %{}) || %{}
+
+        resolution_env =
+          if Map.get(scope, :acquisition?, false), do: Map.get(scope, :only), else: context["env"]
+
+        target = context["target"]
+
+        applicable =
+          Enum.filter(declarations, fn declaration ->
+            declaration["kind"] in ["git", "hex"] and
+              (is_nil(resolution_env) or is_nil(declaration["only"]) or
+                 resolution_env in declaration["only"]) and
+              (is_nil(declaration["targets"]) or target in declaration["targets"])
+          end)
+
+        apps = Enum.map(applicable, & &1["app"])
+        unambiguous? = length(apps) == length(Enum.uniq(apps))
+
+        direct_missing? =
+          Enum.any?(applicable, fn declaration ->
+            destination = Path.join(paths["deps"], declaration["app"])
+            match?({:error, :enoent}, File.stat(destination))
+          end)
+
+        unambiguous? and applicable != [] and
+          (lock["status"] == "missing" or direct_missing? or
+             match?({:error, :enoent}, File.stat(paths["deps"])))
+
+      _other ->
+        false
+    end
+  end
+
+  defp enumerate(command, public_id, context, visiting) do
+    inspection_command = inspection_command(command, context.opts)
+
+    root_result =
+      FileFingerprint.canonical_root(command.cd || Path.expand(public_id, context.workspace.root))
+
+    root =
+      case root_result do
+        {:ok, root} -> root
+        _other -> Path.expand(command.cd || public_id, context.workspace.root)
+      end
+
+    key = {root, context_hash(inspection_command, context.opts)}
+
+    cond do
+      MapSet.member?(visiting, root) ->
+        node = unknown_node(root, public_id, {:dependency_cycle, root})
+        {key, %{context | nodes: Map.put(context.nodes, key, node)}}
+
+      Map.has_key?(context.nodes, key) ->
+        {key, context}
+
+      match?({:unknown, _}, root_result) ->
+        {:unknown, reason} = root_result
+
+        {key,
+         %{context | nodes: Map.put(context.nodes, key, unknown_node(root, public_id, reason))}}
+
+      true ->
+        basic = prepare_basic(root, inspection_command, context)
+        context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
+        {extra, context} = workspace_inputs(context, basic)
+
+        input_hash =
+          if basic.files_hash && extra.hash,
+            do: Hash.hash("inspection-inputs", {basic.files_hash, extra.hash}),
+            else: nil
+
+        inspect_opts = Keyword.put(context.opts, :input_hash, input_hash)
+        inspector = Keyword.get(context.opts, :inspector, &MixInspector.inspect/2)
+
+        observation =
+          if inspection_capacity?(context.opts) do
+            inspector.(%{inspection_command | cd: root}, inspect_opts)
+          else
+            {:unknown, :inspection_capacity_unavailable}
+          end
+
+        node = build_node(root, public_id, basic, extra, observation, inspection_command, context)
+        context = %{context | nodes: Map.put(context.nodes, key, node)}
+        visiting = MapSet.put(visiting, root)
+        {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
+        node = %{node | edges: edges}
+        {key, %{context | nodes: Map.put(context.nodes, key, node)}}
+    end
+  end
+
+  defp enumerate_edges(%{inspection: nil}, _command, context, _visiting), do: {[], context}
+
+  defp enumerate_edges(node, command, context, visiting) do
+    declarations =
+      Enum.map(node.inspection["declarations"], &{&1, true}) ++
+        Enum.map(
+          Map.get(node.inspection["materialization"], "path_dependencies", []),
+          &{&1, false}
+        )
+
+    declarations
+    |> Enum.filter(fn {declaration, _direct?} -> declaration["kind"] == "path" end)
+    |> Enum.filter(fn {declaration, direct?} ->
+      not direct? or applicable_declaration?(declaration, node.inspection, command)
+    end)
+    |> Enum.uniq_by(fn {declaration, _direct?} ->
+      {declaration["app"], declaration["path"], declaration["env"], declaration["system_env"]}
+    end)
+    |> Enum.reduce({[], context}, fn {declaration, direct?}, {edges, context} ->
+      path = declaration["path"]
+      env = Map.new(command.env) |> Map.put("MIX_ENV", declaration["env"])
+
+      env =
+        Enum.reduce(declaration["system_env"], env, fn [key, value], acc ->
+          Map.put(acc, key, value)
+        end)
+
+      child = %{command | cd: path, env: Enum.sort(env), args: ["compile"]}
+
+      child_opts =
+        context.opts
+        |> Keyword.delete(:inspection_command)
+        |> Keyword.put(:project_argv, Keyword.get(context.opts, :project_argv, command.args))
+        |> Keyword.put(
+          :resolution_lockfile,
+          node.inspection["resolution_lockfile"] || node.inspection["paths"]["lock"]
+        )
+        |> Keyword.put(
+          :resolution_lock_hash,
+          (node.inspection["resolution_lock"] || node.inspection["lock"])["digest"]
+        )
+
+      {key, child_context} =
+        enumerate(child, active_id(path, context.active), %{context | opts: child_opts}, visiting)
+
+      context = %{child_context | opts: context.opts}
+      edge = %{identity: declaration, key: key, root: elem(key, 0), direct?: direct?}
+      {[edge | edges], context}
+    end)
+    |> then(fn {edges, context} -> {Enum.reverse(edges), context} end)
+  end
+
+  defp build_node(root, id, basic, extra, {:ok, inspection}, command, context) do
+    paths = inspection["paths"]
+
+    path_roots =
+      inspection["declarations"] |> Enum.filter(&(&1["kind"] == "path")) |> Enum.map(& &1["path"])
+
+    opts =
+      configured_file_opts(context, root, paths)
+      |> with_argument_inputs(command)
+      |> Keyword.put(:declared_roots, Map.keys(context.active) ++ path_roots)
+
+    refined = FileFingerprint.refine(basic, opts)
+    inspection_changed? = inspection_changed?(basic, refined)
+    file_reasons = refined.unknown_reasons ++ extra.reasons
+
+    file_reasons =
+      if inspection_changed?, do: [:inspection_mutated_inputs | file_reasons], else: file_reasons
+
+    if file_reasons == [] do
+      full_input_hash = Hash.hash("inspection-inputs", {refined.files_hash, extra.hash})
+
+      MixInspector.cache_observation(
+        %{command | cd: root},
+        inspection,
+        full_input_hash,
+        context.opts
+      )
+    end
+
+    missing_locks =
+      for dep <- inspection["declarations"],
+          dep["kind"] != "path" and is_nil(dep["lock"]) and
+            applicable_declaration?(dep, inspection, command),
+          do: {:unresolved_dependency, dep["app"]}
+
+    %{
+      root: root,
+      id: id,
+      basic: refined,
+      inspection: inspection,
+      extra_hash: extra.hash,
+      command: command,
+      edges: [],
+      reasons: file_reasons ++ missing_locks ++ materialization_reasons(inspection),
+      stability_reasons: file_reasons,
+      context_hash: context_hash(command, context.opts)
+    }
+  end
+
+  defp build_node(root, id, basic, extra, {:unknown, reason}, command, context) do
+    %{
+      root: root,
+      id: id,
+      basic: basic,
+      inspection: nil,
+      extra_hash: extra.hash,
+      command: command,
+      edges: [],
+      reasons: [reason | basic.unknown_reasons ++ extra.reasons],
+      stability_reasons: [reason | basic.unknown_reasons ++ extra.reasons],
+      context_hash: context_hash(command, context.opts)
+    }
+  end
+
+  defp state(key, public_id, context) do
+    {state, _memo} = state_with_closures(key, public_id, context, %{})
+    state
+  end
+
+  defp state_with_closures(key, public_id, context, memo) do
+    node = Map.fetch!(context.nodes, key)
+    {source, memo} = closure(key, :source, context.nodes, memo, MapSet.new())
+    {declaration, memo} = closure(key, :declaration, context.nodes, memo, MapSet.new())
+    {stability, memo} = closure(key, :stability, context.nodes, memo, MapSet.new())
+    roots = reachable_roots(key, context.nodes, MapSet.new()) |> MapSet.to_list() |> Enum.sort()
+
+    active_dependencies =
+      roots
+      |> Enum.flat_map(fn root ->
+        case Map.get(context.active, root) do
+          nil -> []
+          id -> [id]
+        end
+      end)
+      |> Enum.reject(&(&1 == public_id))
+      |> Enum.sort()
+
+    local_dependencies =
+      node.edges
+      |> Enum.filter(& &1.direct?)
+      |> Enum.flat_map(fn edge ->
+        case Map.get(context.active, edge.root) do
+          nil -> []
+          id -> [id]
+        end
+      end)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    reasons = closure_reasons(source) ++ closure_reasons(declaration)
+    inspection = node.inspection
+    scope = scope(node)
+
+    state =
+      node.basic
+      |> Map.merge(%{
+        project_path: public_id,
+        status: if(reasons == [], do: :ok, else: :unknown),
+        reason: List.first(reasons),
+        unknown_reasons: Enum.uniq(reasons),
+        inspection: inspection,
+        aliases: if(inspection, do: inspection["aliases"], else: []),
+        opaque_tasks: if(inspection, do: inspection["opaque_tasks"], else: []),
+        toolchain:
+          if(inspection,
+            do: Map.put(inspection["toolchain"], "identity", inspection["toolchain_identity"]),
+            else: nil
+          ),
+        effective_context: if(inspection, do: inspection["context"], else: nil),
+        dependency_hash: known_value(source),
+        dependency_declaration_hash: known_value(declaration),
+        declaration_stability_hash: known_value(stability),
+        workspace_invalidators_hash: node.extra_hash,
+        dependencies: if(inspection, do: inspection["declarations"], else: []),
+        local_dependencies: local_dependencies,
+        transitive_local_dependencies: active_dependencies,
+        dependency_roots: roots,
+        acquisition_scope: scope
+      })
+
+    materialization = materialization(state)
+    state = Map.put(state, :materialization, materialization)
+
+    semantic =
+      Map.take(state, [
+        :root,
+        :project_path,
+        :files_hash,
+        :dependency_hash,
+        :workspace_invalidators_hash,
+        :toolchain,
+        :effective_context
+      ])
+
+    {Map.put(
+       state,
+       :project_state_hash,
+       if(state.status == :ok, do: Hash.hash("project-state", semantic), else: nil)
+     ), memo}
+  end
+
+  defp closure(key, mode, nodes, memo, visiting) do
+    cache_key = {key, mode}
+
+    cond do
+      Map.has_key?(memo, cache_key) -> {Map.fetch!(memo, cache_key), memo}
+      MapSet.member?(visiting, key) -> {{:unknown, [{:dependency_cycle, elem(key, 0)}]}, memo}
+      true -> calculate_closure(key, mode, nodes, memo, MapSet.put(visiting, key))
+    end
+  end
+
+  defp calculate_closure(key, mode, nodes, memo, visiting) do
+    node = Map.fetch!(nodes, key)
+    reasons = if mode == :stability, do: node.stability_reasons, else: node.reasons
+
+    {children, reasons, memo} =
+      Enum.reduce(node.edges, {[], reasons, memo}, fn edge, {children, reasons, memo} ->
+        {result, memo} = closure(edge.key, mode, nodes, memo, visiting)
+
+        case result do
+          {:ok, digest} ->
+            {[{edge_identity(edge.identity, mode), digest} | children], reasons, memo}
+
+          {:unknown, errors} ->
+            {children, List.wrap(errors) ++ reasons, memo}
+        end
+      end)
+
+    contexts = reachable_contexts(key, nodes, MapSet.new(), %{})
+    conflicts = Enum.filter(contexts, fn {_root, values} -> MapSet.size(values) > 1 end)
+    reasons = if conflicts == [], do: reasons, else: [:conflicting_dependency_contexts | reasons]
+
+    result =
+      if reasons == [],
+        do:
+          Hash.safe_hash("dependency-closure:" <> Atom.to_string(mode), %{
+            own: own_identity(node, mode),
+            children: Enum.sort(children)
+          }),
+        else: {:unknown, Enum.uniq(reasons)}
+
+    {result, Map.put(memo, {key, mode}, result)}
+  end
+
+  defp own_identity(node, mode) do
+    basic = node.basic
+    inspection = node.inspection
+
+    common = %{
+      root: node.root,
+      context: inspection["context"],
+      effective_env: Map.new(node.command.env),
+      toolchain: {inspection["toolchain"], inspection["toolchain_identity"]},
+      semantic_config: inspection["semantic_config"]["common"],
+      mix: basic.mix_exs_hash,
+      config: basic.config_hash,
+      extra: node.extra_hash,
+      declarations: Enum.map(inspection["declarations"], &edge_identity(&1, mode)),
+      lock:
+        if(mode == :stability,
+          do: nil,
+          else: {basic.mix_lock_hash, inspection["lock"], inspection["resolution_lock"]}
+        )
+    }
+
+    if mode == :source,
+      do: Map.merge(common, %{source: basic.source_hash, other: basic.other_hash}),
+      else: common
+  end
+
+  defp edge_identity(identity, :stability), do: Map.delete(identity, "lock")
+  defp edge_identity(identity, _mode), do: identity
+
+  defp reachable_roots(key, nodes, seen) do
+    if MapSet.member?(seen, elem(key, 0)) do
+      seen
+    else
+      node = Map.fetch!(nodes, key)
+
+      Enum.reduce(node.edges, MapSet.put(seen, node.root), fn edge, acc ->
+        reachable_roots(edge.key, nodes, acc)
+      end)
+    end
+  end
+
+  defp reachable_contexts(key, nodes, visited, contexts) do
+    if MapSet.member?(visited, key) do
+      contexts
+    else
+      node = Map.fetch!(nodes, key)
+
+      contexts =
+        Map.update(
+          contexts,
+          node.root,
+          MapSet.new([node.context_hash]),
+          &MapSet.put(&1, node.context_hash)
+        )
+
+      Enum.reduce(node.edges, contexts, fn edge, acc ->
+        reachable_contexts(edge.key, nodes, MapSet.put(visited, key), acc)
+      end)
+    end
+  end
+
+  defp active_roots!(workspace) do
+    Enum.reduce(MixWorkspace.project_paths(workspace), %{}, fn id, roots ->
+      case FileFingerprint.canonical_root(Path.expand(id, workspace.root)) do
+        {:ok, root} ->
+          if previous = Map.get(roots, root),
+            do:
+              raise(
+                ArgumentError,
+                "workspace projects #{inspect(previous)} and #{inspect(id)} alias the same directory"
+              )
+
+          Map.put(roots, root, id)
+
+        {:unknown, _reason} ->
+          roots
+      end
+    end)
+  end
+
+  defp initial_snapshots(selected, active, opts) do
+    parallelism = planning_parallelism(opts)
+
+    selected
+    |> Task.async_stream(fn {root, _id} -> {root, initial_file_snapshot(root, active, opts)} end,
+      max_concurrency: parallelism,
+      ordered: true,
+      timeout: :infinity
+    )
+    |> Enum.reduce(%{}, fn
+      {:ok, {root, snapshot}}, acc -> Map.put(acc, root, snapshot)
+      {:exit, _reason}, acc -> acc
+    end)
+  end
+
+  defp initial_file_snapshot(root, active, opts) do
+    snapshot = Keyword.get(opts, :file_snapshot, &FileFingerprint.project/3)
+    snapshot.(root, ".", Keyword.put(opts, :declared_roots, Map.keys(active)))
+  end
+
+  defp inspection_capacity?(opts) do
+    case Keyword.fetch(opts, :planning_capacity) do
+      :error ->
+        true
+
+      {:ok, capacity} ->
+        memory = Map.get(capacity, :memory_mib)
+        ceiling = Map.get(capacity, :explicit_memory_mib)
+        physical = Map.get(capacity, :usable_physical_memory_mib)
+
+        is_integer(memory) and memory >= 384 and
+          (is_nil(ceiling) or ceiling >= 384) and (is_nil(physical) or physical >= 384) and
+          Map.get(capacity, :cpu_millicpus, 0) > 0
+    end
+  end
+
+  defp planning_parallelism(opts) do
+    detected = Keyword.get_lazy(opts, :planning_capacity, &Blitz.Resources.detect/0)
+    cpu_millicpus = Map.get(detected, :cpu_millicpus)
+
+    cpu =
+      if is_integer(cpu_millicpus) and cpu_millicpus > 0,
+        do: max(1, div(cpu_millicpus, 1000)),
+        else: 1
+
+    memory = Map.get(detected, :memory_mib)
+    memory_limit = if is_integer(memory), do: max(1, div(memory, 128)), else: 1
+    max(1, min(System.schedulers_online(), min(cpu, memory_limit)))
+  end
+
+  defp workspace_inputs(%{extra: extra} = context, _basic) when is_map(extra),
+    do: {extra, context}
+
+  defp workspace_inputs(context, basic) do
+    paths =
+      [
+        Path.join(context.workspace.root, "mix.exs")
+        | Keyword.get(context.opts, :workspace_invalidators, [])
+      ]
+      |> Enum.uniq()
+
+    root = Path.expand(context.workspace.root)
+    seed = Map.get(context.seeds, root) || if(basic.root == root, do: basic, else: %{})
+    extra = FileFingerprint.inputs(root, paths, Keyword.put(context.opts, :seed, seed))
+    {extra, %{context | extra: extra}}
+  end
+
+  defp prepare_basic(root, command, context) do
+    paths = MixInspector.known_paths(%{command | cd: root}, context.opts)
+    opts = configured_file_opts(context, root, paths) |> with_argument_inputs(command)
+
+    case Map.get(context.seeds, root) do
+      nil -> FileFingerprint.project(root, ".", opts)
+      seed -> FileFingerprint.refine(seed, opts)
+    end
+  end
+
+  defp with_argument_inputs(opts, command) do
+    inputs = MixInspector.argument_inputs(command)
+
+    Keyword.update(
+      opts,
+      :config_paths,
+      ["config/config.exs", ".formatter.exs", ".credo.exs"] ++ inputs,
+      &(&1 ++ inputs)
+    )
+  end
+
+  defp configured_file_opts(context, root, nil), do: file_opts(context, root)
+
+  defp configured_file_opts(context, root, paths) do
+    file_opts(context, root) ++
+      [
+        mixfile: paths["mix"] || "mix.exs",
+        lockfile: paths["lock"],
+        config_paths: [".formatter.exs", ".credo.exs" | paths["config"]],
+        source_paths: paths["source"],
+        test_paths: paths["test"],
+        docs_paths: paths["docs"],
+        format_patterns: Map.get(paths, "format_patterns", []),
+        credo_patterns: Map.get(paths, "credo_patterns", []),
+        explicit_paths:
+          Enum.reject(paths["source"] ++ paths["test"] ++ paths["docs"], &within?(&1, root)) ++
+            Map.get(paths, "docs_inputs", []),
+        excluded_paths: paths["outputs"]
+      ]
+  end
+
+  defp file_opts(context, _root) do
+    Keyword.take(context.opts, [:store_dir, :counters, :git_options, :observation_cache]) ++
+      [declared_roots: Map.keys(context.active)]
+  end
+
+  defp inspection_command(command, opts) do
+    case Keyword.get(opts, :inspection_command) do
+      nil -> command
+      %Command{} = inspection -> %{inspection | cd: command.cd, env: command.env}
+      map when is_map(map) -> Map.get(map, command.id, command)
+    end
+  end
+
+  defp context_hash(command, opts),
+    do:
+      Hash.hash(
+        "dependency-context",
+        {command.command, command.args, Keyword.get(opts, :project_argv, command.args),
+         Map.new(command.env), MixInspector.acquisition_restriction(command.args),
+         Keyword.get(opts, :resolution_lockfile)}
+      )
+
+  defp within?(path, root), do: path == root or String.starts_with?(path, root <> "/")
+  defp active_id(root, active), do: Map.get(active, Path.expand(root), Path.expand(root))
+  defp closure_reasons({:ok, _digest}), do: []
+  defp closure_reasons({:unknown, reasons}) when is_list(reasons), do: reasons
+  defp closure_reasons({:unknown, reason}), do: [reason]
+  defp known_value({:ok, value}), do: value
+  defp known_value({:unknown, _reason}), do: nil
+
+  defp scope(%{inspection: nil}), do: nil
+
+  defp scope(node) do
+    inspection = node.inspection
+    {:ok, restriction} = MixInspector.acquisition_restriction(node.command.args)
+
+    %{
+      root: node.root,
+      env: inspection["context"]["env"],
+      target: inspection["context"]["target"],
+      deps_path: inspection["paths"]["deps"],
+      lockfile: inspection["paths"]["lock"],
+      only: restriction.only,
+      acquisition?: restriction.acquisition?,
+      declarations_hash: Hash.hash("acquisition-declarations", inspection["declarations"])
+    }
+  end
+
+  defp materialization_reasons(%{
+         "materialization" => %{"status" => "unknown", "reason" => reason}
+       }), do: [{:dependency_resolution, reason}]
+
+  defp materialization_reasons(_inspection), do: []
+
+  defp applicable_declaration?(declaration, inspection, command) do
+    {:ok, restriction} = MixInspector.acquisition_restriction(command.args)
+    env = if restriction.acquisition?, do: restriction.only, else: inspection["context"]["env"]
+    target = inspection["context"]["target"]
+
+    (is_nil(env) or is_nil(declaration["only"]) or env in declaration["only"]) and
+      (is_nil(declaration["targets"]) or target in declaration["targets"])
+  end
+
+  defp same_materialization_context(_state, nil), do: :ok
+
+  defp same_materialization_context(%{acquisition_scope: scope}, command) when is_map(scope) do
+    env = Map.new(command.env)
+    restriction = MixInspector.acquisition_restriction(command.args)
+
+    cond do
+      match?({:unknown, _}, restriction) ->
+        restriction
+
+      elem(restriction, 1).acquisition? != Map.get(scope, :acquisition?, false) ->
+        {:unknown, :changed_acquisition_kind}
+
+      match?({:ok, %{acquisition?: true}}, restriction) and
+          elem(restriction, 1).only != scope.only ->
+        {:unknown, :changed_acquisition_restriction}
+
+      FileFingerprint.canonical_root(command.cd || File.cwd!()) != {:ok, scope.root} ->
+        {:unknown, :changed_acquisition_cwd}
+
+      env["MIX_ENV"] && env["MIX_ENV"] != scope.env ->
+        {:unknown, :changed_acquisition_environment}
+
+      env["MIX_TARGET"] && env["MIX_TARGET"] != scope.target ->
+        {:unknown, :changed_acquisition_target}
+
+      env["MIX_DEPS_PATH"] && Path.expand(env["MIX_DEPS_PATH"], scope.root) != scope.deps_path ->
+        {:unknown, :changed_acquisition_path}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp same_materialization_context(_state, _command), do: {:unknown, :unknown_acquisition_scope}
+
+  defp check_required(%{"kind" => "remote", "locked" => false, "app" => app}),
+    do: {:missing, {:missing_lock, app}}
+
+  defp check_required(%{"path" => path, "app" => app}) do
+    case File.stat(path) do
+      {:ok, %{type: :directory}} -> :ok
+      {:error, :enoent} -> {:missing, {:missing_dependency, app, path}}
+      {:ok, _stat} -> {:missing, {:dependency_not_directory, app, path}}
+      {:error, reason} -> {:unknown, {:dependency_stat, app, reason}}
+    end
+  end
+
+  defp inspection_changed?(before, after_snapshot) do
+    Enum.any?(after_snapshot.entries, fn {path, entry} ->
+      case Map.fetch(before.entries, path) do
+        {:ok, previous} ->
+          Map.drop(previous, [:identity, :target_identity]) !=
+            Map.drop(entry, [:identity, :target_identity])
+
+        :error ->
+          MapSet.member?(after_snapshot.discovered_paths, path) and entry.status == :present
+      end
+    end)
+  end
+
+  defp with_observation_cache(opts, fun) do
+    case Keyword.get(opts, :observation_cache) do
+      nil ->
+        table = :ets.new(:blitz_observation_cache, [:set, :public])
+
+        try do
+          fun.(Keyword.put(opts, :observation_cache, table))
+        after
+          :ets.delete(table)
         end
 
-      lock_entry ->
-        %{kind: "lock", app: Atom.to_string(app), lock: inspect(lock_entry)}
-
-      true ->
-        %{kind: "unlocked", app: Atom.to_string(app)}
+      _table ->
+        fun.(opts)
     end
   end
 
-  defp resolved_path(path, root, project_root, active_project_paths, basic_project_states) do
-    expanded = Path.expand(to_string(path), project_root)
-    relative = Path.relative_to(expanded, root)
+  defp unknown_node(root, id, reason) do
+    basic = %{
+      root: root,
+      project_path: id,
+      status: :unknown,
+      reason: reason,
+      unknown_reasons: [reason],
+      entries: %{},
+      discovered_paths: MapSet.new(),
+      counters: %{},
+      files_hash: nil,
+      source_hash: nil,
+      test_hash: nil,
+      docs_hash: nil,
+      format_hash: nil,
+      credo_hash: nil,
+      config_hash: nil,
+      other_hash: nil,
+      extra_hash: nil,
+      mix_exs_hash: nil,
+      mix_lock_hash: nil
+    }
 
-    if relative in active_project_paths do
-      state = Map.fetch!(basic_project_states, relative)
-
-      %{
-        kind: "local_project",
-        project_path: relative,
-        source_hash: state.source_hash,
-        mix_exs_hash: state.mix_exs_hash
-      }
-    else
-      %{
-        kind: "path",
-        path: expanded,
-        mix_exs_hash: single_file_hash(expanded, "mix.exs"),
-        source_hash: FileFingerprint.path_tree(expanded)
-      }
-    end
+    %{
+      root: root,
+      id: id,
+      basic: basic,
+      inspection: nil,
+      extra_hash: nil,
+      command: nil,
+      edges: [],
+      reasons: [reason],
+      stability_reasons: [reason],
+      context_hash: nil
+    }
   end
-
-  defp deps_get_entries(deps) do
-    Enum.map(deps, fn %{app: app, declared: declared, resolved: resolved} ->
-      %{
-        app: app,
-        declared: declared,
-        resolved: deps_get_resolved_source(resolved)
-      }
-    end)
-  end
-
-  defp deps_get_resolved_source(%{
-         kind: "local_project",
-         project_path: project_path,
-         mix_exs_hash: mix_exs_hash
-       }) do
-    %{kind: "local_project", project_path: project_path, mix_exs_hash: mix_exs_hash}
-  end
-
-  defp deps_get_resolved_source(%{kind: "path", path: path, mix_exs_hash: mix_exs_hash}) do
-    %{kind: "path", path: path, mix_exs_hash: mix_exs_hash}
-  end
-
-  defp deps_get_resolved_source(%{
-         kind: "git",
-         app: app,
-         unsafe_unlocked?: true,
-         unsafe_nonce: unsafe_nonce
-       }) do
-    %{kind: "git", app: app, unsafe_unlocked?: true, unsafe_nonce: unsafe_nonce}
-  end
-
-  defp deps_get_resolved_source(%{kind: kind, app: app})
-       when kind in ["git", "lock", "unlocked"] do
-    %{kind: kind, app: app}
-  end
-
-  defp single_file_hash(root, file) do
-    path = Path.join(root, file)
-
-    entry =
-      case File.read(path) do
-        {:ok, contents} -> %{path: file, status: "present", hash: Hash.hash("file", contents)}
-        {:error, :enoent} -> %{path: file, status: "missing"}
-        {:error, reason} -> %{path: file, status: "error", reason: inspect(reason)}
-      end
-
-    Hash.hash("files:" <> file, [entry])
-  end
-
-  defp local_dependencies(deps) do
-    deps
-    |> Enum.flat_map(fn
-      %{resolved: %{kind: "local_project", project_path: project_path}} -> [project_path]
-      _other -> []
-    end)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
-
-  defp declared_deps(project_root) do
-    if same_path?(project_root, File.cwd!()) do
-      Mix.Project.config()
-      |> Keyword.get(:deps, [])
-    else
-      app = :"blitz_state_#{:erlang.unique_integer([:positive])}"
-      previous_options = Code.compiler_options()
-      Code.compiler_options(ignore_module_conflict: true)
-
-      try do
-        Mix.Project.in_project(app, project_root, fn _module ->
-          Mix.Project.config()
-          |> Keyword.get(:deps, [])
-        end)
-      after
-        Code.compiler_options(previous_options)
-      end
-    end
-  rescue
-    _error -> []
-  catch
-    _kind, _reason -> []
-  end
-
-  defp same_path?(left, right), do: Path.expand(left) == Path.expand(right)
-
-  defp read_lock(project_root) do
-    path = Path.join(project_root, "mix.lock")
-
-    if File.exists?(path) do
-      case path |> File.read!() |> normalize_lock_source() |> Code.eval_string([], file: path) do
-        {lock, _binding} when is_map(lock) -> lock
-        _other -> %{}
-      end
-    else
-      %{}
-    end
-  rescue
-    _error -> %{}
-  catch
-    _kind, _reason -> %{}
-  end
-
-  defp normalize_lock_source(contents) do
-    Regex.replace(~r/"([A-Za-z_][A-Za-z0-9_]*)":/, contents, "\\1:")
-  end
-
-  defp project_root(root, "."), do: root
-
-  defp project_root(root, project_path) do
-    if Path.type(project_path) == :absolute, do: project_path, else: Path.join(root, project_path)
-  end
-
-  defp git_ref(opts) do
-    [:ref, :branch, :tag]
-    |> Enum.find_value(&Keyword.get(opts, &1))
-    |> optional_to_string()
-  end
-
-  defp optional_string(opts, key), do: opts |> Keyword.get(key) |> optional_to_string()
-  defp optional_to_string(nil), do: nil
-  defp optional_to_string(value), do: to_string(value)
-  defp unsafe_nonce, do: System.unique_integer([:positive, :monotonic])
 end

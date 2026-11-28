@@ -1,39 +1,136 @@
 defmodule Blitz.Runner do
   @moduledoc false
 
-  alias Blitz.{Command, Error, OutputBuffer, Resources, Result}
+  alias Blitz.{
+    Admission,
+    Command,
+    ElasticCPU,
+    Error,
+    MemoryWait,
+    OutputBuffer,
+    ProcessExecution,
+    Resources,
+    Result
+  }
 
-  @memory_retry_ms 5_000
+  @worker_key {__MODULE__, :workers}
+  @registry_key {__MODULE__, :worker_registry}
+  @guard_key {__MODULE__, :guards}
+  @probe_memory 384
 
   @spec run([Blitz.stage()], [Blitz.option()]) ::
           {:ok, [[Result.t()]]} | {:error, Error.t(), [[Result.t()]]}
   def run(stages, opts) do
-    options = options!(opts)
-    items = items!(stages)
-    budget = Resources.detect(options.budget)
-    owner = self()
-
-    if options.announce? do
-      IO.puts(
-        "Blitz: #{budget.cpu} CPUs, #{budget.memory_mib || "unknown"} MiB available, " <>
-          "#{length(items)} commands; admission=advisory"
-      )
+    case run_with_adapter(stages, opts, nil, %{}) do
+      {:ok, grouped, _outcomes} -> {:ok, grouped}
+      {:error, error, grouped, _outcomes} -> {:error, error, grouped}
     end
+  end
 
-    results =
-      Task.async(fn -> schedule(items, budget, options, owner) end) |> Task.await(:infinity)
+  # Only internal callers can inject providers, clocks, sinks and evidence work.
+  # Public Blitz.run options always pass through the same strict validator.
+  @doc false
+  def run_with_adapter(stages, opts, adapter, context, internal \\ []) do
+    options = validate_options!(opts) |> Map.new()
+    items = items!(stages, adapter, context)
+
+    if items == [] do
+      {:ok, Enum.map(stages, fn _stage -> [] end), %{}}
+    else
+      run_items(stages, items, options, adapter, context, internal)
+    end
+  end
+
+  defp run_items(stages, items, options, adapter, context, internal) do
+    internal =
+      Keyword.validate!(internal,
+        provider: Resources,
+        clock: fn -> System.monotonic_time(:millisecond) end,
+        event_sink: nil,
+        memory_policy: :dynamic,
+        executor: &ProcessExecution.run/2
+      )
+
+    internal = Map.new(internal)
+
+    unless internal.memory_policy in [:dynamic, :strict],
+      do: raise(ArgumentError, "invalid internal memory policy")
+
+    group =
+      if items != [] and internal.executor == (&ProcessExecution.run/2),
+        do: ProcessExecution.group_tools()
+
+    if items != [] and options.timeout != :infinity and is_nil(group) and
+         internal.executor == (&ProcessExecution.run/2),
+       do:
+         raise(ArgumentError, "finite timeout requires GNU timeout and kill (gtimeout on macOS)")
+
+    options = Map.put(options, :group, group)
+    budget = provider_call(internal.provider, :detect, [options.budget])
+    owner = self()
+    token = make_ref()
+    registry = :ets.new(:blitz_worker_registry, [:set, :public])
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        reply =
+          try do
+            {:returned,
+             schedule(items, budget, options, internal, adapter, context, owner, registry)}
+          catch
+            kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+          end
+
+        send(owner, {token, reply})
+      end)
+
+    {results, outcomes} =
+      try do
+        receive do
+          {^token, {:returned, value}} ->
+            await_scheduler_down(ref, pid)
+            value
+
+          {^token, {:raised, kind, reason, stack}} ->
+            await_scheduler_down(ref, pid)
+            :erlang.raise(kind, reason, stack)
+
+          {:DOWN, ^ref, :process, ^pid, reason} ->
+            exit({:scheduler_crash, reason})
+        end
+      after
+        if Process.alive?(pid) do
+          send(pid, {:cancel, owner})
+          await_scheduler_down(ref, pid)
+        end
+
+        cancel_registered_workers(registry)
+        :ets.delete(registry)
+      end
 
     grouped =
       Enum.map(Enum.with_index(stages), fn {_stage, stage_index} ->
         for item <- items, item.stage == stage_index, result = results[item.index], do: result
       end)
 
-    if Enum.any?(List.flatten(grouped), &Result.failed?/1),
-      do: {:error, Error.new(List.flatten(grouped)), grouped},
-      else: {:ok, grouped}
+    flat = List.flatten(grouped)
+
+    if Enum.any?(flat, &Result.failed?/1),
+      do: {:error, Error.new(flat), grouped, outcomes},
+      else: {:ok, grouped, outcomes}
   end
 
-  defp options!(opts) do
+  defp await_scheduler_down(ref, pid) do
+    receive do
+      {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+    end
+  end
+
+  @doc false
+  def validate_options!(opts) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "runner options must be a keyword list")
+
     opts =
       Keyword.validate!(opts,
         budget: [],
@@ -41,456 +138,1582 @@ defmodule Blitz.Runner do
         fail_fast?: false,
         announce?: true,
         emit_output?: true,
-        prefix_output?: true
+        prefix_output?: true,
+        memory_wait_timeout: 15_000,
+        diagnostics: :off,
+        elastic_cpu?: false
       )
 
+    Resources.validate_ceilings!(opts[:budget])
     timeout = opts[:timeout]
-    validate_timeout!(timeout)
 
-    Enum.each([:fail_fast?, :announce?, :emit_output?, :prefix_output?], fn key ->
+    unless timeout == :infinity or (is_integer(timeout) and timeout > 0),
+      do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
+
+    Enum.each([:fail_fast?, :announce?, :emit_output?, :prefix_output?, :elastic_cpu?], fn key ->
       unless is_boolean(opts[key]), do: raise(ArgumentError, "#{key} must be boolean")
     end)
 
-    group = group_tools()
+    unless is_integer(opts[:memory_wait_timeout]) and opts[:memory_wait_timeout] >= 0,
+      do: raise(ArgumentError, "memory_wait_timeout must be a non-negative integer")
 
-    if timeout != :infinity and is_nil(group),
-      do: raise(ArgumentError, "finite timeout requires GNU timeout and kill (gtimeout on macOS)")
+    unless opts[:diagnostics] in [:off, :summary, :trace],
+      do: raise(ArgumentError, "diagnostics must be :off, :summary or :trace")
 
-    Map.new(opts) |> Map.put(:group, group)
+    opts
   end
-
-  defp validate_timeout!(:infinity), do: :ok
-  defp validate_timeout!(timeout) when is_integer(timeout) and timeout > 0, do: :ok
-
-  defp validate_timeout!(_),
-    do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
 
   @doc false
-  def group_tools_available?, do: not is_nil(group_tools())
+  def group_tools_available?, do: ProcessExecution.supported?()
 
-  defp group_tools do
-    group_tool =
-      if :os.type() == {:unix, :darwin},
-        do: System.find_executable("gtimeout"),
-        else: System.find_executable("timeout")
-
-    kill = System.find_executable("kill")
-
-    if group_tool && kill && match?({:unix, _}, :os.type()) && gnu_timeout?(group_tool),
-      do: {group_tool, kill}
-  end
-
-  defp gnu_timeout?(executable) do
-    match?(
-      {_, 0},
-      System.cmd(executable, ["--kill-after=1s", "0", "true"], stderr_to_stdout: true)
-    )
-  rescue
-    ErlangError -> false
-  end
-
-  defp items!(stages) do
+  defp items!(stages, adapter, context) when is_list(stages) do
     {items, _previous} =
       stages
       |> Enum.with_index()
-      |> Enum.flat_map(fn {%{commands: commands} = stage, number} ->
-        unless Map.keys(stage) -- [:commands, :task] == [],
-          do: raise(ArgumentError, "stage accepts only :commands and optional :task")
+      |> Enum.flat_map(fn
+        {%{commands: commands} = stage, number} when is_list(commands) ->
+          unless Map.keys(stage) -- [:commands, :task] == [],
+            do: raise(ArgumentError, "stage accepts only :commands and optional :task")
 
-        commands = Enum.map(commands, &Command.new/1)
-        ids = Enum.map(commands, & &1.id)
-        if ids != Enum.uniq(ids), do: raise(ArgumentError, "duplicate id in stage #{number}")
-        Enum.map(commands, &{number, &1})
+          commands = Enum.map(commands, &Command.new/1)
+          ids = Enum.map(commands, & &1.id)
+          if ids != Enum.uniq(ids), do: raise(ArgumentError, "duplicate id in stage #{number}")
+          Enum.map(commands, &{number, Map.get(stage, :task), &1})
+
+        _ ->
+          raise(ArgumentError, "expected stage with a commands list")
       end)
       |> Enum.with_index()
-      |> Enum.map_reduce(%{}, fn {{stage, command}, index}, previous ->
-        {%{stage: stage, index: index, command: command, predecessor: previous[command.id]},
-         Map.put(previous, command.id, index)}
+      |> Enum.map_reduce(%{}, fn {{stage, task, command}, index}, previous ->
+        {%{
+           stage: stage,
+           task: task,
+           index: index,
+           command: command,
+           predecessor: previous[command.id]
+         }, Map.put(previous, command.id, index)}
       end)
 
-    items
+    scopes =
+      Map.new(items, fn item ->
+        scope =
+          if adapter && function_exported?(adapter, :conflict, 2),
+            do: adapter.conflict(item, context),
+            else: %{reads: [], writes: []}
+
+        {item.index, scope}
+      end)
+
+    Enum.map(items, fn item ->
+      dependencies =
+        for before <- items,
+            before.index < item.index,
+            conflicting?(scopes[before.index], scopes[item.index]),
+            do: before.index
+
+      item |> Map.put(:conflicts, dependencies) |> Map.put(:scope, scopes[item.index])
+    end)
   end
 
-  defp schedule(items, budget, options, owner) do
+  defp items!(_stages, _adapter, _context), do: raise(ArgumentError, "expected a list of stages")
+
+  defp conflicting?(a, b) do
+    a_writes = Map.get(a, :writes, [])
+    b_writes = Map.get(b, :writes, [])
+    a_reads = Map.get(a, :reads, [])
+    b_reads = Map.get(b, :reads, [])
+
+    intersects?(a_writes, b_reads) or intersects?(a_writes, b_writes) or
+      intersects?(b_writes, a_reads)
+  end
+
+  defp intersects?(%MapSet{} = values, other), do: intersects?(MapSet.to_list(values), other)
+  defp intersects?(other, %MapSet{} = values), do: intersects?(other, MapSet.to_list(values))
+  defp intersects?([], _other), do: false
+  defp intersects?(_other, []), do: false
+  defp intersects?(:all, _other), do: true
+  defp intersects?(_other, :all), do: true
+  defp intersects?(a, b), do: Enum.any?(a, fn left -> Enum.any?(b, &scope_overlap?(left, &1)) end)
+
+  defp scope_overlap?({:root, root}, {:file, file}), do: within?(file, root)
+  defp scope_overlap?({:file, file}, {:root, root}), do: within?(file, root)
+  defp scope_overlap?(left, right), do: left == right
+  defp within?(file, root), do: file == root or String.starts_with?(file, root <> "/")
+  defp writer?(scope), do: Map.get(scope, :writes, []) not in [[], MapSet.new()]
+
+  defp schedule(items, budget, options, internal, adapter, context, owner, registry) do
     Process.flag(:trap_exit, true)
     monitor = Process.monitor(owner)
-    tail_store = :ets.new(__MODULE__, [:set, :public])
-    started = now()
+    store = :ets.new(__MODULE__, [:set, :public])
+    Process.put(@worker_key, %{})
+    Process.put(@registry_key, registry)
+    Process.put(@guard_key, %{})
+    started = internal.clock.()
+    memory = Admission.new(budget, internal.memory_policy)
+
+    memory =
+      if Map.has_key?(budget, :initial_sample),
+        do: Admission.observe(memory, budget.initial_sample, 0, 0),
+        else: memory
 
     state = %{
       pending: Enum.sort_by(items, &{-&1.command.resources.priority, &1.index}),
+      items: Map.new(items, &{&1.index, &1}),
+      scopes: Map.new(items, &{&1.index, &1.scope}),
+      current_scopes: MapSet.new(),
+      deferred_preparation: MapSet.new(),
       running: %{},
+      cleanup_replies: %{},
+      prepared: %{},
+      finalizing: [],
       results: %{},
-      blocked: MapSet.new(),
-      free_cpu: budget.cpu,
+      outcomes: %{},
+      output_metric_items: MapSet.new(),
+      output_metric_data: %{},
+      success: MapSet.new(),
+      blocked_ids: MapSet.new(),
+      failed?: false,
+      weight: 0,
       reserved: 0,
+      ready_at: %{},
+      block_events: %{},
       budget: budget,
+      memory: memory,
+      memory_wait: MemoryWait.new(options.memory_wait_timeout),
+      elastic: ElasticCPU.new(),
+      elastic_needed?: false,
+      memory_blocked?: false,
       options: options,
-      tail_store: tail_store,
+      internal: internal,
+      adapter: adapter,
+      context: context,
+      tail_store: store,
+      owner: owner,
       monitor: monitor,
       started: started,
-      heartbeat: started,
-      memory_wait_at: nil,
-      total: length(items)
+      heartbeat_at: started + 10_000,
+      sample_cache: nil,
+      memory_sample_ref: nil,
+      sample_ready?: false,
+      last_psi_at: nil,
+      total: length(items),
+      stats: %{
+        admitted: 0,
+        skipped: 0,
+        degraded: 0,
+        recovered: 0,
+        elastic: 0,
+        max_weight: 0,
+        max_reserved: 0,
+        memory_probes: 0,
+        memory_probe_ms: 0,
+        pressure_probes: 0,
+        pressure_probe_ms: 0,
+        preparation_ms: 0,
+        verification_ms: 0,
+        output_chunks: 0,
+        output_bytes: 0,
+        output_lines: 0,
+        output_emit_us: 0,
+        output_io_us: 0,
+        reasons: %{}
+      }
     }
 
-    state |> admit() |> loop()
+    try do
+      if options.announce?,
+        do:
+          IO.puts(
+            "Blitz: #{budget.cpu_millicpus} mCPU, " <>
+              "#{budget.memory_mib || "unknown"} MiB available, #{length(items)} commands; admission=advisory"
+          )
+
+      state =
+        event(state, :run_started, %{
+          nominal_mcpu: budget.cpu_millicpus,
+          detected_mcpu: budget.detected_cpu_millicpus,
+          explicit_cpu_mcpu: budget.explicit_cpu_millicpus,
+          explicit_memory_mib: budget.explicit_memory_mib,
+          physical_memory_mib: budget.physical_memory_mib,
+          usable_physical_memory_mib: budget.usable_physical_memory_mib,
+          scope: Map.get(budget, :scope),
+          sources: Map.get(budget, :cpu_sources),
+          headroom_status: Map.get(budget, :telemetry_status),
+          total: length(items),
+          scheduler: self()
+        })
+
+      state = loop(state)
+
+      state =
+        event(
+          state,
+          :run_finished,
+          Map.merge(state.stats, %{
+            elapsed_ms: now(state) - started,
+            actual_count: map_size(state.results),
+            skipped: state.stats.skipped,
+            memory_wait_ms: MemoryWait.charge(state.memory_wait, now(state)).used
+          })
+        )
+
+      {state.results, state.outcomes}
+    after
+      cancel_workers()
+      await_guards()
+      Process.demonitor(monitor, [:flush])
+      :ets.delete(store)
+      Process.delete(@worker_key)
+      Process.delete(@registry_key)
+      Process.delete(@guard_key)
+    end
   end
 
   defp loop(state) do
-    state = heartbeat(state)
+    state = state |> poll() |> prune() |> mark_ready() |> heartbeat()
 
     cond do
-      map_size(state.running) > 0 ->
-        await(state)
-
-      state.pending == [] ->
-        state.results
+      state.pending == [] and map_size(state.running) == 0 and state.finalizing == [] ->
+        state
 
       true ->
-        # No running command can free capacity. Report a real admission failure
-        # rather than silently waiting forever or exceeding the detected budget.
-        [item | _] = Enum.filter(state.pending, &ready?(&1, state))
+        state = state |> admission_pass() |> prune() |> mark_ready()
 
-        reason =
-          admission_failure_reason(item.command.resources.memory_mib, state.budget.memory_mib)
-
-        result = Result.startup_error(item.command, 0, [], reason)
-        announce_completion(result, state.options)
-        state |> complete(item, result) |> admit() |> loop()
+        cond do
+          state.pending == [] and map_size(state.running) == 0 and state.finalizing == [] -> state
+          state.finalizing != [] and map_size(state.running) == 0 -> loop(state)
+          impossible?(state) -> state |> impossible_failure() |> loop()
+          true -> state |> await() |> loop()
+        end
     end
   end
 
-  defp admission_failure_reason(demand_mib, budget_mib)
-       when is_integer(budget_mib) and demand_mib > budget_mib do
-    "declared memory demand (#{demand_mib} MiB) exceeds budget (#{budget_mib} MiB)"
-  end
+  defp admission_pass(state) do
+    state = %{state | memory_blocked?: false, elastic_needed?: false}
+    needs_sample? = needs_memory_sample?(state)
+    state = if needs_sample?, do: sample_memory(state), else: state
 
-  defp admission_failure_reason(_demand_mib, _budget_mib) do
-    "insufficient available memory for declared demand"
-  end
-
-  defp admit(%{pending: []} = state), do: %{state | memory_wait_at: nil}
-
-  defp admit(state) do
-    pending = Enum.reject(state.pending, &MapSet.member?(state.blocked, &1.command.id))
-
-    pending =
-      if state.options.fail_fast? and MapSet.size(state.blocked) > 0, do: [], else: pending
-
-    admit_ready(%{state | pending: pending, memory_wait_at: nil})
-  end
-
-  defp admit_ready(%{pending: []} = state), do: state
-  defp admit_ready(%{free_cpu: 0} = state), do: state
-
-  defp admit_ready(state) do
-    headroom = Resources.headroom(state.budget)
-
-    available =
-      if state.budget.memory_mib,
-        do:
-          min(
-            max(state.budget.memory_mib - state.reserved, 0),
-            headroom || state.budget.memory_mib
-          ),
-        else: nil
-
-    {state, kept, _available, memory_blocked?} =
-      Enum.reduce(state.pending, {state, [], available, false}, &admit_item/2)
-
-    wait_at = if memory_blocked? and map_size(state.running) > 0, do: now(), else: nil
-    %{state | pending: Enum.reverse(kept), memory_wait_at: wait_at}
-  end
-
-  defp admit_item(item, {state, kept, memory, memory_blocked?}) do
-    demand = item.command.resources
-    cpu = min(demand.cpu, state.budget.cpu)
-    ready_now? = ready?(item, state)
-    cpu_ok? = cpu <= state.free_cpu
-
-    memory_ok? =
-      if is_nil(memory), do: map_size(state.running) == 0, else: demand.memory_mib <= memory
-
-    if ready_now? and cpu_ok? and memory_ok? do
-      {launch(state, item, cpu), kept, if(memory, do: memory - demand.memory_mib, else: nil),
-       memory_blocked?}
+    if state.memory_sample_ref do
+      state
     else
-      blocked_by_mem? = memory_blocked? or (ready_now? and cpu_ok? and not memory_ok?)
-      {state, [item | kept], memory, blocked_by_mem?}
+      state = maybe_internal(state, :finish)
+      state = admit_commands(state)
+      state = maybe_internal(state, :prepare)
+      state = maybe_elastic(state)
+      state = expire_memory_wait(state)
+
+      wait =
+        MemoryWait.update(
+          state.memory_wait,
+          now(state),
+          state.memory_blocked?,
+          map_size(state.running)
+        )
+
+      %{state | memory_wait: %{wait | since: nil}}
     end
   end
 
-  defp launch(state, item, cpu) do
-    options = state.options
-    store = state.tail_store
-    task = Task.async(fn -> execute(item.command, item.index, options, store) end)
-    memory = item.command.resources.memory_mib
-    job = %{item: item, cpu: cpu, memory: memory, started: now()}
+  defp needs_memory_sample?(state) do
+    free = Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
+    internal_ready? = state.finalizing != [] and free >= min(1000, state.budget.cpu_millicpus)
+
+    internal_ready? or
+      Enum.any?(state.pending, fn item ->
+        prepared = state.prepared[item.index]
+        command = if prepared, do: prepared.command, else: item.command
+
+        cpu =
+          if state.adapter && is_nil(prepared),
+            do: min(1000, state.budget.cpu_millicpus),
+            else: Admission.effective_cpu(command.resources.cpu, state.budget.cpu_millicpus)
+
+        eligible? =
+          if state.adapter && is_nil(prepared),
+            do: prepare_ready?(item, state),
+            else: ready?(item, state)
+
+        eligible? and
+          (cpu <= free or
+             (state.options.elastic_cpu? and is_nil(state.budget.explicit_cpu_millicpus) and
+                state.weight + cpu <= ElasticCPU.envelope(state.budget.cpu_millicpus)))
+      end)
+  end
+
+  defp mark_ready(state) do
+    at = now(state)
+
+    ready_at =
+      Enum.reduce(state.pending, state.ready_at, fn item, acc ->
+        eligible? =
+          if state.adapter && not Map.has_key?(state.prepared, item.index),
+            do: prepare_ready?(item, state),
+            else: ready?(item, state)
+
+        if eligible?, do: Map.put_new(acc, item.index, at), else: acc
+      end)
+
+    %{state | ready_at: ready_at}
+  end
+
+  defp ready?(item, state) do
+    (is_nil(item.predecessor) or MapSet.member?(state.success, item.predecessor)) and
+      Enum.all?(item.conflicts, &Map.has_key?(state.outcomes, &1)) and
+      earlier_scopes_known?(item, state)
+  end
+
+  defp earlier_scopes_known?(item, state) do
+    is_nil(state.adapter) or not writer?(state.scopes[item.index]) or
+      Enum.all?(state.items, fn {index, _prior} ->
+        index >= item.index or Map.has_key?(state.outcomes, index) or
+          MapSet.member?(state.current_scopes, index)
+      end)
+  end
+
+  # Inspection itself is a reader. It can establish that a conditional fetch is
+  # unnecessary while earlier readers are active. A real writer is prepared
+  # again after any earlier conflicting reader resolves, so pending revocation
+  # cannot be overtaken by that reader's subsequent pass publication.
+  defp prepare_ready?(item, state) do
+    predecessor? = is_nil(item.predecessor) or MapSet.member?(state.success, item.predecessor)
+
+    previous_writers? =
+      Enum.all?(state.items, fn {index, _prior} ->
+        scope = state.scopes[index]
+
+        index >= item.index or Map.has_key?(state.outcomes, index) or not writer?(scope) or
+          (MapSet.member?(state.current_scopes, index) and
+             not conflicting?(scope, state.scopes[item.index]))
+      end)
+
+    deferred? = MapSet.member?(state.deferred_preparation, item.index)
+    inspection_safe? = Map.get(state.scopes[item.index], :prepare_read_only?, true)
+
+    predecessor? and previous_writers? and (not deferred? or ready?(item, state)) and
+      (inspection_safe? or ready?(item, state))
+  end
+
+  defp prune(state) do
+    failed_preparations =
+      state.running
+      |> Enum.filter(fn {_ref, job} ->
+        job.kind == :prepare and Map.get(job, :failed?, false)
+      end)
+      |> MapSet.new(fn {_ref, job} -> job.item.index end)
+
+    {blocked, pending} =
+      Enum.split_with(state.pending, fn item ->
+        not MapSet.member?(failed_preparations, item.index) and
+          (MapSet.member?(state.blocked_ids, item.command.id) or
+             (state.failed? and state.options.fail_fast?))
+      end)
+
+    outcomes =
+      Enum.reduce(blocked, state.outcomes, fn item, acc ->
+        Map.put(acc, item.index, %{status: :blocked, result: nil, metadata: %{}})
+      end)
+
+    prepared = Enum.reduce(blocked, state.prepared, &Map.delete(&2, &1.index))
+    state = %{state | pending: pending, outcomes: outcomes, prepared: prepared}
+    indexes = MapSet.new(blocked, & &1.index)
+
+    Enum.reduce(state.running, state, fn {ref, job}, acc ->
+      if job.kind == :prepare and MapSet.member?(indexes, job.item.index),
+        do: cancel_preparation(acc, ref, job),
+        else: acc
+    end)
+  end
+
+  defp cancel_preparation(state, ref, job) do
+    Process.unlink(job.pid)
+    Process.exit(job.pid, :kill)
+    # Keep its reservation until DOWN and every owned process guardian's cleanup
+    # acknowledgement. A canceled inspector must not overlap the next worker.
+    replies =
+      if Map.has_key?(state.cleanup_replies, ref),
+        do: Map.put(state.cleanup_replies, ref, :canceled),
+        else: state.cleanup_replies
+
+    %{
+      state
+      | running: Map.put(state.running, ref, Map.put(job, :canceled?, true)),
+        cleanup_replies: replies
+    }
+  end
+
+  defp sample_memory(%{sample_ready?: true} = state), do: %{state | sample_ready?: false}
+  defp sample_memory(%{memory_sample_ref: ref} = state) when not is_nil(ref), do: state
+
+  defp sample_memory(state) do
+    time = now(state)
+    cached = state.sample_cache
+
+    use_cache? =
+      state.budget.platform == {:unix, :darwin} and not is_nil(cached) and
+        cached.status == :ok and time - cached.observed_at <= 250 and
+        map_size(state.running) > 0 and is_nil(state.memory_wait.next_at)
+
+    pressure? =
+      state.memory_wait.next_at != nil and
+        (is_nil(state.last_psi_at) or time - state.last_psi_at >= 1000)
+
+    started = now(state)
+
+    cond do
+      use_cache? ->
+        apply_memory_sample(state, cached, 0, false, pressure?, time)
+
+      state.budget.platform == {:unix, :darwin} ->
+        start_memory_sample(state, pressure?, time)
+
+      true ->
+        sample =
+          provider_call(state.internal.provider, :sample, [state.budget, [pressure?: pressure?]])
+
+        apply_memory_sample(state, sample, max(0, now(state) - started), true, pressure?, time)
+    end
+  end
+
+  defp start_memory_sample(state, pressure?, time) do
+    provider = state.internal.provider
+    budget = state.budget
+
+    task =
+      start_worker(fn -> provider_call(provider, :sample, [budget, [pressure?: pressure?]]) end)
+
+    job = %{
+      kind: :resource_sample,
+      cpu: 0,
+      memory: 0,
+      started: time,
+      pid: task.pid,
+      pressure?: pressure?
+    }
 
     %{
       state
       | running: Map.put(state.running, task.ref, job),
-        free_cpu: state.free_cpu - cpu,
-        reserved: state.reserved + memory
+        memory_sample_ref: task.ref,
+        memory_wait: %{state.memory_wait | since: nil, next_at: nil}
     }
   end
 
-  defp ready?(%{predecessor: nil}, _state), do: true
-  defp ready?(item, state), do: Map.has_key?(state.results, item.predecessor)
+  defp apply_memory_sample(state, sample, elapsed, probed?, pressure?, time) do
+    {state, sample} = rediscover_scope(state, sample)
+    memory = Admission.observe(state.memory, sample, state.reserved, map_size(state.running))
+    old = state.memory
 
-  defp await(state) do
-    receive do
-      {ref, result} when is_map_key(state.running, ref) ->
-        Process.demonitor(ref, [:flush])
-        state |> finish(ref, result) |> admit() |> loop()
+    state = %{
+      state
+      | memory: memory,
+        sample_cache: sample,
+        last_psi_at: if(pressure?, do: time, else: state.last_psi_at)
+    }
 
-      {:DOWN, ref, :process, _pid, reason} when is_map_key(state.running, ref) ->
-        job = Map.fetch!(state.running, ref)
+    state =
+      if probed?,
+        do: update_stats(state, %{memory_probes: 1, memory_probe_ms: elapsed}),
+        else: state
 
-        result =
-          Result.worker_crash(
-            job.item.command,
-            now() - job.started,
-            OutputBuffer.tail_from_store(state.tail_store, job.item.index),
-            Exception.format_banner(:exit, reason)
-          )
+    state =
+      if old.headroom != memory.headroom,
+        do: event(state, :headroom_changed, memory_fields(state)),
+        else: state
 
-        announce_completion(result, state.options)
-        state |> finish(ref, result) |> admit() |> loop()
+    state =
+      cond do
+        memory.degraded? and not old.degraded? ->
+          state
+          |> update_stats(%{degraded: 1})
+          |> event(:degraded, %{reason: Map.get(sample, :reason)})
 
-      {:DOWN, ref, :process, _pid, _reason} when ref == state.monitor ->
-        exit(:shutdown)
+        old.degraded? and not memory.degraded? ->
+          state |> update_stats(%{recovered: 1}) |> event(:recovered, memory_fields(state))
 
-      {:EXIT, _pid, _reason} ->
-        await(state)
-    after
-      1_000 ->
-        state |> maybe_retry_memory_admission() |> loop()
+        true ->
+          state
+      end
+
+    if old.degraded? and not memory.degraded?,
+      do: %{state | memory_wait: MemoryWait.recovered(state.memory_wait, time)},
+      else: state
+  end
+
+  defp rediscover_scope(state, %{reason: :resource_scope_changed}) do
+    budget = provider_call(state.internal.provider, :detect, [state.options.budget])
+    sample = provider_call(state.internal.provider, :sample, [budget, []])
+    {%{state | budget: budget, elastic: ElasticCPU.new()}, sample}
+  end
+
+  defp rediscover_scope(state, %{status: :ok} = sample) do
+    budget =
+      Enum.reduce([:physical_memory_mib, :usable_physical_memory_mib], state.budget, fn key,
+                                                                                        acc ->
+        if Map.has_key?(sample, key), do: Map.put(acc, key, sample[key]), else: acc
+      end)
+
+    {%{state | budget: budget}, sample}
+  end
+
+  defp rediscover_scope(state, sample), do: {state, sample}
+
+  defp admit_commands(state) do
+    Enum.reduce(state.pending, state, fn item, acc ->
+      cond do
+        not Enum.any?(acc.pending, &(&1.index == item.index)) ->
+          acc
+
+        not ready?(item, acc) ->
+          block(acc, item, dependency_reason(item, acc))
+
+        acc.failed? and acc.options.fail_fast? ->
+          prune(acc)
+
+        is_nil(acc.adapter) ->
+          consider_command(acc, item, %{command: item.command, metadata: %{}, waited?: false})
+
+        prepared = acc.prepared[item.index] ->
+          consider_command(acc, item, prepared)
+
+        true ->
+          acc
+      end
+    end)
+  end
+
+  defp consider_command(state, item, prepared) do
+    command = prepared.command
+    demand = command.resources.memory_mib
+    cpu = Admission.effective_cpu(command.resources.cpu, state.budget.cpu_millicpus)
+    cpu_ok? = cpu <= Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
+
+    memory_ok? =
+      Admission.fits?(demand, state.memory, state.budget, state.reserved, map_size(state.running))
+
+    cond do
+      not is_nil(state.adapter) and prepared.waited? and memory_ok? ->
+        %{state | prepared: Map.delete(state.prepared, item.index)}
+
+      true ->
+        case Admission.feasibility(demand, state.budget, state.memory) do
+          {:error, reason, message} ->
+            admission_failure(state, item, prepared, reason, message)
+
+          :ok when cpu_ok? and memory_ok? ->
+            launch_command(state, item, prepared, cpu, :nominal)
+
+          :ok ->
+            reason = if cpu_ok?, do: memory_reason(state), else: :cpu
+            state = block(state, item, reason)
+
+            state =
+              if cpu_ok? and not memory_ok?, do: %{state | memory_blocked?: true}, else: state
+
+            state =
+              if not is_nil(state.adapter) and cpu_ok? and not memory_ok?,
+                do: %{
+                  state
+                  | prepared: Map.put(state.prepared, item.index, %{prepared | waited?: true})
+                },
+                else: state
+
+            state
+        end
     end
   end
 
-  defp maybe_retry_memory_admission(%{memory_wait_at: nil} = state), do: state
+  defp maybe_internal(%{adapter: nil} = state, _kind), do: state
 
-  defp maybe_retry_memory_admission(%{memory_wait_at: wait_at} = state) do
-    if now() - wait_at >= @memory_retry_ms, do: admit(state), else: state
+  defp maybe_internal(state, kind) do
+    busy? = Enum.any?(state.running, fn {_ref, job} -> job.kind != :command end)
+
+    cond do
+      busy? ->
+        state
+
+      kind == :finish and state.finalizing != [] ->
+        [entry | _] =
+          Enum.sort_by(state.finalizing, &{not Result.failed?(&1.result), &1.item.index})
+
+        launch_internal_if_fit(state, :finish, entry)
+
+      kind == :prepare and state.finalizing == [] and
+          not (state.failed? and state.options.fail_fast?) ->
+        item =
+          Enum.find(
+            state.pending,
+            &(prepare_ready?(&1, state) and not Map.has_key?(state.prepared, &1.index))
+          )
+
+        if item, do: launch_internal_if_fit(state, :prepare, %{item: item}), else: state
+
+      true ->
+        state
+    end
   end
 
-  defp finish(state, ref, result) do
+  defp launch_internal_if_fit(state, kind, entry) do
+    cpu = min(1000, state.budget.cpu_millicpus)
+    cpu_ok? = cpu <= Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
+    known? = is_integer(state.memory.headroom) and not state.memory.degraded?
+
+    memory_ok? =
+      known? and
+        Admission.fits?(
+          @probe_memory,
+          state.memory,
+          state.budget,
+          state.reserved,
+          map_size(state.running)
+        )
+
+    fallback? = map_size(state.running) == 0 and not memory_ok?
+
+    cond do
+      cpu_ok? and (memory_ok? or fallback?) ->
+        launch_internal(
+          state,
+          kind,
+          entry,
+          cpu,
+          if(fallback?, do: 0, else: @probe_memory),
+          not fallback?
+        )
+
+      cpu_ok? ->
+        %{block(state, entry.item, memory_reason(state)) | memory_blocked?: true}
+
+      true ->
+        block(state, entry.item, :cpu)
+    end
+  end
+
+  defp launch_internal(state, kind, entry, cpu, memory, inspection?) do
+    context = Map.put(state.context, :inspection_available?, inspection?)
+    adapter = state.adapter
+
+    task =
+      start_worker(fn ->
+        case kind do
+          :prepare -> adapter.prepare(entry.item, context)
+          :finish -> adapter.finish(entry.item, entry.result, entry.metadata, context)
+        end
+      end)
+
+    job = %{
+      kind: kind,
+      item: entry.item,
+      entry: entry,
+      cpu: cpu,
+      memory: memory,
+      started: now(state),
+      pid: task.pid
+    }
+
+    state = reserve(state, task.ref, job)
+
+    state =
+      if kind == :finish,
+        do: %{
+          state
+          | finalizing:
+              Enum.reject(
+                state.finalizing,
+                &(&1.item.index == entry.item.index)
+              )
+        },
+        else: state
+
+    event(state, :admitted, %{
+      item: entry.item.index,
+      stage: entry.item.stage,
+      id: entry.item.command.id,
+      kind: kind,
+      mode: :nominal,
+      cpu_millicpus: cpu,
+      memory_mib: memory,
+      inspection_available?: inspection?,
+      memory_mode: memory_mode(state),
+      weight: state.weight,
+      reserved: state.reserved
+    })
+  end
+
+  defp launch_command(state, item, prepared, cpu, mode) do
+    command = prepared.command
+
+    options =
+      state.options
+      |> Map.put(:tail_store, state.tail_store)
+      |> Map.put(:tail_store_key, item.index)
+      |> Map.put(:output_event_sink, self())
+
+    executor = state.internal.executor
+    task = start_worker(fn -> executor.(command, options) end)
+    queue_wait = max(0, now(state) - Map.get(state.ready_at, item.index, now(state)))
+
+    job = %{
+      kind: :command,
+      item: %{item | command: command},
+      metadata: prepared.metadata,
+      cpu: cpu,
+      memory: command.resources.memory_mib,
+      started: now(state),
+      pid: task.pid,
+      queue_wait_ms: queue_wait
+    }
+
+    state = state |> remove_pending(item) |> reserve(task.ref, job)
+    state = state |> update_stats(%{admitted: 1, elastic: if(mode == :elastic, do: 1, else: 0)})
+
+    state = %{
+      state
+      | elastic: ElasticCPU.launched(state.elastic, now(state)),
+        memory_wait: MemoryWait.recovered(state.memory_wait, now(state))
+    }
+
+    event(state, :admitted, %{
+      item: item.index,
+      stage: item.stage,
+      id: command.id,
+      kind: :command,
+      mode: mode,
+      cpu_millicpus: cpu,
+      memory_mib: job.memory,
+      queue_wait_ms: queue_wait,
+      weight: state.weight,
+      reserved: state.reserved,
+      memory_mode: memory_mode(state)
+    })
+  end
+
+  defp reserve(state, ref, job) do
+    state = %{
+      state
+      | running: Map.put(state.running, ref, job),
+        weight: state.weight + job.cpu,
+        reserved: state.reserved + job.memory,
+        memory: Admission.debit(state.memory, job.memory),
+        elastic: ElasticCPU.launched(state.elastic, now(state)),
+        memory_wait: MemoryWait.recovered(state.memory_wait, now(state))
+    }
+
+    stats = %{
+      state.stats
+      | max_weight: max(state.stats.max_weight, state.weight),
+        max_reserved: max(state.stats.max_reserved, state.reserved)
+    }
+
+    %{state | stats: stats}
+  end
+
+  defp maybe_elastic(state) do
+    allowed? =
+      state.options.elastic_cpu? and is_nil(state.budget.explicit_cpu_millicpus) and
+        state.budget.platform == {:unix, :linux} and map_size(state.running) > 0 and
+        not state.memory.degraded? and
+        is_integer(state.memory.headroom)
+
+    candidate = if allowed?, do: elastic_candidate(state)
+
+    cond do
+      is_nil(candidate) ->
+        %{state | elastic: ElasticCPU.suspend(state.elastic)}
+
+      true ->
+        state = %{state | elastic_needed?: true}
+
+        state =
+          if ElasticCPU.due?(state.elastic, now(state)), do: sample_elastic(state), else: state
+
+        {item, prepared, cpu} = candidate
+
+        if ElasticCPU.eligible?(
+             state.elastic,
+             state.budget,
+             state.weight,
+             cpu,
+             now(state),
+             true,
+             state.memory.adverse?,
+             command_count(state)
+           ) do
+          launch_command(state, item, prepared, cpu, :elastic)
+        else
+          state
+        end
+    end
+  end
+
+  defp elastic_candidate(state) do
+    Enum.find_value(state.pending, fn item ->
+      prepared =
+        if state.adapter,
+          do: state.prepared[item.index],
+          else: %{command: item.command, metadata: %{}, waited?: false}
+
+      if not is_nil(prepared) and not prepared.waited? and ready?(item, state) and
+           not (state.failed? and state.options.fail_fast?) do
+        demand = prepared.command.resources
+        cpu = Admission.effective_cpu(demand.cpu, state.budget.cpu_millicpus)
+
+        if cpu > Admission.free_cpu(state.budget.cpu_millicpus, state.weight) and
+             state.weight + cpu <= ElasticCPU.envelope(state.budget.cpu_millicpus) and
+             Admission.fits?(
+               demand.memory_mib,
+               state.memory,
+               state.budget,
+               state.reserved,
+               map_size(state.running)
+             ),
+           do: {item, prepared, cpu}
+      end
+    end)
+  end
+
+  defp sample_elastic(state) do
+    started = now(state)
+    sample = provider_call(state.internal.provider, :elastic_sample, [state.budget])
+    sample = if is_map(sample), do: sample, else: %{status: :unknown, reason: :malformed}
+    elastic = ElasticCPU.observe(state.elastic, sample, now(state))
+    memory = Admission.observe_pressure(state.memory, Map.get(sample, :memory_pressure))
+    old_policy = Admission.strict?(state.memory)
+
+    state = %{
+      state
+      | elastic: elastic,
+        memory: memory,
+        last_psi_at:
+          if(Map.get(sample, :status) == :ok and is_integer(sample[:observed_at]),
+            do: sample.observed_at,
+            else: state.last_psi_at
+          )
+    }
+
+    state =
+      if old_policy != Admission.strict?(memory),
+        do: event(state, :headroom_changed, memory_fields(state)),
+        else: state
+
+    state =
+      update_stats(state, %{pressure_probes: 1, pressure_probe_ms: max(0, now(state) - started)})
+
+    event(state, :elastic_confirmation, %{
+      confirmations: elastic.confirmations,
+      valid?: elastic.reason in [:baseline, :healthy, :pressure_or_busy],
+      reason: elastic.reason,
+      utilization: elastic.utilization
+    })
+  end
+
+  defp expire_memory_wait(state) do
+    if state.memory_blocked? and map_size(state.running) == 0 and
+         MemoryWait.exhausted?(state.memory_wait, now(state)) do
+      Enum.reduce(state.pending, state, fn item, acc ->
+        prepared =
+          if acc.adapter,
+            do: acc.prepared[item.index],
+            else: %{command: item.command, metadata: %{}, waited?: false}
+
+        if not is_nil(prepared) and ready?(item, acc) and
+             not (acc.failed? and acc.options.fail_fast?) and
+             not Admission.fits?(
+               prepared.command.resources.memory_mib,
+               acc.memory,
+               acc.budget,
+               acc.reserved,
+               map_size(acc.running)
+             ) do
+          reason =
+            if acc.memory.degraded?, do: :memory_telemetry_timeout, else: :memory_headroom_timeout
+
+          admission_failure(
+            acc,
+            item,
+            prepared,
+            reason,
+            "#{reason}: shared memory wait allowance (#{acc.options.memory_wait_timeout}ms) exhausted"
+          )
+        else
+          acc
+        end
+      end)
+    else
+      state
+    end
+  end
+
+  defp admission_failure(state, item, prepared, reason, message) do
+    wait = max(0, now(state) - Map.get(state.ready_at, item.index, now(state)))
+    result = Result.admission_error(prepared.command, reason, message, wait)
+    ProcessExecution.announce_completion(result, state.options)
+
+    state
+    |> remove_pending(item)
+    |> observed_result(%{item | command: prepared.command}, result, prepared.metadata)
+  end
+
+  defp remove_pending(state, item),
+    do: %{
+      state
+      | pending: Enum.reject(state.pending, &(&1.index == item.index)),
+        prepared: Map.delete(state.prepared, item.index)
+    }
+
+  defp observed_result(state, item, result, metadata) do
+    state =
+      if Result.failed?(result),
+        do: %{state | failed?: true, blocked_ids: MapSet.put(state.blocked_ids, item.command.id)},
+        else: state
+
+    state =
+      event(state, :completed, %{
+        item: item.index,
+        stage: item.stage,
+        id: result.id,
+        duration_ms: result.duration_ms,
+        queue_wait_ms: result.queue_wait_ms,
+        failure_kind: result.failure_kind,
+        admission_reason: result.admission_reason
+      })
+
+    if state.adapter do
+      %{
+        state
+        | finalizing: [%{item: item, result: result, metadata: metadata} | state.finalizing]
+      }
+    else
+      finalize(state, item, result, metadata)
+    end
+  end
+
+  defp finalize(state, item, result, metadata) do
+    failed? = Result.failed?(result)
+
+    %{
+      state
+      | results: Map.put(state.results, item.index, result),
+        outcomes:
+          Map.put(state.outcomes, item.index, %{
+            status: :executed,
+            result: result,
+            metadata: metadata
+          }),
+        success: if(failed?, do: state.success, else: MapSet.put(state.success, item.index)),
+        failed?: state.failed? or failed?,
+        blocked_ids:
+          if(failed?, do: MapSet.put(state.blocked_ids, item.command.id), else: state.blocked_ids)
+    }
+    |> invalidate_after_writer(item)
+  end
+
+  defp complete_worker(state, ref, reply) do
+    job = Map.fetch!(state.running, ref)
+    reply = if Map.get(job, :canceled?, false), do: :canceled, else: reply
+
+    state =
+      if failed_reply?(job.kind, reply),
+        do: %{
+          state
+          | failed?: true,
+            blocked_ids: MapSet.put(state.blocked_ids, job.item.command.id),
+            running: Map.put(state.running, ref, Map.put(job, :failed?, true))
+        },
+        else: state
+
+    if worker_has_guards?(job.pid) do
+      # A worker can die before its independent guardian finishes killing its
+      # process group. Keep both reservation and dependency/conflict fences until
+      # that acknowledgement, while still servicing all other workers and timers.
+      %{state | cleanup_replies: Map.put(state.cleanup_replies, ref, reply)}
+    else
+      finish_worker(state, ref, reply)
+    end
+  end
+
+  defp failed_reply?(:resource_sample, _reply), do: false
+  defp failed_reply?(:prepare, :canceled), do: false
+  defp failed_reply?(:command, {:ok, %Result{} = result}), do: Result.failed?(result)
+  defp failed_reply?(:prepare, {:ok, {:run, _command, _metadata}}), do: false
+  defp failed_reply?(:prepare, {:ok, {:skip, _metadata}}), do: false
+
+  defp failed_reply?(:prepare, {:ok, {:error, %Result{} = result, _metadata}}),
+    do: Result.failed?(result)
+
+  defp failed_reply?(:finish, {:ok, {tag, %Result{} = result, _metadata}})
+       when tag in [:ok, :error],
+       do: Result.failed?(result)
+
+  defp failed_reply?(_kind, _reply), do: true
+
+  defp finish_worker(state, ref, reply) do
     {job, running} = Map.pop!(state.running, ref)
+    forget_worker(ref)
 
     state = %{
       state
       | running: running,
-        free_cpu: state.free_cpu + job.cpu,
-        reserved: state.reserved - job.memory
+        weight: state.weight - job.cpu,
+        reserved: state.reserved - job.memory,
+        cleanup_replies: Map.delete(state.cleanup_replies, ref),
+        sample_cache: if(map_size(running) == 0, do: nil, else: state.sample_cache)
     }
 
-    complete(state, job.item, result)
-  end
+    case {job.kind, reply} do
+      {:prepare, :canceled} ->
+        state
 
-  defp complete(state, item, result) do
-    blocked =
-      if Result.failed?(result),
-        do: MapSet.put(state.blocked, item.command.id),
-        else: state.blocked
-
-    %{state | results: Map.put(state.results, item.index, result), blocked: blocked}
-  end
-
-  defp heartbeat(state) do
-    time = now()
-
-    if state.options.announce? and time - state.heartbeat >= 10_000 do
-      skipped =
-        max(
-          state.total - map_size(state.results) - map_size(state.running) - length(state.pending),
-          0
+      {:resource_sample, {:ok, sample}} ->
+        %{state | memory_sample_ref: nil, sample_ready?: true}
+        |> apply_memory_sample(
+          sample,
+          max(0, now(state) - job.started),
+          true,
+          job.pressure?,
+          job.started
         )
 
-      skipped_suffix = if skipped > 0, do: ", #{skipped} skipped", else: ""
+      {:resource_sample, _failure} ->
+        sample = %{status: :unknown, reason: :resource_probe_failed, required?: true}
 
-      IO.puts(
-        "Blitz: #{map_size(state.results)}/#{state.total} finished, " <>
-          "#{map_size(state.running)} active, #{length(state.pending)} queued#{skipped_suffix}, " <>
-          "#{div(time - state.started, 1_000)}s elapsed"
-      )
+        %{state | memory_sample_ref: nil, sample_ready?: true}
+        |> apply_memory_sample(
+          sample,
+          max(0, now(state) - job.started),
+          true,
+          job.pressure?,
+          job.started
+        )
 
-      %{state | heartbeat: time}
+      {:command, {:ok, %Result{} = result}} ->
+        state =
+          output_metrics(
+            state,
+            job.item.index,
+            OutputBuffer.metrics_from_store(state.tail_store, job.item.index),
+            true
+          )
+
+        OutputBuffer.clear_store(state.tail_store, job.item.index)
+        result = %{result | queue_wait_ms: job.queue_wait_ms}
+        observed_result(state, job.item, result, job.metadata)
+
+      {:prepare, {:ok, {:run, command, metadata}}} ->
+        prepared_outcome(state, job, {:run, Command.new(command)}, metadata)
+
+      {:prepare, {:ok, {:skip, metadata}}} ->
+        prepared_outcome(state, job, :skip, metadata)
+
+      {:prepare, {:ok, {:error, %Result{} = result, metadata}}} ->
+        state |> remove_pending(job.item) |> observed_result(job.item, result, metadata)
+
+      {:finish, {:ok, {tag, %Result{} = result, metadata}}} when tag in [:ok, :error] ->
+        state
+        |> update_stats(%{verification_ms: max(0, now(state) - job.started)})
+        |> finalize(job.item, result, metadata)
+
+      _ ->
+        worker_failure(state, job, reply)
+    end
+  end
+
+  defp prepared_outcome(state, job, outcome, metadata) do
+    scope =
+      if function_exported?(state.adapter, :prepared_conflict, 3),
+        do: state.adapter.prepared_conflict(job.item, metadata, state.context),
+        else: state.scopes[job.item.index]
+
+    state = %{
+      state
+      | scopes: Map.put(state.scopes, job.item.index, scope),
+        current_scopes: MapSet.put(state.current_scopes, job.item.index)
+    }
+
+    state =
+      state
+      |> refresh_conflicts()
+      |> update_stats(%{preparation_ms: max(0, now(state) - job.started)})
+
+    item = state.items[job.item.index]
+
+    if ready?(item, state) do
+      state = %{
+        state
+        | deferred_preparation: MapSet.delete(state.deferred_preparation, item.index)
+      }
+
+      case outcome do
+        {:run, command} ->
+          prepared = %{command: command, metadata: metadata, waited?: false}
+          %{state | prepared: Map.put(state.prepared, item.index, prepared)}
+
+        :skip ->
+          state = state |> remove_pending(item) |> update_stats(%{skipped: 1})
+
+          %{
+            state
+            | outcomes:
+                Map.put(state.outcomes, item.index, %{
+                  status: :skipped,
+                  result: nil,
+                  metadata: metadata
+                }),
+              success: MapSet.put(state.success, item.index)
+          }
+      end
+    else
+      %{state | deferred_preparation: MapSet.put(state.deferred_preparation, item.index)}
+    end
+  end
+
+  defp refresh_conflicts(state) do
+    items =
+      Map.new(state.items, fn {index, item} ->
+        dependencies =
+          for {before, scope} <- state.scopes,
+              before < index,
+              conflicting?(scope, state.scopes[index]),
+              do: before
+
+        {index, %{item | conflicts: Enum.sort(dependencies), scope: state.scopes[index]}}
+      end)
+
+    %{state | items: items, pending: Enum.map(state.pending, &items[&1.index])}
+  end
+
+  defp invalidate_after_writer(state, item) do
+    if state.adapter && writer?(state.scopes[item.index]) do
+      pending = MapSet.new(state.pending, & &1.index)
+
+      %{
+        state
+        | prepared: Map.drop(state.prepared, MapSet.to_list(pending)),
+          current_scopes: MapSet.difference(state.current_scopes, pending),
+          deferred_preparation: MapSet.difference(state.deferred_preparation, pending)
+      }
     else
       state
     end
   end
 
-  defp execute(command, index, options, store) do
-    if options.announce?,
-      do: IO.puts("==> #{command.id}: #{Enum.join([command.command | command.args], " ")}")
+  defp worker_failure(state, job, reply) do
+    reason =
+      case reply do
+        {:crash, reason} -> Exception.format_banner(:exit, reason)
+        {:raised, kind, reason, stack} -> Exception.format(kind, reason, stack)
+        other -> "invalid internal worker response: #{inspect(other, limit: 10)}"
+      end
 
-    started = now()
+    case job.kind do
+      :command ->
+        tail = OutputBuffer.tail_from_store(state.tail_store, job.item.index)
 
-    result =
-      try do
-        buffer =
-          OutputBuffer.new(command.id,
-            emit_output?: options.emit_output?,
-            output_path: command.output_path,
-            prefix_output?: options.prefix_output?,
-            tail_store: store,
-            tail_store_key: index
+        state =
+          output_metrics(
+            state,
+            job.item.index,
+            OutputBuffer.metrics_from_store(state.tail_store, job.item.index),
+            false
           )
+
+        result =
+          Result.worker_crash(job.item.command, max(0, now(state) - job.started), tail, reason)
+
+        result = %{result | queue_wait_ms: job.queue_wait_ms}
+        OutputBuffer.clear_store(state.tail_store, job.item.index)
+        ProcessExecution.announce_completion(result, state.options)
+        observed_result(state, job.item, result, job.metadata)
+
+      :prepare ->
+        result = Result.startup_error(job.item.command, 0, [], "preparation failed: " <> reason)
+        state |> remove_pending(job.item) |> finalize(job.item, result, %{})
+
+      :finish ->
+        result = %{
+          job.entry.result
+          | failure_kind: :startup_error,
+            failure_reason: "evidence finalization failed: " <> reason
+        }
+
+        finalize(state, job.item, result, job.entry.metadata)
+    end
+  end
+
+  defp start_worker(fun) do
+    context = %{coordinator: self(), registry: Process.get(@registry_key)}
+
+    task =
+      Task.async(fn ->
+        Process.put({ProcessExecution, :cleanup_context}, context)
 
         try do
-          {outcome, buffer} = collect_command(command, options, buffer)
-          tail = buffer |> OutputBuffer.flush() |> OutputBuffer.tail()
-
-          case outcome do
-            :timeout -> Result.timeout(command, now() - started, tail, options.timeout)
-            code -> Result.from_command(command, code, now() - started, tail)
-          end
-        after
-          OutputBuffer.close(buffer)
+          {:ok, fun.()}
+        catch
+          kind, reason -> {:raised, kind, reason, __STACKTRACE__}
         end
-      rescue
-        error ->
-          Result.startup_error(
-            command,
-            now() - started,
-            OutputBuffer.tail_from_store(store, index),
-            Exception.format_banner(:error, error)
-          )
-      end
-
-    announce_completion(result, options)
-    result
-  end
-
-  defp collect_command(command, options, buffer) do
-    {executable, args} = invocation(command, options)
-
-    executable =
-      System.find_executable(executable) ||
-        raise(ArgumentError, "executable unavailable: #{executable}")
-
-    {executable, args} = with_watchdog({executable, args}, options)
-
-    port = Port.open({:spawn_executable, executable}, port_options(command, args))
-    guard = guard_owner(port, options.group)
-    deadline = if options.timeout == :infinity, do: :infinity, else: now() + options.timeout
-
-    try do
-      collect(port, buffer, deadline, options.group)
-    after
-      if Port.info(port), do: terminate(port, options.group)
-      if guard, do: send(guard, :finished)
-    end
-  end
-
-  defp with_watchdog(invocation, %{group: nil}), do: invocation
-
-  defp with_watchdog({executable, args}, %{group: {timeout, _kill}, timeout: duration}),
-    do: {timeout, ["--kill-after=1s", watchdog_seconds(duration), executable | args]}
-
-  defp port_options(command, args) do
-    env =
-      Enum.map(command.env, fn {key, value} ->
-        {to_charlist(key), if(value, do: to_charlist(value), else: false)}
       end)
 
-    options = [:binary, :exit_status, :stderr_to_stdout, :use_stdio, {:args, args}, {:env, env}]
-    if command.cd, do: [{:cd, command.cd} | options], else: options
+    Process.put(@worker_key, Map.put(Process.get(@worker_key, %{}), task.ref, task.pid))
+    registry = Process.get(@registry_key)
+    if :ets.info(registry) != :undefined, do: :ets.insert(registry, {task.ref, task.pid, :worker})
+    task
   end
 
-  defp collect(port, buffer, deadline, group) do
-    remaining = if deadline == :infinity, do: :infinity, else: max(deadline - now(), 0)
+  defp forget_worker(ref) do
+    Process.put(@worker_key, Map.delete(Process.get(@worker_key, %{}), ref))
+    registry = Process.get(@registry_key)
+    if :ets.info(registry) != :undefined, do: :ets.delete(registry, ref)
+  end
 
-    if remaining == 0 do
-      terminate(port, group)
-      {:timeout, buffer}
-    else
+  # The caller owns this second registry. If the coordinator is killed before
+  # its after block can run, no evidence worker outlives Runner's return and the
+  # surrounding store lease cannot be released underneath a stale publication.
+  defp cancel_registered_workers(registry) do
+    workers = for {_ref, pid, :worker} <- :ets.tab2list(registry), do: pid
+
+    monitors =
+      Enum.map(workers, fn pid ->
+        ref = Process.monitor(pid)
+        Process.exit(pid, :kill)
+        {ref, pid}
+      end)
+
+    wait_monitors(monitors)
+    guards = for {_ref, pid, :guard} <- :ets.tab2list(registry), do: {Process.monitor(pid), pid}
+    wait_monitors(guards)
+  end
+
+  defp wait_monitors(monitors) do
+    Enum.each(monitors, fn {ref, pid} ->
       receive do
-        {^port, {:data, data}} -> collect(port, OutputBuffer.emit(buffer, data), deadline, group)
-        {^port, {:exit_status, code}} -> {code, buffer}
-      after
-        remaining ->
-          terminate(port, group)
-          {:timeout, buffer}
+        {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
       end
-    end
+    end)
   end
 
-  defp watchdog_seconds(:infinity), do: "0"
-  defp watchdog_seconds(milliseconds), do: "#{div(milliseconds + 999, 1000) + 2}s"
+  defp register_guard(guard, worker, token, allow?) do
+    ref = Process.monitor(guard)
 
-  defp invocation(%Command{command: "mix", args: args}, %{emit_output?: true}) do
-    if IO.ANSI.enabled?() and "--no-color" not in args and
-         not is_nil(System.find_executable("mix")) and
-         not is_nil(System.find_executable("elixir")) do
-      {"elixir", ["--erl", "-elixir ansi_enabled true", "-e", "Mix.CLI.main()", "--" | args]}
-    else
-      {"mix", args}
-    end
+    Process.put(
+      @guard_key,
+      Map.put(Process.get(@guard_key, %{}), ref, %{pid: guard, worker: worker})
+    )
+
+    reply = if allow? and Process.alive?(worker), do: :ok, else: :cancel
+    send(guard, {:blitz_guard_registered, token, reply})
   end
 
-  defp invocation(command, _options), do: {command.command, command.args}
+  defp guard_down(ref) do
+    {guard, guards} = Map.pop(Process.get(@guard_key, %{}), ref)
+    Process.put(@guard_key, guards)
+    registry = Process.get(@registry_key)
+    if guard && :ets.info(registry) != :undefined, do: :ets.delete(registry, guard.pid)
+  end
 
-  defp guard_owner(_port, nil), do: nil
+  defp worker_has_guards?(worker) do
+    Enum.any?(Process.get(@guard_key, %{}), fn {_ref, guard} -> guard.worker == worker end)
+  end
 
-  defp guard_owner(port, {_timeout, kill}) do
-    case Port.info(port, :os_pid) do
-      {:os_pid, pid} ->
-        owner = self()
+  defp drain_cleanups(state) do
+    Enum.reduce(state.cleanup_replies, state, fn {ref, reply}, acc ->
+      if worker_has_guards?(acc.running[ref].pid), do: acc, else: finish_worker(acc, ref, reply)
+    end)
+  end
 
-        spawn(fn ->
-          ref = Process.monitor(owner)
+  defp await_guards do
+    receive do
+      {:blitz_guard_register, guard, worker, token} ->
+        register_guard(guard, worker, token, false)
+        await_guards()
 
+      {:DOWN, ref, :process, _pid, _reason} ->
+        guard_down(ref)
+        await_guards()
+    after
+      0 ->
+        if map_size(Process.get(@guard_key, %{})) > 0 do
           receive do
-            :finished -> Process.demonitor(ref, [:flush])
-            {:DOWN, ^ref, :process, ^owner, _reason} -> kill_group(kill, pid)
+            {:DOWN, ref, :process, _pid, _reason} ->
+              guard_down(ref)
+
+            {:blitz_guard_register, guard, worker, token} ->
+              register_guard(guard, worker, token, false)
           end
-        end)
 
-      nil ->
-        nil
+          await_guards()
+        end
     end
   end
 
-  defp terminate(port, group) do
-    case {group, Port.info(port, :os_pid)} do
-      {{_timeout, kill}, {:os_pid, pid}} -> kill_group(kill, pid)
-      _ -> :ok
+  defp cancel_workers do
+    workers = Process.get(@worker_key, %{})
+
+    monitors =
+      Enum.map(workers, fn {_task_ref, pid} ->
+        ref = Process.monitor(pid)
+        Process.unlink(pid)
+        Process.exit(pid, :kill)
+        {ref, pid}
+      end)
+
+    wait_monitors(monitors)
+  end
+
+  defp poll(state) do
+    receive do
+      {:blitz_output_metrics, index, metrics} ->
+        state |> cache_output_metrics(index, metrics) |> poll()
+
+      {ref, reply} when is_map_key(state.running, ref) ->
+        Process.demonitor(ref, [:flush])
+        state |> complete_worker(ref, reply) |> poll()
+
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(state.running, ref) ->
+        state |> complete_worker(ref, {:crash, reason}) |> poll()
+
+      {:DOWN, ref, :process, _pid, _reason} when ref == state.monitor ->
+        exit(:shutdown)
+
+      {:DOWN, ref, :process, _pid, _reason} ->
+        guard_down(ref)
+        state |> drain_cleanups() |> poll()
+
+      {:blitz_guard_register, guard, worker, token} ->
+        register_guard(guard, worker, token, true)
+        poll(state)
+
+      {:cancel, owner} when owner == state.owner ->
+        exit(:shutdown)
+
+      {:EXIT, _pid, _reason} ->
+        poll(state)
+    after
+      0 -> state
+    end
+  end
+
+  defp await(state) do
+    time = now(state)
+
+    state = %{
+      state
+      | memory_wait:
+          MemoryWait.update(
+            state.memory_wait,
+            time,
+            state.memory_blocked?,
+            map_size(state.running)
+          )
+    }
+
+    deadlines = [
+      if(state.options.announce?, do: state.heartbeat_at),
+      state.memory_wait.next_at,
+      if(state.elastic_needed?, do: state.elastic.next_at)
+    ]
+
+    deadline = deadlines |> Enum.reject(&is_nil/1) |> Enum.min(fn -> :infinity end)
+    timeout = if deadline == :infinity, do: :infinity, else: max(0, deadline - time)
+
+    receive do
+      {:blitz_output_metrics, index, metrics} ->
+        state |> pause_wait() |> cache_output_metrics(index, metrics)
+
+      {ref, reply} when is_map_key(state.running, ref) ->
+        Process.demonitor(ref, [:flush])
+        complete_worker(pause_wait(state), ref, reply)
+
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(state.running, ref) ->
+        complete_worker(pause_wait(state), ref, {:crash, reason})
+
+      {:DOWN, ref, :process, _pid, _reason} when ref == state.monitor ->
+        exit(:shutdown)
+
+      {:DOWN, ref, :process, _pid, _reason} ->
+        guard_down(ref)
+        state |> pause_wait() |> drain_cleanups()
+
+      {:blitz_guard_register, guard, worker, token} ->
+        register_guard(guard, worker, token, true)
+        pause_wait(state)
+
+      {:cancel, owner} when owner == state.owner ->
+        exit(:shutdown)
+
+      {:EXIT, _pid, _reason} ->
+        pause_wait(state)
+
+      :blitz_tick ->
+        state |> pause_wait() |> retry_due()
+    after
+      timeout -> state |> pause_wait() |> retry_due()
+    end
+  end
+
+  defp pause_wait(state),
+    do: %{state | memory_wait: MemoryWait.pause(state.memory_wait, now(state))}
+
+  defp retry_due(state) do
+    if state.memory_wait.next_at && now(state) >= state.memory_wait.next_at,
+      do: %{
+        state
+        | memory_wait: MemoryWait.retried(state.memory_wait, now(state)),
+          sample_cache: nil
+      },
+      else: state
+  end
+
+  defp impossible?(state) do
+    state.pending != [] and map_size(state.running) == 0 and state.finalizing == [] and
+      not Enum.any?(state.pending, fn item ->
+        ready?(item, state) or
+          (not is_nil(state.adapter) and prepare_ready?(item, state))
+      end)
+  end
+
+  defp impossible_failure(state) do
+    item = Enum.min_by(state.pending, & &1.index)
+
+    result =
+      Result.startup_error(item.command, 0, [], "no ready item: invalid internal dependency plan")
+
+    state |> remove_pending(item) |> finalize(item, result, %{})
+  end
+
+  defp dependency_reason(item, state) do
+    if item.predecessor && not MapSet.member?(state.success, item.predecessor),
+      do: :dependency,
+      else: :conflict
+  end
+
+  defp memory_reason(state), do: if(state.memory.degraded?, do: :telemetry, else: :memory)
+
+  defp memory_mode(state) do
+    cond do
+      state.memory.degraded? ->
+        :telemetry_hold
+
+      is_integer(state.memory.headroom) ->
+        if(Admission.strict?(state.memory), do: :strict, else: :dynamic)
+
+      is_integer(state.budget.explicit_memory_mib) ->
+        :caller_ceiling_fallback
+
+      true ->
+        :serial_fallback
+    end
+  end
+
+  defp command_count(state),
+    do: Enum.count(state.running, fn {_ref, job} -> job.kind == :command end)
+
+  defp block(state, item, reason) do
+    if state.block_events[item.index] == reason do
+      state
+    else
+      reasons = Map.update(state.stats.reasons, reason, 1, &(&1 + 1))
+
+      state = %{
+        state
+        | block_events: Map.put(state.block_events, item.index, reason),
+          stats: %{state.stats | reasons: reasons}
+      }
+
+      event(
+        state,
+        :admission_blocked,
+        Map.merge(memory_fields(state), %{
+          item: item.index,
+          stage: item.stage,
+          id: item.command.id,
+          reason: reason,
+          active: map_size(state.running),
+          ready: Enum.count(state.pending, &ready?(&1, state)),
+          pending: length(state.pending),
+          weight: state.weight
+        })
+      )
+    end
+  end
+
+  defp memory_fields(state),
+    do: %{
+      baseline: state.memory.baseline,
+      headroom: state.memory.headroom,
+      reserved: state.reserved,
+      sample_debit: state.memory.debit,
+      policy: if(Admission.strict?(state.memory), do: :strict, else: :dynamic),
+      sample_age_ms: if(state.memory.sample_at, do: max(0, now(state) - state.memory.sample_at))
+    }
+
+  defp event(state, name, fields) do
+    case state.internal.event_sink do
+      nil -> :ok
+      pid when is_pid(pid) -> send(pid, {:blitz_event, name, fields})
+      fun when is_function(fun, 2) -> fun.(name, fields)
     end
 
-    if Port.info(port), do: Port.close(port)
-    :ok
-  rescue
-    error in ArgumentError ->
-      if Port.info(port), do: reraise(error, __STACKTRACE__), else: :ok
+    print? =
+      state.options.diagnostics == :trace or
+        (state.options.diagnostics == :summary and name in [:run_started, :run_finished])
+
+    if print?, do: IO.puts("Blitz #{name}: #{inspect(Map.delete(fields, :scheduler), limit: 30)}")
+    state
   end
 
-  defp kill_group(kill, pid) do
-    case System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true) do
-      {_, 0} ->
-        :ok
+  defp update_stats(state, increments) do
+    stats =
+      Enum.reduce(increments, state.stats, fn {key, value}, acc ->
+        Map.update!(acc, key, &(&1 + value))
+      end)
 
-      _ ->
-        _ = System.cmd(kill, ["-KILL", "--", "#{pid}"], stderr_to_stdout: true)
-        _ = System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true)
-        :ok
+    %{state | stats: stats}
+  end
+
+  defp output_metrics(state, index, metrics, complete?) do
+    if MapSet.member?(state.output_metric_items, index) do
+      state
+    else
+      metrics = Map.get(state.output_metric_data, index, metrics)
+
+      state = %{
+        state
+        | output_metric_items: MapSet.put(state.output_metric_items, index),
+          output_metric_data: Map.delete(state.output_metric_data, index)
+      }
+
+      state
+      |> update_stats(metrics)
+      |> event(:output_metrics, Map.merge(metrics, %{item: index, complete?: complete?}))
     end
   end
 
-  defp announce_completion(_result, %{announce?: false}), do: :ok
-
-  defp announce_completion(result, _options) do
-    status =
-      case result.failure_kind do
-        nil -> "ok"
-        :exit -> "failed (#{result.exit_code})"
-        other -> to_string(other)
-      end
-
-    IO.puts("<== #{result.id}: #{status} in #{result.duration_ms}ms")
+  defp cache_output_metrics(state, index, metrics) do
+    if MapSet.member?(state.output_metric_items, index),
+      do: state,
+      else: %{state | output_metric_data: Map.put(state.output_metric_data, index, metrics)}
   end
 
-  defp now, do: System.monotonic_time(:millisecond)
+  defp heartbeat(state) do
+    time = now(state)
+
+    if state.options.announce? and time >= state.heartbeat_at do
+      IO.puts(
+        "Blitz: #{map_size(state.results)}/#{state.total} finished, " <>
+          "#{command_count(state)} active, #{length(state.pending)} queued, " <>
+          "#{div(time - state.started, 1000)}s elapsed"
+      )
+
+      %{state | heartbeat_at: time + 10_000}
+    else
+      state
+    end
+  end
+
+  defp provider_call(provider, name, args) when is_atom(provider), do: apply(provider, name, args)
+
+  defp provider_call(provider, name, args) when is_map(provider),
+    do: apply(Map.fetch!(provider, name), args)
+
+  defp now(state), do: state.internal.clock.()
 end

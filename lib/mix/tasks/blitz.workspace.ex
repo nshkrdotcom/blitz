@@ -6,29 +6,27 @@ defmodule Mix.Tasks.Blitz.Workspace do
 
   Usage:
 
-      mix blitz.workspace <task> [task args]
+      mix blitz.workspace <task> [child args] [--blitz-* options] [-- child args]
+
+  Reserved options before `--`: `--blitz-cpu N`, `--blitz-memory-mib N`,
+  `--blitz-timeout MS|infinity`, `--blitz-memory-wait-timeout MS`,
+  `--blitz-diagnostics off|summary|trace`, and the boolean switches
+  `--[no-]blitz-fail-fast`, `--[no-]blitz-announce`,
+  `--[no-]blitz-emit-output`, `--[no-]blitz-prefix-output`,
+  `--[no-]blitz-elastic-cpu`. Elastic CPU is experimental and off by default.
+  Other child tokens retain their exact order. The suffix after the first
+  literal `--` is forwarded verbatim. Last repeated reserved option wins.
   """
 
   @shortdoc "Run a configured Blitz workspace task"
 
   @impl Mix.Task
   def run(args) do
-    do_run(args)
-  after
-    Mix.Task.reenable("blitz.workspace")
-  end
-
-  defp do_run([task_name | args]) do
+    {task_name, child_args, [], runner_opts} = Blitz.CLI.parse(args, :workspace)
     workspace = Blitz.MixWorkspace.load!()
     task = Blitz.MixWorkspace.resolve_task_name!(workspace, task_name)
-    Blitz.MixWorkspace.run!(workspace, task, args)
-  end
-
-  defp do_run([]) do
-    Mix.raise("""
-    Expected a Blitz workspace task name.
-
-    Usage: mix blitz.workspace <task> [task args]
-    """)
+    Blitz.MixWorkspace.run!(workspace, task, child_args, runner_opts)
+  after
+    Mix.Task.reenable("blitz.workspace")
   end
 end
