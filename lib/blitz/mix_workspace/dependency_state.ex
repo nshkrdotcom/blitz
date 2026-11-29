@@ -1080,7 +1080,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         "dependency-context",
         {command.command, command.args, Keyword.get(opts, :project_argv, command.args),
          Map.new(command.env), MixInspector.acquisition_restriction(command.args),
-         Keyword.get(opts, :resolution_lockfile), Keyword.get(opts, :inspection_schedulers)}
+         Keyword.get(opts, :resolution_lockfile)}
       )
 
   defp within?(path, root), do: path == root or String.starts_with?(path, root <> "/")

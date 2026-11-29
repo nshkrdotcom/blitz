@@ -88,22 +88,12 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
       Keyword.validate!(policy,
         workspace_invalidators: [],
         aggregate_docs_projects: [],
-        inspection_inputs: nil,
-        inspection_schedulers: nil
+        inspection_inputs: nil
       )
 
     Enum.each(policy, &validate_policy_input!/1)
     policy
   end
-
-  defp validate_policy_input!({:inspection_schedulers, nil}), do: :ok
-
-  defp validate_policy_input!({:inspection_schedulers, count})
-       when is_integer(count) and count > 0,
-       do: :ok
-
-  defp validate_policy_input!({:inspection_schedulers, _count}),
-    do: raise(ArgumentError, "inspection_schedulers must be a positive integer or nil")
 
   defp validate_policy_input!({:inspection_inputs, nil}), do: :ok
 

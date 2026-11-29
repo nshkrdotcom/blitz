@@ -884,7 +884,6 @@ defmodule Blitz.Bench do
       :git_subprocesses,
       :inspector_subprocesses,
       :inspector_process_ms,
-      :inspector_profile_verified,
       :planning_ms,
       :index_reads,
       :index_writes,

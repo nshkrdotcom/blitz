@@ -23,9 +23,6 @@ defmodule Blitz.MixWorkspace.Impact do
   occurrence in those counts. Failures persist actual outcomes and raise
   `Blitz.Error`. V1 evidence, root-clean shortcuts and baseline fallback are not
   read. Opaque callback keys are consumer contracts, not automatic proofs.
-  An explicit `impact_policy: [inspection_schedulers: n]` sizes only the
-  isolated inspector VM and asserts scheduler-invariant configuration across
-  its entire dependency closure. The default inherits the command runtime.
   """
 
   alias Blitz.{MixWorkspace, Resources, Result, Runner}
@@ -164,7 +161,6 @@ defmodule Blitz.MixWorkspace.Impact do
       :git_subprocesses,
       :inspector_subprocesses,
       :inspector_process_ms,
-      :inspector_profile_verified,
       :planning_ms
     ]
 
@@ -1102,7 +1098,6 @@ defmodule Blitz.MixWorkspace.Impact do
           store_dir: context.store.root,
           inspection_store: context.store,
           inspection_inputs: inspection_inputs(first.opts),
-          inspection_schedulers: inspection_schedulers(first.opts),
           memo: context.memo,
           counters: context.counters,
           planning_capacity: context.planning_capacity,
@@ -1159,7 +1154,6 @@ defmodule Blitz.MixWorkspace.Impact do
       store_dir: context.store.root,
       inspection_store: context.store,
       inspection_inputs: inspection_inputs(entry.opts),
-      inspection_schedulers: inspection_schedulers(entry.opts),
       workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
       memo: context.memo,
       counters: context.counters,
@@ -1235,9 +1229,6 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp inspection_inputs(opts),
     do: ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))[:inspection_inputs]
-
-  defp inspection_schedulers(opts),
-    do: ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))[:inspection_schedulers]
 
   defp invalidator_paths(workspace, opts) do
     policy = ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))

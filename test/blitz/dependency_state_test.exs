@@ -901,55 +901,6 @@ defmodule Blitz.DependencyState3Test do
   end
 
   @tag skip: @inspection_skip
-  test "explicit inspector scheduler profile preserves context and partitions evidence", %{
-    root: root
-  } do
-    fixture(root, "a", [{:b, path: "../b"}])
-    fixture(root, "b", [])
-    workspace = workspace(root, ["a", "b"])
-    effective = command(root, "a")
-    counters = :ets.new(:inspection_profile, [:set, :public])
-    opts = [memo: counters, counters: counters]
-    sized = Keyword.put(opts, :inspection_schedulers, 2)
-
-    default = ProjectState.snapshot(workspace, effective, opts)
-    configured = ProjectState.snapshot(workspace, effective, sized)
-
-    assert default.status == :ok
-    assert configured.status == :ok
-    assert configured.inspection["inspection_schedulers"] == 2
-    assert configured.effective_context == default.effective_context
-    assert configured.dependency_roots == default.dependency_roots
-    assert configured.inspection["materialization"] == default.inspection["materialization"]
-    refute configured.toolchain["identity"] == default.toolchain["identity"]
-    refute ProjectState.task_hash(configured, :test) == ProjectState.task_hash(default, :test)
-    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
-    assert :ets.lookup_element(counters, :inspector_profile_verified, 2) == 1
-
-    cached = ProjectState.snapshot(workspace, effective, sized)
-    assert ProjectState.task_hash(cached, :test) == ProjectState.task_hash(configured, :test)
-    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
-  end
-
-  @tag skip: @inspection_skip
-  test "inspector refuses evidence when its configured scheduler profile changes", %{root: root} do
-    fixture(root, "a", [])
-
-    File.write!(Path.join(root, "a/mix.exs"), """
-    defmodule ChangedProfile.MixProject do
-      use Mix.Project
-      def project do
-        :erlang.system_flag(:schedulers_online, 1)
-        [app: :a, version: "1.0.0", deps: []]
-      end
-    end
-    """)
-
-    assert {:unknown, {:mix_inspection, "inspection_scheduler_profile_mismatch"}} =
-             MixInspector.inspect(command(root, "a"), inspection_schedulers: 2)
-  end
-
-  @tag skip: @inspection_skip
   test "ignored formatter, Credo and config companions remain current inputs", %{root: root} do
     fixture(root, "a", [])
     directory = Path.join(root, "a")

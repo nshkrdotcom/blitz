@@ -28,7 +28,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
          {:ok, pair} <- toolchain(command),
          {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
          {:ok, restriction} <- acquisition_restriction(command.args) do
-      pair = inspection_pair(pair, opts[:inspection_schedulers])
       slot = cache_slot(command, root, restriction, opts)
       cache_key = cache_key(slot, pair, opts)
 
@@ -150,7 +149,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
          true <-
            Hash.valid?(digest) and digest == Hash.hash("inspection-observation", observation),
          :ok <- validate_response(observation, root),
-         :ok <- verify_scheduler_profile(observation, opts),
          true <- reusable_observation?(observation) do
       {:ok, record}
     else
@@ -170,7 +168,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
   def cache_observation(command, observation, input_hash, opts, origin) do
     with true <- cache_enabled?(opts),
          true <- reusable_observation?(observation),
-         :ok <- verify_scheduler_profile(observation, opts),
          {:ok, restriction} <- acquisition_restriction(command.args),
          {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
          pair = %{identity: observation["toolchain_identity"]},
@@ -271,19 +268,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   defp acquisition_args(_args, _restriction), do: {:unknown, :unsupported_acquisition_arguments}
 
-  # This profile is an explicit caller contract, not a runtime default or
-  # an input to resource admission. Keep its identity separate from the
-  # unmodified command toolchain and preserve the command's entire environment.
-  defp inspection_pair(pair, nil), do: pair
-
-  defp inspection_pair(pair, count) when is_integer(count) and count > 0,
-    do: %{pair | identity: Hash.hash("inspector-scheduler-profile", {pair.identity, count})}
-
-  defp inspector_args(response, nil), do: [@script, "--", response]
-
-  defp inspector_args(response, count),
-    do: ["--erl", "+S #{count}:#{count}", @script, "--", response]
-
   defp run_inspector(command, root, pair, restriction, opts) do
     Probe.with_temp(fn directory ->
       response = Path.join(directory, "response.json")
@@ -301,7 +285,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
         Command.new(%{
           id: "blitz-mix-inspector",
           command: pair.elixir,
-          args: inspector_args(response, opts[:inspection_schedulers]),
+          args: [@script, "--", response],
           cd: root,
           env: command.env,
           resources: %{cpu: 1, memory_mib: 128}
@@ -314,17 +298,9 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp read_inspection(child, response, root, pair, opts) do
     with {:ok, _result} <- execute_inspector(child, opts),
          {:ok, bytes} <- Probe.read(response, @maximum_response),
-         {:ok, decoded} <- decode_response(bytes, root),
-         :ok <- verify_scheduler_profile(decoded, opts) do
-      if opts[:inspection_schedulers], do: increment(opts, :inspector_profile_verified)
+         {:ok, decoded} <- decode_response(bytes, root) do
       {:ok, Map.put(decoded, "toolchain_identity", pair.identity)}
     end
-  end
-
-  defp verify_scheduler_profile(observation, opts) do
-    if observation["inspection_schedulers"] === opts[:inspection_schedulers],
-      do: :ok,
-      else: {:unknown, :inspection_scheduler_profile_mismatch}
   end
 
   defp execute_inspector(child, opts) do
@@ -348,8 +324,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       "only" => restriction.only,
       "resolution_lockfile" => Keyword.get(opts, :resolution_lockfile),
       "mix_env" => Map.get(env, "MIX_ENV"),
-      "mix_target" => Map.get(env, "MIX_TARGET"),
-      "inspection_schedulers" => opts[:inspection_schedulers]
+      "mix_target" => Map.get(env, "MIX_TARGET")
     }
   end
 
@@ -661,8 +636,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       Keyword.get(opts, :project_argv, command.args),
       restriction,
       Keyword.get(opts, :resolution_lockfile),
-      Keyword.get(opts, :inspection_inputs),
-      Keyword.get(opts, :inspection_schedulers)
+      Keyword.get(opts, :inspection_inputs)
     })
   end
 
