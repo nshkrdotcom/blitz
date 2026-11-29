@@ -57,6 +57,7 @@ defmodule Blitz.DependencyStateTest do
 
     initial = ProjectState.snapshot(workspace, command, opts)
     assert initial.status == :ok
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
     :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}, {:file_opens, 0}])
 
@@ -146,7 +147,7 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
-  test "external path roots are recursively inspected outside selected workspace", %{root: root} do
+  test "resolved path roots include projects outside the selected workspace", %{root: root} do
     fixture(root, "workspace/a", [{:b, path: "../../external/b"}])
     fixture(root, "external/b", [{:c, path: "../c"}])
     fixture(root, "external/c", [])
@@ -169,7 +170,8 @@ defmodule Blitz.DependencyStateTest do
     state = ProjectState.snapshot(workspace(root, ["a", "b"]), command(root, "a"))
     assert state.status == :unknown
     assert is_nil(ProjectState.task_hash(state, :test))
-    assert Enum.any?(state.unknown_reasons, &match?({:dependency_cycle, _root}, &1))
+    assert :unknown_path_dependency_graph in state.unknown_reasons
+    assert Enum.any?(state.unknown_reasons, &match?({:dependency_resolution, _reason}, &1))
   end
 
   @tag skip: @inspection_skip
@@ -840,8 +842,90 @@ defmodule Blitz.DependencyState4Test do
 
     assert state.status == :ok, inspect(state.unknown_reasons)
     assert state.transitive_local_dependencies == ["b", "c", "d"]
-    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 4
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
     assert :ets.lookup_element(counters, :file_opens, 2) == 8
+  end
+
+  @tag skip: @inspection_skip
+  test "dependency identity follows consumer argv, scoped env and actual selected paths", %{
+    root: root
+  } do
+    fixture(root, "a", [{:b, path: "../b", env: :prod, system_env: [{"BLITZ_VARIANT", "chosen"}]}])
+
+    Enum.each(["b", "c", "d"], &fixture(root, &1, []))
+    directory = Path.join(root, "b")
+    File.mkdir_p!(Path.join(directory, "private"))
+    File.write!(Path.join(directory, "private/choice.exs"), "c")
+    File.write!(Path.join(directory, ".gitignore"), "private/\nprivate.lock\n")
+    File.write!(Path.join(directory, "private.lock"), "%{}\n")
+
+    File.write!(Path.join(directory, "mix.exs"), ~S"""
+    defmodule B.MixProject do
+      use Mix.Project
+      def project do
+        selected =
+          if Mix.env() == :prod and System.get_env("MIX_ENV") == "test" and
+               System.argv() == ["test"] and System.get_env("BLITZ_VARIANT") == "chosen" and
+               File.read!("private/choice.exs") == "c" do
+            [{:c, path: "../c"}]
+          else
+            [{:d, path: "../d"}]
+          end
+
+        [app: :b, version: "1.0.0", config_path: "private/choice.exs",
+         lockfile: "private.lock", deps: selected]
+      end
+    end
+    """)
+
+    Fixture.init_git!(root)
+    workspace = workspace(root, ["a", "b", "c", "d"])
+    effective = command(root, "a")
+    counters = :ets.new(:consumer_context_counts, [:set, :public])
+    opts = [memo: :ets.new(:consumer_context_memo, [:set, :public]), counters: counters]
+
+    original = ProjectState.snapshot(workspace, effective, opts)
+    assert original.status == :ok, inspect(original.unknown_reasons)
+    assert original.transitive_local_dependencies == ["b", "c"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+    assert ProjectState.task_hash(original, :test)
+
+    projects = original.inspection["materialization"]["path_projects"]["projects"]
+    child = Enum.find(projects, &(&1["app"] == "b"))
+    assert child["context"]["env"] == "prod"
+    assert child["paths"]["lock"] == Path.join(directory, "private.lock")
+
+    # A structurally incomplete graph is not a usable inspection response.
+    incomplete = put_in(original.inspection, ["materialization", "path_projects", "projects"], [])
+
+    assert {:unknown, :invalid_inspector_schema} =
+             MixInspector.decode_response(JSON.encode!(incomplete), effective.cd)
+
+    File.write!(Path.join(directory, "private/choice.exs"), "d")
+    changed = ProjectState.snapshot(workspace, effective, opts)
+    assert changed.status == :ok, inspect(changed.unknown_reasons)
+    assert changed.transitive_local_dependencies == ["b", "d"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
+    refute ProjectState.task_hash(original, :test) == ProjectState.task_hash(changed, :test)
+
+    File.write!(Path.join(directory, "private.lock"), "%{bad: raise(\"must not evaluate\")}")
+    unknown = ProjectState.snapshot(workspace, effective, opts)
+    assert unknown.status == :unknown
+    assert is_nil(ProjectState.task_hash(unknown, :test))
+  end
+
+  @tag skip: @inspection_skip
+  test "path project evaluation that changes its mixfile cannot authorize reuse", %{root: root} do
+    fixture(root, "a", [{:b, path: "../b"}])
+
+    fixture(root, "b", [],
+      extra: "build_path: (File.write!(\"mix.exs\", \"# changed\\n\", [:append]); \"_build\"),"
+    )
+
+    state = ProjectState.snapshot(workspace(root, ["a", "b"]), command(root, "a"))
+    assert File.read!(Path.join(root, "b/mix.exs")) =~ "# changed"
+    assert state.status == :unknown
+    assert is_nil(ProjectState.task_hash(state, :test))
   end
 
   @tag skip: @inspection_skip

@@ -14,7 +14,7 @@ defmodule Blitz.TestSupport.ObservationFixture do
     fn command, options ->
       project = command.cd
       declarations = Enum.map(Map.fetch!(graph, project), &declaration(root, &1))
-      response = observation(project, command, options, declarations)
+      response = observation(project, command, options, declarations, root, graph)
 
       # Keep synthetic observations at the same structural protocol boundary.
       {:ok, decoded} = MixInspector.decode_response(JSON.encode!(response), project)
@@ -35,7 +35,7 @@ defmodule Blitz.TestSupport.ObservationFixture do
     }
   end
 
-  defp observation(project, command, options, declarations) do
+  defp observation(project, command, options, declarations, root, graph) do
     env = Map.new(command.env)
     lockfile = Path.join(project, "mix.lock")
     resolution = Keyword.get(options, :resolution_lockfile, lockfile)
@@ -53,15 +53,51 @@ defmodule Blitz.TestSupport.ObservationFixture do
       "aliases" => [],
       "opaque_tasks" => [],
       "semantic_config" => %{"common" => nil},
-      "materialization" => %{
-        "status" => "ok",
-        "required" =>
-          Enum.map(declarations, fn declaration ->
-            declaration |> Map.take(["app", "path", "kind"]) |> Map.put("locked", true)
-          end),
-        "path_dependencies" => []
-      }
+      "materialization" => materialization(project, root, graph, env)
     }
+  end
+
+  defp materialization(project, root, graph, env) do
+    direct = graph[project] |> Enum.map(&Path.expand(&1, root))
+    selected = reachable(direct, root, graph, MapSet.new([project])) |> MapSet.delete(project)
+    dependencies = selected |> Enum.sort() |> Enum.map(&declaration(root, &1))
+
+    projects =
+      Enum.map(dependencies, fn dependency ->
+        path = dependency["path"]
+
+        %{
+          "app" => dependency["app"],
+          "direct" => path in direct,
+          "context" => %{"env" => "prod", "target" => env["MIX_TARGET"] || "host"},
+          "paths" => paths(path, env),
+          "mix_digest" => Hash.bytes(File.read!(Path.join(path, "mix.exs"))),
+          "lock" => lock(Path.join(path, "mix.lock")),
+          "declarations" => Enum.map(Map.fetch!(graph, path), &declaration(root, &1)),
+          "semantic_config" => %{"common" => nil}
+        }
+      end)
+
+    %{
+      "status" => "ok",
+      "required" =>
+        Enum.map(dependencies, fn dependency ->
+          dependency |> Map.take(["app", "path", "kind"]) |> Map.put("locked", true)
+        end),
+      "path_dependencies" => dependencies,
+      "path_projects" => %{"status" => "ok", "projects" => projects}
+    }
+  end
+
+  defp reachable([], _root, _graph, seen), do: seen
+
+  defp reachable([path | rest], root, graph, seen) do
+    if MapSet.member?(seen, path) do
+      reachable(rest, root, graph, seen)
+    else
+      children = Enum.map(Map.fetch!(graph, path), &Path.expand(&1, root))
+      reachable(children ++ rest, root, graph, MapSet.put(seen, path))
+    end
   end
 
   defp declaration(root, path) do

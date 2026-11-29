@@ -359,23 +359,76 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp valid_materialization?(%{
          "status" => "ok",
          "required" => required,
-         "path_dependencies" => path_dependencies
+         "path_dependencies" => path_dependencies,
+         "path_projects" => path_projects
        })
        when is_list(required) and is_list(path_dependencies) do
     valid_declarations?(path_dependencies) and
-      Enum.all?(required, fn
-        %{"app" => app, "path" => path, "kind" => kind, "locked" => locked} ->
-          is_binary(app) and app != "" and is_binary(path) and Path.type(path) == :absolute and
-            kind in ["path", "remote"] and is_boolean(locked)
-
-        _other ->
-          false
-      end)
+      Enum.all?(path_dependencies, &(&1["kind"] == "path")) and
+      valid_path_projects?(path_projects, path_dependencies) and
+      Enum.all?(required, &valid_required?/1) and
+      complete_path_graph?(required, path_dependencies)
   end
 
   defp valid_materialization?(_materialization), do: false
 
-  defp reusable_observation?(%{"materialization" => %{"status" => "ok"}}), do: true
+  defp valid_required?(%{"app" => app, "path" => path, "kind" => kind, "locked" => locked}) do
+    is_binary(app) and app != "" and is_binary(path) and Path.type(path) == :absolute and
+      kind in ["path", "remote"] and is_boolean(locked)
+  end
+
+  defp valid_required?(_entry), do: false
+
+  defp complete_path_graph?(required, dependencies) do
+    selected = for %{"kind" => "path"} = entry <- required, do: {entry["app"], entry["path"]}
+    declared = Enum.map(dependencies, &{&1["app"], &1["path"]})
+    apps = Enum.map(required, & &1["app"])
+
+    Enum.sort(selected) == Enum.sort(declared) and length(apps) == length(Enum.uniq(apps))
+  end
+
+  defp valid_path_projects?(%{"status" => "unknown", "reason" => reason}, _dependencies),
+    do: is_binary(reason)
+
+  defp valid_path_projects?(%{"status" => "ok", "projects" => projects}, dependencies)
+       when is_list(projects) do
+    apps = Enum.map(dependencies, & &1["app"])
+
+    Enum.all?(projects, &valid_path_project?/1) and
+      Enum.sort(Enum.map(projects, & &1["app"])) == Enum.sort(apps) and
+      length(apps) == length(Enum.uniq(apps))
+  end
+
+  defp valid_path_projects?(_projects, _dependencies), do: false
+
+  defp valid_path_project?(%{
+         "app" => app,
+         "direct" => direct,
+         "mix_digest" => mix_digest,
+         "context" => %{"env" => env, "target" => target},
+         "paths" => %{"root" => root} = paths,
+         "lock" => lock,
+         "declarations" => declarations,
+         "semantic_config" => config
+       })
+       when is_binary(app) and is_boolean(direct) and is_binary(env) and is_binary(target) and
+              is_binary(root) and is_list(declarations) and is_map(config) do
+    valid_path_project_details?(app, mix_digest, root, paths, lock, declarations, config)
+  end
+
+  defp valid_path_project?(_project), do: false
+
+  defp valid_path_project_details?(app, mix_digest, root, paths, lock, declarations, config) do
+    app != "" and Path.type(root) == :absolute and Hash.valid?(mix_digest) and
+      valid_paths?(paths, root) and valid_lock?(lock) and valid_declarations?(declarations) and
+      valid_configuration?(config)
+  end
+
+  defp reusable_observation?(%{
+         "materialization" => %{"status" => "ok", "path_projects" => %{"status" => "ok"}}
+       }),
+       do: true
+
   defp reusable_observation?(_observation), do: false
 
   defp valid_paths?(paths, root) do
@@ -601,9 +654,13 @@ defmodule Blitz.MixWorkspace.MixInspector do
       when is_pid(lease) and is_reference(token) ->
         # Raw dependency declarations can contain credentials. Keep observations
         # with explicit dependency environments in the invocation-local memo only.
+        observation = record["observation"]
+        graph = observation["materialization"]
+
         declarations =
-          record["observation"]["declarations"] ++
-            record["observation"]["materialization"]["path_dependencies"]
+          observation["declarations"] ++
+            graph["path_dependencies"] ++
+            Enum.flat_map(graph["path_projects"]["projects"], & &1["declarations"])
 
         if Enum.all?(declarations, &(&1["system_env"] == [])) and
              byte_size(JSON.encode!(record)) < @maximum_response - 1 do
@@ -621,47 +678,70 @@ defmodule Blitz.MixWorkspace.MixInspector do
   # An explicit config-input contract may narrow local reads, but the actual
   # validation fingerprint is always the complete task input fingerprint.
   defp dependency_guard(observation, opts) do
-    required = observation["materialization"]["required"]
+    graph = observation["materialization"]
+    projects = Map.new(graph["path_projects"]["projects"], &{&1["app"], &1})
+
+    # Guard the configured input surface, including external config and custom locks.
+    required = graph["required"]
     roots = Enum.map(required, & &1["path"])
-    file_opts = Keyword.take(opts, [:store_dir, :counters, :observation_cache])
+
+    file_opts =
+      Keyword.take(opts, [:store_dir, :counters, :observation_cache]) ++
+        [declared_roots: Enum.uniq(roots)]
 
     required
-    |> Enum.sort_by(& &1["path"])
+    |> Enum.sort_by(& &1["app"])
     |> Enum.reduce_while([], fn entry, acc ->
-      case dependency_digest(entry, roots, file_opts, opts[:inspection_inputs]) do
-        digest when is_binary(digest) -> {:cont, [{entry["path"], digest} | acc]}
+      project = projects[entry["app"]]
+
+      case dependency_digest(entry, project, file_opts, opts[:inspection_inputs]) do
+        digest when is_binary(digest) -> {:cont, [{entry["app"], entry["path"], digest} | acc]}
         _unknown -> {:halt, nil}
       end
     end)
     |> case do
       nil -> nil
-      values -> Hash.hash("mix-inspection-dependencies", values)
+      values -> Hash.hash("resolved-mix-inspection-dependencies", values)
     end
   end
 
-  defp dependency_digest(entry, roots, opts, declared) do
-    case FileFingerprint.canonical_root(entry["path"]) do
-      {:ok, canonical} ->
-        dependency_files(
-          entry["kind"],
-          canonical,
-          Keyword.put(opts, :declared_roots, roots),
-          declared
-        )
+  defp dependency_digest(
+         %{"kind" => "path", "path" => path},
+         %{"paths" => %{"root" => root} = paths} = project,
+         opts,
+         declared
+       ) do
+    expected = [{paths["mix"], project["mix_digest"]}, {paths["lock"], project["lock"]["digest"]}]
+
+    case FileFingerprint.canonical_root(path) do
+      {:ok, ^root} ->
+        dependency_files(root, paths, Keyword.put(opts, :expected_contents, expected), declared)
 
       _other ->
         nil
     end
   end
 
-  defp dependency_files("path", root, opts, nil), do: FileFingerprint.path_tree(root, opts)
+  defp dependency_digest(%{"kind" => "remote", "path" => path}, nil, opts, declared) do
+    case FileFingerprint.canonical_root(path) do
+      {:ok, root} -> dependency_files(root, nil, opts, declared)
+      _other -> nil
+    end
+  end
 
-  defp dependency_files(_kind, root, opts, declared) do
-    paths =
-      ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"] ++ List.wrap(declared)
+  defp dependency_digest(_entry, _paths, _opts, _declared), do: nil
 
-    input = FileFingerprint.inputs(root, paths, opts)
-    if input.reasons == [], do: input.hash
+  defp dependency_files(root, paths, opts, nil) when is_map(paths),
+    do: FileFingerprint.path_tree(root, opts ++ FileFingerprint.configured_opts(root, paths))
+
+  defp dependency_files(root, paths, opts, declared) do
+    defaults = ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"]
+    configured = if paths, do: [paths["mix"], paths["lock"] | paths["config"]], else: []
+    input = FileFingerprint.inputs(root, defaults ++ configured ++ List.wrap(declared), opts)
+    expected = Keyword.get(opts, :expected_contents, [])
+
+    if input.reasons == [] and FileFingerprint.matches_contents?(input.entries, root, expected),
+      do: input.hash
   end
 
   defp increment(opts, key) do

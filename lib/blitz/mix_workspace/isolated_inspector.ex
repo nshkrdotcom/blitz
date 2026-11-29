@@ -4,7 +4,8 @@
 defmodule Blitz.MixWorkspace.IsolatedInspector do
   @moduledoc false
 
-  alias Mix.Dep.Converger
+  alias Mix.Dep
+  alias Mix.Dep.{Converger, Loader}
 
   @schema "blitz-mix-inspection-v2"
   @limit 8 * 1024 * 1024
@@ -77,20 +78,8 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     declarations = declarations(Keyword.get(config, :deps, []), root, lock)
     aliases = aliases(Keyword.get(config, :aliases, []))
     {semantic_config, opaque_tasks} = semantic_config(config)
-    paths = paths(config, root, lockfile)
-
-    {format_patterns, formatter_configs, format_opaque} =
-      formatter_inputs(root, paths, request["args"])
-
-    {credo_patterns, credo_opaque} = credo_inputs(root, paths)
-
-    paths =
-      paths
-      |> Map.put("format_patterns", format_patterns)
-      |> Map.put("credo_patterns", credo_patterns)
-      |> Map.update!("config", &Enum.uniq(&1 ++ formatter_configs))
-
-    opaque_tasks = Enum.uniq(opaque_tasks ++ format_opaque ++ credo_opaque)
+    {paths, input_opaque} = observed_paths(config, root, lockfile, request["args"])
+    opaque_tasks = Enum.uniq(opaque_tasks ++ input_opaque)
 
     data = %{
       "schema" => @schema,
@@ -112,6 +101,20 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     }
 
     {data, lock}
+  end
+
+  defp observed_paths(config, root, lockfile, args) do
+    paths = paths(config, root, lockfile)
+    {format_patterns, formatter_configs, format_opaque} = formatter_inputs(root, paths, args)
+    {credo_patterns, credo_opaque} = credo_inputs(root, paths)
+
+    paths =
+      paths
+      |> Map.put("format_patterns", format_patterns)
+      |> Map.put("credo_patterns", credo_patterns)
+      |> Map.update!("config", &Enum.uniq(&1 ++ formatter_configs))
+
+    {paths, format_opaque ++ credo_opaque}
   end
 
   defp ensure_cli_context(request) do
@@ -677,13 +680,14 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     target = Atom.to_string(Mix.target())
     applicable = Enum.filter(declarations, &applicable?(&1, env, target))
 
-    {required, path_dependencies} =
+    {required, path_dependencies, path_projects} =
       resolved_materialization(applicable, lock, paths, env, target, request)
 
     %{
       "status" => "ok",
       "required" => required,
       "path_dependencies" => path_dependencies,
+      "path_projects" => path_projects,
       "env" => env,
       "target" => target
     }
@@ -693,41 +697,59 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     :throw, {:unknown, reason} -> %{"status" => "unknown", "reason" => reason}
   end
 
-  defp resolved_materialization([], _lock, _paths, _env, _target, _request), do: {[], []}
+  defp resolved_materialization([], _lock, _paths, _env, _target, _request),
+    do: {[], [], %{"status" => "ok", "projects" => []}}
 
   defp resolved_materialization(applicable, lock, paths, env, target, request) do
     # Mix supplies the actual applicable dependency graph when its checkouts are
     # available. The literal Hex closure below also retains missing fetchable
     # nodes; unrelated lock keys never enter the required set.
-    loaded = load_dependencies(env, target, lock, paths, request)
+    {loaded, path_projects} = load_dependencies(env, target, lock, paths, request)
     loaded_by_app = Map.new(loaded, &{Atom.to_string(Map.fetch!(&1, :app)), &1})
     roots = Map.new(applicable, &{&1["app"], &1})
 
     resolution = %{roots: roots, loaded: loaded_by_app, lock: lock, paths: paths, target: target}
     {required, _seen} = collect_required(applicable, resolution, env, %{}, %{})
 
-    required = required |> Map.values() |> Enum.sort_by(& &1["app"])
+    required =
+      loaded
+      |> Enum.reduce(required, &include_resolved(&1, &2, lock))
+      |> Map.values()
+      |> Enum.sort_by(& &1["app"])
 
     path_dependencies =
-      for dependency <- loaded, Map.get(dependency, :scm) == Mix.SCM.Path do
-        options = Map.get(dependency, :opts, [])
-        destination = Keyword.fetch!(options, :dest)
+      loaded
+      |> Enum.filter(&(&1.scm == Mix.SCM.Path))
+      |> Enum.map(&resolved_path_declaration(&1, paths["root"], lock))
 
-        options =
-          options
-          |> Keyword.drop([:build, :dest, :lock, :checkout, :app_properties])
-          |> Keyword.put(:path, destination)
+    {required, path_dependencies, path_projects}
+  end
 
-        options =
-          if Map.get(dependency, :system_env, []) == [],
-            do: options,
-            else: Keyword.put(options, :system_env, dependency.system_env)
+  defp include_resolved(dependency, required, lock) do
+    validate_resolved(dependency)
+    app = Atom.to_string(dependency.app)
+    kind = if dependency.scm == Mix.SCM.Path, do: "path", else: "remote"
 
-        declarations([{dependency.app, dependency.requirement, options}], paths["root"], lock)
-        |> hd()
-      end
+    Map.put(required, app, %{
+      "app" => app,
+      "kind" => kind,
+      "path" => Path.expand(Keyword.fetch!(dependency.opts, :dest)),
+      "locked" => kind == "path" or Map.has_key?(lock, app)
+    })
+  end
 
-    {required, path_dependencies}
+  defp resolved_path_declaration(dependency, root, lock) do
+    options =
+      dependency.opts
+      |> Keyword.drop([:build, :dest, :lock, :checkout, :app_properties])
+      |> Keyword.put(:path, Keyword.fetch!(dependency.opts, :dest))
+
+    options =
+      if dependency.system_env == [],
+        do: options,
+        else: Keyword.put(options, :system_env, dependency.system_env)
+
+    declarations([{dependency.app, dependency.requirement, options}], root, lock) |> hd()
   end
 
   defp load_dependencies(env, target, lock, paths, request) do
@@ -752,9 +774,114 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
         if current_declarations != request["declarations"],
           do: fail("unstable_dynamic_declarations")
 
-        Converger.converge(opts)
+        # Capture metadata in the same project stack, argv and scoped system
+        # environment used by Mix's dependency loader. Do not launch a synthetic
+        # standalone Mix command for each dependency or converge its graph again.
+        converge_with_projects(opts, lock, request)
       end
     )
+  end
+
+  defp converge_with_projects(opts, lock, request) do
+    {loaded, before, _lock} =
+      Converger.converge(%{}, nil, opts, fn dependency, observed, current_lock ->
+        observed = remember_path_project(dependency, observed, lock, request)
+        {dependency, observed, current_lock}
+      end)
+
+    {loaded, resolved_path_projects(loaded, before, lock, request)}
+  end
+
+  defp remember_path_project(%Dep{scm: Mix.SCM.Path} = dependency, observed, lock, request) do
+    Map.put(observed, dependency.app, path_project(dependency, lock, request))
+  end
+
+  defp remember_path_project(_dependency, observed, _lock, _request), do: observed
+
+  defp resolved_path_projects(loaded, before, lock, request) do
+    projects =
+      for %Dep{scm: Mix.SCM.Path} = dependency <- loaded do
+        unless Dep.mix?(dependency), do: fail("unsupported_path_project_manager")
+
+        case {Map.get(before, dependency.app), path_project(dependency, lock, request)} do
+          {{:ok, project}, {:ok, project}} ->
+            Map.put(project, "direct", dependency.top_level)
+
+          {{:unknown, reason}, _after} ->
+            fail(reason)
+
+          {_before, {:unknown, reason}} ->
+            fail(reason)
+
+          _other ->
+            fail("unstable_or_unavailable_path_project")
+        end
+      end
+
+    %{"status" => "ok", "projects" => Enum.sort_by(projects, & &1["app"])}
+  catch
+    :throw, {:unknown, reason} -> %{"status" => "unknown", "reason" => reason}
+  end
+
+  defp path_project(dependency, lock, request) do
+    root = Keyword.fetch!(dependency.opts, :dest)
+    mixfile = Path.join(root, "mix.exs")
+    before = project_digest(mixfile)
+
+    # Mix changes Mix.env independently of the process's MIX_ENV. Retain the
+    # actual consumer argv and scope system_env as Mix's loader does.
+    project =
+      Loader.with_system_env(dependency, fn ->
+        read_path_project(dependency, root, lock, request)
+      end)
+
+    unless before == project_digest(mixfile), do: fail("path_project_mutated_mixfile")
+    {:ok, Map.put(project, "mix_digest", before)}
+  rescue
+    _error -> {:unknown, "path_project_inspection_failed"}
+  catch
+    :throw, {:unknown, reason} -> {:unknown, reason}
+  end
+
+  defp project_digest(mixfile) do
+    case File.stat(mixfile) do
+      {:ok, %{type: :regular, size: size}} when size <= @limit -> digest(File.read!(mixfile))
+      _other -> fail("unsupported_path_project_file")
+    end
+  end
+
+  defp read_path_project(dependency, root, lock, request) do
+    previous_env = Mix.env()
+
+    try do
+      Mix.env(Keyword.get(dependency.opts, :env) || :prod)
+
+      # Read the project's own lock and input paths before inherited overrides.
+      # The resolved declaration and consumer config bind the actual overrides.
+      Mix.Project.in_project(dependency.app, root, [], fn _module ->
+        path_project_data(dependency, Mix.Project.config(), lock, request)
+      end)
+    after
+      Mix.env(previous_env)
+    end
+  end
+
+  defp path_project_data(dependency, config, lock, request) do
+    ensure_version(config)
+    root = File.cwd!()
+    lockfile = path(Keyword.get(config, :lockfile, "mix.lock"), root)
+    {_own_lock, lock_state} = read_lock(lockfile)
+    {semantic_config, _opaque_tasks} = semantic_config(config)
+    {paths, _opaque} = observed_paths(config, root, lockfile, request["args"])
+
+    %{
+      "app" => Atom.to_string(dependency.app),
+      "context" => %{"env" => Atom.to_string(Mix.env()), "target" => Atom.to_string(Mix.target())},
+      "paths" => paths,
+      "lock" => lock_state,
+      "declarations" => declarations(Keyword.get(config, :deps, []), root, lock),
+      "semantic_config" => %{"common" => semantic_config["common"]}
+    }
   end
 
   defp collect_required([], _resolution, _env, required, seen), do: {required, seen}

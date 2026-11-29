@@ -174,8 +174,17 @@ and content reads. Task readiness and post-execution verification each construct
 a fresh observation. File contents and configuration guards are not replaced by
 a clean-Git shortcut.
 
+The isolated Mix inspector returns the selected dependency graph and the metadata
+of its path projects in the consumer's actual dependency environment and argv.
+It collects path metadata around Mix's dependency loading, not by launching
+standalone Mix inspectors with synthetic dependency environments. Changed or
+unavailable metadata fails closed. Validation hashes current files for each
+selected path root and includes the selected graph in the closure identity.
+This changes closure keys: older v2 evidence remains audit history but will not
+match the new identities.
+
 A standard live prerequisite checks the guarded resolved materialization graph
-and current required paths, without recursively constructing validation identities.
+and current required paths, without constructing validation identities.
 It cannot authorize a validation skip. Task readiness and verification still
 observe the complete applicable dependency closure independently. A guarded
 configuration hit can use the first file snapshot when its input options already
@@ -187,7 +196,7 @@ exact argv/env, toolchain and dependency context. For conventional projects that
 do not inspect arbitrary source/test files in `project/0` or config helpers,
 `impact_policy: [inspection_inputs: []]` opts into a narrower configuration
 contract. Mix files, locks, config and discovered formatter/Credo configuration
-remain inputs; list additional files or directories read by configuration,
+remain inputs, including the resolved path projects' configured input paths; list additional files or directories read by configuration,
 relative to each inspected project. Workspace invalidators still apply. This
 contract only narrows configuration inspection, never task fingerprints. Do not
 opt in for dynamic configuration that reads undeclared inputs. Keep dependency

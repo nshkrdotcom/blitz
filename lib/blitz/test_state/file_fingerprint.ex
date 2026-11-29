@@ -32,10 +32,29 @@ defmodule Blitz.TestState.FileFingerprint do
     end
   end
 
+  @doc false
+  def configured_opts(root, paths) do
+    [
+      mixfile: paths["mix"] || "mix.exs",
+      lockfile: paths["lock"],
+      config_paths: [".formatter.exs", ".credo.exs" | paths["config"]],
+      source_paths: paths["source"],
+      test_paths: paths["test"],
+      docs_paths: paths["docs"],
+      format_patterns: Map.get(paths, "format_patterns", []),
+      credo_patterns: Map.get(paths, "credo_patterns", []),
+      explicit_paths:
+        Enum.reject(paths["source"] ++ paths["test"] ++ paths["docs"], &within?(&1, root)) ++
+          Map.get(paths, "docs_inputs", []),
+      excluded_paths: paths["outputs"]
+    ]
+  end
+
   @spec path_tree(String.t(), keyword()) :: String.t() | nil
   def path_tree(path, opts \\ []) do
     with {:ok, root} <- canonical_root(path),
-         {:ok, entries, _counters, [], _opts} <- read_snapshot(root, opts, 1) do
+         {:ok, entries, _counters, [], _opts} <- read_snapshot(root, opts, 1),
+         true <- matches_contents?(entries, root, Keyword.get(opts, :expected_contents, [])) do
       category_hash(entries, "files")
     else
       _unknown -> nil
@@ -88,6 +107,15 @@ defmodule Blitz.TestState.FileFingerprint do
       counters: counters,
       reasons: reasons
     }
+  end
+
+  @doc false
+  def matches_contents?(entries, root, expected) do
+    Enum.all?(expected, fn {path, digest} ->
+      entry = entries[relative_key(root, Path.expand(path, root))]
+      status = if is_nil(digest), do: :missing, else: :present
+      match?(%{status: ^status, content_digest: ^digest}, entry)
+    end)
   end
 
   defp snapshot(root, project_path, opts, retries) do

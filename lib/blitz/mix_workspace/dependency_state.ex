@@ -34,7 +34,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     {keys, context} =
       Enum.reduce(commands, {%{}, context}, fn {id, command}, {keys, context} ->
-        {key, context} = enumerate(command, id, context, %{})
+        {key, context} = enumerate(command, id, context)
         {Map.put(keys, id, key), context}
       end)
 
@@ -54,7 +54,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp snapshot_with_cache(workspace, command, opts) do
     context = observation_context(workspace, opts)
-    {key, context} = enumerate(command, command.id, context, %{})
+    {key, context} = enumerate(command, command.id, context)
     state(key, command.id, context)
   end
 
@@ -302,7 +302,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     unambiguous? and (lock["status"] == "missing" or missing_checkout?)
   end
 
-  defp enumerate(command, public_id, context, visiting) do
+  defp enumerate(command, public_id, context) do
     inspection_command = inspection_command(command, context.opts)
 
     root_result =
@@ -317,10 +317,6 @@ defmodule Blitz.MixWorkspace.DependencyState do
     key = {root, context_hash(inspection_command, context.opts)}
 
     cond do
-      Map.has_key?(visiting, root) ->
-        node = unknown_node(root, public_id, {:dependency_cycle, root})
-        {key, %{context | nodes: Map.put(context.nodes, key, node)}}
-
       Map.has_key?(context.nodes, key) ->
         {key, context}
 
@@ -331,16 +327,22 @@ defmodule Blitz.MixWorkspace.DependencyState do
          %{context | nodes: Map.put(context.nodes, key, unknown_node(root, public_id, reason))}}
 
       true ->
-        inspect_node(key, public_id, inspection_command, context, visiting)
+        inspect_node(key, public_id, inspection_command, context)
     end
   end
 
-  defp inspect_node({root, _context_hash} = key, public_id, inspection_command, context, visiting) do
+  defp inspect_node(key, public_id, inspection_command, context) do
     {node, context} = observe_locked_node(key, public_id, inspection_command, context)
     context = %{context | nodes: Map.put(context.nodes, key, node)}
-    visiting = Map.put(visiting, root, true)
-    {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
-    node = %{node | edges: edges}
+    {edges, context, reasons} = enumerate_edges(node, inspection_command, context, key)
+
+    node = %{
+      node
+      | edges: edges,
+        reasons: node.reasons ++ reasons,
+        stability_reasons: node.stability_reasons ++ reasons
+    }
+
     {key, %{context | nodes: Map.put(context.nodes, key, node)}}
   end
 
@@ -348,7 +350,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     observe = fn -> observe_node(root, public_id, command, context) end
 
     # One inspection per identical invocation-local context; independent roots
-    # and contexts never hold this lock while recursively visiting children.
+    # and contexts never hold this lock while hashing dependency inputs.
     case context.opts[:memo] do
       nil ->
         observe.()
@@ -429,56 +431,112 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp config_input_hash(_basic, _hash, _inputs), do: nil
 
-  defp enumerate_edges(%{inspection: nil}, _command, context, _visiting), do: {[], context}
+  # The child returns the converged path closure in the consumer's context.
+  # A dependency node is a current file observation plus that metadata, not a
+  # second independent Mix project/graph evaluation. Every selected path is
+  # represented once under the consumer key, including transitive paths.
+  defp enumerate_edges(%{inspection: nil}, _command, context, _key), do: {[], context, []}
 
-  defp enumerate_edges(node, command, context, visiting) do
-    declarations =
-      Enum.map(node.inspection["declarations"], &{&1, true}) ++
-        Enum.map(
-          Map.get(node.inspection["materialization"], "path_dependencies", []),
-          &{&1, false}
-        )
+  defp enumerate_edges(node, command, context, key) do
+    case node.inspection["materialization"] do
+      %{"status" => "ok", "path_projects" => %{"status" => "ok", "projects" => projects}} = graph ->
+        declarations = Map.new(graph["path_dependencies"], &{&1["app"], &1})
+        roots = Enum.map(projects, & &1["paths"]["root"])
 
-    declarations
-    |> Enum.filter(fn {declaration, direct?} ->
+        {edges, context} =
+          Enum.map_reduce(projects, context, fn project, context ->
+            declaration = Map.fetch!(declarations, project["app"])
+            observe_dependency(node, command, context, key, project, declaration, roots)
+          end)
+
+        {edges, context, []}
+
+      %{"status" => "ok", "path_projects" => %{"status" => "unknown", "reason" => reason}} ->
+        {[], context, [{:path_project_inspection, reason}]}
+
+      _unknown ->
+        # An unresolved path graph cannot establish declaration stability for
+        # acquisition either. Remote-only acquisition retains its separate
+        # post-lock contract when no path closure is known.
+        if applicable_path_dependency?(node, command),
+          do: {[], context, [:unknown_path_dependency_graph]},
+          else: {[], context, []}
+    end
+  end
+
+  defp applicable_path_dependency?(node, command) do
+    Enum.any?(node.inspection["declarations"], fn declaration ->
       declaration["kind"] == "path" and
-        (not direct? or applicable_declaration?(declaration, node.inspection, command))
+        applicable_declaration?(declaration, node.inspection, command)
     end)
-    |> Enum.uniq_by(fn {declaration, _direct?} ->
-      {declaration["app"], declaration["path"], declaration["env"], declaration["system_env"]}
-    end)
-    |> Enum.reduce({[], context}, fn {declaration, direct?}, {edges, context} ->
-      path = declaration["path"]
-      env = Map.new(command.env) |> Map.put("MIX_ENV", declaration["env"])
+  end
 
-      env =
-        Enum.reduce(declaration["system_env"], env, fn [key, value], acc ->
-          Map.put(acc, key, value)
-        end)
+  defp observe_dependency(node, command, context, consumer_key, project, declaration, roots) do
+    path = declaration["path"]
+    root = project["paths"]["root"]
+    id = active_id(root, context.active)
+    key = {root, consumer_key, project["app"]}
 
-      child = %{command | cd: path, env: Enum.sort(env), args: ["compile"]}
+    child =
+      cond do
+        FileFingerprint.canonical_root(path) != {:ok, root} ->
+          unknown_node(root, id, :changed_path_dependency_root)
 
-      child_opts =
-        context.opts
-        |> Keyword.delete(:inspection_command)
-        |> Keyword.put(:project_argv, Keyword.get(context.opts, :project_argv, command.args))
-        |> Keyword.put(
-          :resolution_lockfile,
-          node.inspection["resolution_lockfile"] || node.inspection["paths"]["lock"]
-        )
-        |> Keyword.put(
-          :resolution_lock_hash,
-          (node.inspection["resolution_lock"] || node.inspection["lock"])["digest"]
-        )
+        root == node.root ->
+          unknown_node(root, id, {:dependency_cycle, root})
 
-      {key, child_context} =
-        enumerate(child, active_id(path, context.active), %{context | opts: child_opts}, visiting)
+        true ->
+          dependency_node(node, command, context, project, declaration, roots, id)
+      end
 
-      context = %{child_context | opts: context.opts}
-      edge = %{identity: declaration, key: key, root: elem(key, 0), direct?: direct?}
-      {[edge | edges], context}
-    end)
-    |> then(fn {edges, context} -> {Enum.reverse(edges), context} end)
+    edge = %{identity: declaration, key: key, root: root, direct?: project["direct"]}
+    {edge, %{context | nodes: Map.put(context.nodes, key, child)}}
+  end
+
+  defp dependency_node(node, command, context, project, declaration, roots, id) do
+    root = project["paths"]["root"]
+
+    opts =
+      configured_file_opts(context, root, project["paths"])
+      |> Keyword.put(:declared_roots, Enum.sort(Enum.uniq(Map.keys(context.active) ++ roots)))
+
+    basic = FileFingerprint.project(root, ".", opts)
+
+    expected = [
+      {project["paths"]["mix"], project["mix_digest"]},
+      {project["paths"]["lock"], project["lock"]["digest"]}
+    ]
+
+    reasons =
+      if FileFingerprint.matches_contents?(basic.entries, root, expected),
+        do: basic.unknown_reasons,
+        else: [:inspection_mutated_inputs | basic.unknown_reasons]
+
+    env =
+      Enum.reduce(declaration["system_env"], Map.new(command.env), fn [name, value], env ->
+        Map.put(env, name, value)
+      end)
+
+    # Mix.env is carried separately in the evaluated project context. The OS
+    # MIX_ENV remains the consumer's explicit environment unless system_env
+    # overrides it, just as during the actual Mix dependency load.
+    inspection =
+      project
+      |> Map.put("toolchain", node.inspection["toolchain"])
+      |> Map.put("toolchain_identity", node.inspection["toolchain_identity"])
+
+    %{
+      root: root,
+      id: id,
+      basic: basic,
+      inspection: inspection,
+      extra_hash: node.extra_hash,
+      command: %{command | cd: root, env: Enum.sort(env)},
+      edges: [],
+      reasons: reasons,
+      stability_reasons: reasons,
+      context_hash: Hash.hash("resolved-path-context", {declaration, project["context"]})
+    }
   end
 
   defp build_node(root, id, basic, extra, {:ok, inspection, origin}, command, context) do
@@ -490,11 +548,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     {refined, file_reasons} =
       refine_observation(basic, opts, extra, inspection, origin, command, context.opts)
 
-    missing_locks =
-      for dep <- inspection["declarations"],
-          dep["kind"] != "path" and is_nil(dep["lock"]) and
-            applicable_declaration?(dep, inspection, command),
-          do: {:unresolved_dependency, dep["app"]}
+    missing_locks = missing_dependency_locks(inspection, command)
 
     %{
       root: root,
@@ -523,6 +577,21 @@ defmodule Blitz.MixWorkspace.DependencyState do
       stability_reasons: [reason | basic.unknown_reasons ++ extra.reasons],
       context_hash: context_hash(command, context.opts)
     }
+  end
+
+  defp missing_dependency_locks(inspection, command) do
+    direct =
+      for dep <- inspection["declarations"],
+          dep["kind"] != "path" and is_nil(dep["lock"]) and
+            applicable_declaration?(dep, inspection, command),
+          do: {:unresolved_dependency, dep["app"]}
+
+    resolved =
+      for %{"kind" => "remote", "locked" => false, "app" => app} <-
+            Map.get(inspection["materialization"], "required", []),
+          do: {:unresolved_dependency, app}
+
+    Enum.uniq(direct ++ resolved)
   end
 
   # On a guarded cache hit, the first snapshot already used the resolved
@@ -681,7 +750,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     result =
       if reasons == [],
         do:
-          Hash.safe_hash("dependency-closure:" <> Atom.to_string(mode), %{
+          Hash.safe_hash("resolved-dependency-closure:" <> Atom.to_string(mode), %{
             own: own_identity(node, mode),
             children: Enum.sort(children)
           }),
@@ -710,6 +779,13 @@ defmodule Blitz.MixWorkspace.DependencyState do
           else: {basic.mix_lock_hash, inspection["lock"], inspection["resolution_lock"]}
         )
     }
+
+    common =
+      if mode != :stability and is_map(inspection["materialization"]) do
+        Map.put(common, :resolved, inspection["materialization"]["required"])
+      else
+        common
+      end
 
     if mode == :source,
       do: Map.merge(common, %{source: basic.source_hash, other: basic.other_hash}),
@@ -872,23 +948,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp configured_file_opts(context, root, nil), do: file_opts(context, root)
 
-  defp configured_file_opts(context, root, paths) do
-    file_opts(context, root) ++
-      [
-        mixfile: paths["mix"] || "mix.exs",
-        lockfile: paths["lock"],
-        config_paths: [".formatter.exs", ".credo.exs" | paths["config"]],
-        source_paths: paths["source"],
-        test_paths: paths["test"],
-        docs_paths: paths["docs"],
-        format_patterns: Map.get(paths, "format_patterns", []),
-        credo_patterns: Map.get(paths, "credo_patterns", []),
-        explicit_paths:
-          Enum.reject(paths["source"] ++ paths["test"] ++ paths["docs"], &within?(&1, root)) ++
-            Map.get(paths, "docs_inputs", []),
-        excluded_paths: paths["outputs"]
-      ]
-  end
+  defp configured_file_opts(context, root, paths),
+    do: file_opts(context, root) ++ FileFingerprint.configured_opts(root, paths)
 
   defp file_opts(context, _root) do
     Keyword.take(context.opts, [:store_dir, :counters, :git_options, :observation_cache]) ++
