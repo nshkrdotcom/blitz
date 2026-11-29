@@ -146,14 +146,23 @@ defmodule Blitz.MixWorkspace.Impact do
       entries
       |> Enum.sort()
       |> Enum.map_reduce(%{}, fn {index, entry}, previous ->
+        config = MixWorkspace.task_config!(context.workspace, entry.task)
+        static? = static_command?(entry, config)
+
+        scope =
+          if static? and declared_reader?(entry, config),
+            do: %{reads: :all, writes: []},
+            else: %{reads: :all, writes: :all}
+
         item = %{
           index: index,
           entry: entry,
           predecessor: previous[entry.project],
           phase: :waiting,
-          scope: %{reads: :all, writes: :all},
+          scope: scope,
           prerequisites: [],
-          prerequisite_done?: false
+          prerequisite_done?: false,
+          resolved?: static?
         }
 
         {{index, item}, Map.put(previous, entry.project, index)}
@@ -1488,6 +1497,11 @@ defmodule Blitz.MixWorkspace.Impact do
       do: raise(ArgumentError, "command_mapper must preserve the project working directory")
 
     command
+  end
+
+  defp static_command?(entry, config) do
+    is_nil(entry.opts[:command_mapper]) and not is_function(config[:env]) and
+      not is_tuple(config[:env])
   end
 
   defp refresh_command(entry, context) do

@@ -356,8 +356,10 @@ defmodule Blitz.Scheduler do
   end
 
   defp reusable_sample?(state, cached, time) do
-    state.budget.platform == {:unix, :darwin} and not is_nil(cached) and
-      cached.status == :ok and time - cached.observed_at <= 250 and
+    ttl = if state.budget.platform == {:unix, :darwin}, do: 250, else: 100
+
+    not is_nil(cached) and
+      cached.status == :ok and time - cached.observed_at <= ttl and
       map_size(state.running) > 0 and is_nil(state.memory_wait.next_at)
   end
 

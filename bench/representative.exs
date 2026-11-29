@@ -74,7 +74,6 @@ defmodule Blitz.Bench.Representative do
       docs: [args: ["docs"], mix_env: "dev"],
       deps_get: [args: ["deps.get", "--check-locked"], preflight?: false]
     ]
-    |> Enum.map(fn {task, opts} -> {task, Keyword.put(opts, :env, [{"HEX_OFFLINE", "1"}])} end)
   end
 
   defp setup(fixture, root, projects, config, count) do
@@ -238,6 +237,8 @@ defmodule Blitz.Bench.Representative do
   defp sample(fixture, root, projects, config, count, scenario, mode, output, tasks, max_cpu) do
     unless File.read!(Path.join(fixture, ".blitz-benchmark-owned")) == "representative-v1\n",
       do: raise("not a generated representative fixture")
+
+    System.put_env("HEX_OFFLINE", "1")
 
     runner_opts =
       [announce?: false, emit_output?: false]
