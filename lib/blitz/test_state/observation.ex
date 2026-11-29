@@ -3,20 +3,18 @@ defmodule Blitz.TestState.Observation do
   alias Blitz.LocalLock
 
   def invalidate(opts, roots \\ :all) do
-    if table = opts[:observation_cache] do
-      case roots do
-        :all ->
-          :ets.update_counter(table, :opaque_epoch, 1, {:opaque_epoch, 0})
-
-        roots ->
-          Enum.each(roots, fn root ->
-            key = {:root_epoch, Path.expand(root)}
-            :ets.update_counter(table, key, 1, {key, 0})
-          end)
-      end
-    end
-
+    if table = opts[:observation_cache], do: invalidate_roots(table, roots)
     :ok
+  end
+
+  defp invalidate_roots(table, :all),
+    do: :ets.update_counter(table, :opaque_epoch, 1, {:opaque_epoch, 0})
+
+  defp invalidate_roots(table, roots) do
+    Enum.each(roots, fn root ->
+      key = {:root_epoch, Path.expand(root)}
+      :ets.update_counter(table, key, 1, {key, 0})
+    end)
   end
 
   def read(opts, identity, fun), do: read_composite(opts, identity, fn _ -> fun.() end)
@@ -30,18 +28,17 @@ defmodule Blitz.TestState.Observation do
         key = {:input_fact, identity}
 
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
-          before = epochs(table, identity)
-
-          case :ets.lookup(table, key) do
-            [{^key, ^before, value}] ->
-              if opts[:fresh_observation?],
-                do: refresh(table, key, identity, before, opts, fun),
-                else: {value, :cached}
-
-            _ ->
-              refresh(table, key, identity, before, opts, fun)
-          end
+          cached_or_refresh(table, key, identity, opts, fun)
         end)
+    end
+  end
+
+  defp cached_or_refresh(table, key, identity, opts, fun) do
+    before = epochs(table, identity)
+
+    case {:ets.lookup(table, key), opts[:fresh_observation?]} do
+      {[{^key, ^before, value}], fresh?} when fresh? in [nil, false] -> {value, :cached}
+      _ -> refresh(table, key, identity, before, opts, fun)
     end
   end
 
@@ -99,16 +96,20 @@ defmodule Blitz.TestState.Observation do
         key = {:invocation_fact, identity}
 
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
-          case :ets.lookup(table, key) do
-            [{^key, value}] ->
-              value
-
-            [] ->
-              value = fun.()
-              :ets.insert(table, {key, value})
-              value
-          end
+          immutable_value(table, key, fun)
         end)
+    end
+  end
+
+  defp immutable_value(table, key, fun) do
+    case :ets.lookup(table, key) do
+      [{^key, value}] ->
+        value
+
+      [] ->
+        value = fun.()
+        :ets.insert(table, {key, value})
+        value
     end
   end
 end

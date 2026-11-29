@@ -5,7 +5,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   alias Blitz.Command
   alias Blitz.MixWorkspace.{Environment, IsolatedInspector}
-  alias Blitz.TestState.{FileFingerprint, Hash, Observation, Probe, Store}
+  alias Blitz.TestState.{FileFingerprint, Hash, Json, Observation, Probe, Store}
 
   @schema "blitz-mix-inspection-v2-config"
   @script Path.join(__DIR__, "inspector.exs")
@@ -52,34 +52,38 @@ defmodule Blitz.MixWorkspace.MixInspector do
         {:unknown, :inspection_cache_miss}
 
       opts[:dispatch_inspection?] ->
-        case :ets.lookup(opts[:memo], {:inspection_reply, slot}) do
-          [{{:inspection_reply, ^slot}, ^key, result, _root, before}] ->
-            if before == opts[:inspection_before],
-              do: finish_observation(command, result, opts),
-              else: {:unknown, :inspection_mutated_inputs}
-
-          [{{:inspection_reply, ^slot}, _old, _result, _root, _before}] ->
-            {:unknown, :inspection_inputs_changed}
-
-          [] ->
-            throw(
-              {:inspection_required,
-               %{
-                 slot: slot,
-                 key: key,
-                 root: root,
-                 command: command,
-                 pair: pair,
-                 restriction: restriction,
-                 opts: opts
-               }}
-            )
-        end
+        dispatch_inspection(command, root, pair, restriction, slot, key, opts)
 
       true ->
         result = run_inspector(command, root, pair, restriction, opts)
         Observation.invalidate(opts, [root | List.wrap(opts[:workspace_invalidators])])
         finish_observation(command, result, opts)
+    end
+  end
+
+  defp dispatch_inspection(command, root, pair, restriction, slot, key, opts) do
+    identity = {slot, key, opts[:inspection_before]}
+    resumed = Process.get(:blitz_resumed_inspections, %{})
+
+    case :ets.lookup(opts[:memo], {:inspection_reply, identity}) do
+      [{{:inspection_reply, ^identity}, result, _root}] ->
+        finish_observation(command, result, opts)
+
+      [] when is_map_key(resumed, slot) ->
+        {:unknown, :inspection_inputs_changed}
+
+      [] ->
+        throw(
+          {:inspection_required,
+           %{
+             identity: identity,
+             root: root,
+             command: command,
+             pair: pair,
+             restriction: restriction,
+             opts: opts
+           }}
+        )
     end
   end
 
@@ -387,7 +391,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   end
 
   defp decode_json(bytes) do
-    case Blitz.TestState.Json.decode(bytes) do
+    case Json.decode(bytes) do
       {:ok, decoded} when is_map(decoded) -> {:ok, decoded}
       _other -> {:unknown, :malformed_inspector_json}
     end
@@ -761,17 +765,21 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
         if Enum.all?(declarations, &(&1["system_env"] == [])) and
              byte_size(JSON.encode!(record)) < @maximum_response - 1 do
-          if owner == self() do
-            Store.put_inspection!(store, slot, record)
-          else
-            Process.put(:blitz_pending_inspections, [
-              {slot, record} | Process.get(:blitz_pending_inspections, [])
-            ])
-          end
+          defer_or_publish(store, slot, record)
         end
 
       _other ->
         :ok
+    end
+  end
+
+  defp defer_or_publish(store, slot, record) do
+    if store.owner == self() do
+      Store.put_inspection!(store, slot, record)
+    else
+      Process.put(:blitz_pending_inspections, [
+        {slot, record} | Process.get(:blitz_pending_inspections, [])
+      ])
     end
   end
 

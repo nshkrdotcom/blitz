@@ -8,7 +8,7 @@
   validated skips. Preserve independent-project read-only overlap, fail-fast
   active completion, process supervision, exact exit 124 versus deadline and
   bounded output. A skip/blocked command is not a fabricated successful Result.
-- V2 exact known current evidence is the only skip authority. Never restore a
+- V3 exact known current evidence is the only skip authority. Never restore a
   root-clean shortcut, manifest/baseline fallback or audit/NDJSON coverage scan.
   Pending revokes before attempts; failed/unverified outcomes defeat old passes.
   Verify inputs at readiness and after validation; never certify an untested
@@ -17,9 +17,9 @@
   explicitly declared with `required_outputs`; never restore artifacts.
 - Keep canonical transitive/external dependency identity and tagged uncertainty.
   Inspect deterministic trusted Mix config in a verified paired, run-owned child
-  using direct Mix APIs and bounded, correlated JSON frames. The child resets
-  request-local Mix state; configuration never depends on task argv.
-  parse literal lock AST only in the child, without evaluation or parent atoms.
+  using direct Mix APIs and bounded, correlated JSON frames. The child isolates
+  invocation-local Mix state; configuration never depends on task argv.
+  Parse literal lock AST only in the child, without evaluation or parent atoms.
   Never run aliases/app config/runtime startup just to inspect dependencies.
 - Opaque env callbacks/MFAs and command mappers require explicit semantic keys.
   Consumers declare repository-specific invalidators and external state. Keep

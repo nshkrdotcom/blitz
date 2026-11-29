@@ -19,7 +19,7 @@ defmodule Blitz.Runner do
         scheduler = Scheduler.start(self(), options, internal)
 
         try do
-          feed(scheduler, items, %{}, %{}, MapSet.new(), false, options[:fail_fast?])
+          feed(scheduler, items, %{}, %{}, %{}, false, options[:fail_fast?])
         after
           Scheduler.close(scheduler)
         end
@@ -39,7 +39,7 @@ defmodule Blitz.Runner do
 
   defp feed(scheduler, pending, running, results, blocked, failed?, fail_fast?) do
     pending =
-      Enum.reject(pending, &(MapSet.member?(blocked, &1.command.id) or (failed? and fail_fast?)))
+      Enum.reject(pending, &(Map.has_key?(blocked, &1.command.id) or (failed? and fail_fast?)))
 
     {ready, pending} =
       Enum.split_with(pending, &(is_nil(&1.predecessor) or Map.has_key?(results, &1.predecessor)))
@@ -65,20 +65,7 @@ defmodule Blitz.Runner do
           {item, running} = Map.pop!(running, ref)
 
           {results, blocked, failed?} =
-            case outcome do
-              {:ok, %Result{} = result} ->
-                if Result.failed?(result) do
-                  if fail_fast?,
-                    do: Enum.each(Map.keys(running), &Scheduler.cancel_queued(scheduler, &1))
-
-                  {Map.put(results, ref, result), MapSet.put(blocked, item.command.id), true}
-                else
-                  {Map.put(results, ref, result), blocked, failed?}
-                end
-
-              :canceled ->
-                {results, MapSet.put(blocked, item.command.id), failed?}
-            end
+            settle(outcome, item, running, {results, blocked, failed?}, scheduler, fail_fast?)
 
           Scheduler.acknowledge(scheduler, ref)
           feed(scheduler, pending, running, results, blocked, failed?, fail_fast?)
@@ -90,6 +77,27 @@ defmodule Blitz.Runner do
       end
     end
   end
+
+  defp settle(
+         {:ok, %Result{} = result},
+         item,
+         running,
+         {results, blocked, failed?},
+         scheduler,
+         fail_fast?
+       ) do
+    results = Map.put(results, item.index, result)
+
+    if Result.failed?(result) do
+      if fail_fast?, do: Enum.each(Map.keys(running), &Scheduler.cancel_queued(scheduler, &1))
+      {results, Map.put(blocked, item.command.id, true), true}
+    else
+      {results, blocked, failed?}
+    end
+  end
+
+  defp settle(:canceled, item, _running, {results, blocked, failed?}, _scheduler, _fail_fast?),
+    do: {results, Map.put(blocked, item.command.id, true), failed?}
 
   @doc false
   defdelegate validate_options!(opts), to: Scheduler

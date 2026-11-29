@@ -679,6 +679,7 @@ defmodule Blitz.TestState4Test do
         put_task(config, :compile,
           args: ["compile"],
           preflight?: false,
+          read_only?: true,
           required_outputs: ["_build/materialized"]
         )
 
@@ -792,6 +793,310 @@ defmodule Blitz.TestState4Test do
       assert is_integer(code) and code != 0
       assert_received {:observed, %{inspector_subprocesses: 0}}
     end)
+  end
+
+  @tag skip: not Blitz.ProcessExecution.supported?()
+  test "workspace owner death settles a live inspector and its private protocol" do
+    workspace(fn root, config ->
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, packet: 4, ip: {127, 0, 0, 1}])
+
+      {:ok, port} = :inet.port(listener)
+
+      project = Path.join(root, "mix.exs")
+
+      File.write!(
+        project,
+        """
+        {:ok, gate} = :gen_tcp.connect({127, 0, 0, 1}, #{port}, [:binary, active: false, packet: 4])
+        :ok = :gen_tcp.send(gate, :erlang.term_to_binary({System.pid(), :init.get_plain_arguments()}))
+        {:ok, "continue"} = :gen_tcp.recv(gate, 0)
+        """ <> File.read!(project)
+      )
+
+      parent = self()
+
+      sink = fn
+        :run_started, %{scheduler: scheduler} -> send(parent, {:workspace_scheduler, scheduler})
+        _event, _fields -> :ok
+      end
+
+      {owner, owner_ref} =
+        spawn_monitor(fn ->
+          Impact.run_many_internal!(
+            config,
+            [:test],
+            [runner_opts: @quiet],
+            event_sink: sink,
+            provider: RunnerFixture.provider()
+          )
+        end)
+
+      try do
+        assert_receive {:workspace_scheduler, scheduler}, 30_000
+        scheduler_ref = Process.monitor(scheduler)
+        assert {:ok, gate} = :gen_tcp.accept(listener, 10_000)
+        assert {:ok, receipt} = :gen_tcp.recv(gate, 0, 10_000)
+        {pid, argv} = :erlang.binary_to_term(receipt, [:safe])
+
+        [response] =
+          Enum.filter(Enum.map(argv, &List.to_string/1), &String.ends_with?(&1, "/response.json"))
+
+        directory = Path.dirname(response)
+        assert File.regular?(response <> ".request")
+        assert {_, 0} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^owner_ref, :process, ^owner, :killed}, 30_000
+        assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 30_000
+        assert {:error, :closed} = :gen_tcp.recv(gate, 0, 1_000)
+        assert {_, 1} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+        refute File.exists?(directory)
+
+        store = Store.new(root)
+        assert File.regular?(Path.join(store.root, ".owner/owner.json"))
+        assert Path.wildcard(Path.join(store.root, "workspaces/**/*.json")) == []
+      after
+        if Process.alive?(owner), do: Process.exit(owner, :kill)
+        :gen_tcp.close(listener)
+      end
+    end)
+  end
+
+  @tag skip: not Blitz.ProcessExecution.supported?()
+  test "an independent validation completes while an earlier reader inspects" do
+    workspace(fn root, config ->
+      create_project(root, "apps/alpha")
+
+      config =
+        config
+        |> put_task(:test,
+          args: ["test"],
+          mix_env: "test",
+          preflight?: false,
+          read_only?: true,
+          resources: %{cpu: 1, memory_mib: 384}
+        )
+        |> Keyword.put(:projects, [".", "apps/alpha"])
+
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      project = Path.join(root, "mix.exs")
+
+      File.write!(
+        project,
+        """
+        if Enum.any?(:init.get_plain_arguments(), &String.ends_with?(List.to_string(&1), "/response.json")) do
+          {:ok, gate} = :gen_tcp.connect({127, 0, 0, 1}, #{port}, [:binary, active: false])
+          {:ok, "go"} = :gen_tcp.recv(gate, 2)
+          :ok = :gen_tcp.close(gate)
+        end
+        """ <> File.read!(project)
+      )
+
+      parent = self()
+
+      sink = fn
+        :completed, %{id: "apps/alpha", failure_kind: nil} ->
+          send(parent, :alpha_executed)
+
+        :impact_metrics, fields ->
+          send(parent, {:inspection_metrics, fields})
+
+        _event, _fields ->
+          :ok
+      end
+
+      owner =
+        Task.async(fn ->
+          Impact.run_many_internal!(
+            config,
+            [:test],
+            [runner_opts: @quiet],
+            event_sink: sink,
+            provider: RunnerFixture.provider(2000, 4096)
+          )
+        end)
+
+      try do
+        assert {:ok, gate} = :gen_tcp.accept(listener, 10_000)
+        assert_receive :alpha_executed, 6_000
+        :ok = :gen_tcp.send(gate, "go")
+        :ok = :gen_tcp.close(gate)
+        assert [%{selected: 2, skipped: 0}] = Task.await(owner, 30_000)
+        assert_received {:inspection_metrics, %{inspector_subprocesses: 2}}
+      after
+        Task.shutdown(owner, :brutal_kill)
+        :gen_tcp.close(listener)
+      end
+    end)
+  end
+
+  @tag skip: not Blitz.ProcessExecution.supported?()
+  test "owner cancellation during terminal verification leaves the forced attempt pending" do
+    workspace(fn root, config ->
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      project = Path.join(root, "mix.exs")
+
+      File.write!(
+        project,
+        """
+        if File.exists?("_build/gate_terminal") do
+          {:ok, gate} = :gen_tcp.connect({127, 0, 0, 1}, #{port}, [:binary, active: false])
+          {:ok, "go"} = :gen_tcp.recv(gate, 2)
+        end
+        """ <> File.read!(project)
+      )
+
+      config = read_only_tasks(config, [:test])
+
+      mapper = fn command ->
+        %{
+          command
+          | command: "sh",
+            args: [
+              "-c",
+              "if test -f _build/trigger_terminal; then printf '\\n# changed\\n' >> mix.exs && touch _build/gate_terminal; fi"
+            ]
+        }
+      end
+
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "terminal cancellation",
+        runner_opts: @quiet
+      ]
+
+      provider = RunnerFixture.provider()
+
+      assert [%{selected: 1, executed_results: [%{reusable: true}]}] =
+               Impact.run_many_internal!(config, [:test], opts, provider: provider)
+
+      store = Store.new(root)
+      [record] = Path.wildcard(Path.join(store.root, "workspaces/*/records/**/*.json"))
+      assert %{"status" => "passed"} = record |> File.read!() |> JSON.decode!()
+      File.mkdir_p!(Path.join(root, "_build"))
+      File.touch!(Path.join(root, "_build/trigger_terminal"))
+      parent = self()
+
+      sink = fn
+        :run_started, %{scheduler: scheduler} -> send(parent, {:workspace_scheduler, scheduler})
+        :completed, %{id: ".", failure_kind: nil} -> send(parent, :validation_completed)
+        _event, _fields -> :ok
+      end
+
+      {owner, owner_ref} =
+        spawn_monitor(fn ->
+          Impact.run_many_internal!(config, [:test], Keyword.put(opts, :force, true),
+            event_sink: sink,
+            provider: provider
+          )
+        end)
+
+      try do
+        assert_receive {:workspace_scheduler, scheduler}, 30_000
+        scheduler_ref = Process.monitor(scheduler)
+        assert_receive :validation_completed, 10_000
+        assert {:ok, gate} = :gen_tcp.accept(listener, 10_000)
+        assert %{"status" => "pending"} = record |> File.read!() |> JSON.decode!()
+
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^owner_ref, :process, ^owner, :killed}, 30_000
+        assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 30_000
+        assert {:error, :closed} = :gen_tcp.recv(gate, 0, 1_000)
+        assert %{"status" => "pending"} = record |> File.read!() |> JSON.decode!()
+      after
+        if Process.alive?(owner), do: Process.exit(owner, :kill)
+        :gen_tcp.close(listener)
+      end
+    end)
+  end
+
+  @tag skip: not Blitz.ProcessExecution.supported?()
+  test "aggregate readers share matching inspections on one and two child budgets" do
+    for slots <- [1, 2] do
+      workspace(fn root, config ->
+        projects = ["apps/alpha", "apps/bravo"]
+
+        {:ok, listener} =
+          :gen_tcp.listen(0, [:binary, active: false, packet: 4, ip: {127, 0, 0, 1}])
+
+        {:ok, port} = :inet.port(listener)
+
+        Enum.each(projects, fn id ->
+          create_project(root, id)
+          path = Path.join([root, id, "mix.exs"])
+
+          File.write!(
+            path,
+            """
+            {:ok, gate} = :gen_tcp.connect({127, 0, 0, 1}, #{port}, [:binary, active: false, packet: 4])
+            :ok = :gen_tcp.send(gate, #{inspect(id)})
+            {:ok, "go"} = :gen_tcp.recv(gate, 0)
+            :ok = :gen_tcp.close(gate)
+            """ <> File.read!(path)
+          )
+        end)
+
+        config =
+          config
+          |> read_only_tasks([:docs])
+          |> Keyword.put(:projects, projects)
+
+        parent = self()
+
+        sink = fn
+          :impact_metrics, fields -> send(parent, {:inspection_metrics, fields})
+          :run_finished, fields -> send(parent, {:inspection_budget, fields.max_weight})
+          _event, _fields -> :ok
+        end
+
+        opts = [
+          command_mapper: &noop/1,
+          command_mapper_cache_key: "aggregate docs inspection",
+          impact_policy: [aggregate_docs_projects: projects],
+          runner_opts: @quiet
+        ]
+
+        owner =
+          Task.async(fn ->
+            Impact.run_many_internal!(config, [:docs], opts,
+              event_sink: sink,
+              provider: RunnerFixture.provider(slots * 1000)
+            )
+          end)
+
+        try do
+          started =
+            1..2
+            |> Enum.chunk_every(slots)
+            |> Enum.flat_map(fn batch ->
+              children =
+                Enum.map(batch, fn _ ->
+                  assert {:ok, gate} = :gen_tcp.accept(listener, 10_000)
+                  assert {:ok, id} = :gen_tcp.recv(gate, 0, 10_000)
+                  {id, gate}
+                end)
+
+              Enum.map(children, fn {id, gate} ->
+                :ok = :gen_tcp.send(gate, "go")
+                :ok = :gen_tcp.close(gate)
+                id
+              end)
+            end)
+
+          assert Enum.sort(started) == projects
+          assert [%{selected: 2, skipped: 0}] = Task.await(owner, 30_000)
+          assert_received {:inspection_metrics, %{inspector_subprocesses: 2}}
+          assert_received {:inspection_budget, max_weight}
+          assert max_weight <= slots * 1000
+        after
+          Task.shutdown(owner, :brutal_kill)
+          :gen_tcp.close(listener)
+        end
+      end)
+    end
   end
 
   @tag :scheduler_regression

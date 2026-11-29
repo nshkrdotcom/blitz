@@ -3,7 +3,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
   alias Blitz.{Command, MixWorkspace, ProcessExecution}
   alias Blitz.MixWorkspace.Environment
-  alias Blitz.TestState.{Hash, Observation}
+  alias Blitz.TestState.{FileFingerprint, Hash, Observation}
 
   @builtins %{
     "deps.get" => :deps_get,
@@ -413,7 +413,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   end
 
   defp canonical_executable(path) do
-    case Blitz.TestState.FileFingerprint.canonical_path(path) do
+    case FileFingerprint.canonical_path(path) do
       {:ok, canonical} -> canonical
       _ -> nil
     end

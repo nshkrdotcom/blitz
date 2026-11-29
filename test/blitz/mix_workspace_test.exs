@@ -141,7 +141,7 @@ defmodule Blitz.MixWorkspaceTest do
     assert error.message =~ "unknown tasks.test config key :argz"
 
     assert error.message =~
-             "args, cache?, cache_key, color, env, mix_env, preflight?, read_only?, required_outputs, resources"
+             "args, cache?, cache_key, color, env, env_keys, mix_env, preflight?, read_only?, required_outputs, resources"
   end
 
   test "unknown top-level workspace config keys are rejected" do

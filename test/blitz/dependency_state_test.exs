@@ -1175,6 +1175,33 @@ defmodule Blitz.DependencyState4Test do
   end
 
   @tag skip: @inspection_skip
+  test "a reply cannot satisfy a different inspection guard for the same slot", %{root: root} do
+    fixture(root, "a", [])
+    command = command(root, "a")
+    memo = LocalLock.new_table(:inspection_replies)
+    opts = [dispatch_inspection?: true, defer_cache: true, memo: memo, input_hash: "config"]
+
+    request = fn before ->
+      MixInspector.observe(command, Keyword.put(opts, :inspection_before, before))
+    end
+
+    assert {:inspection_required, first} = catch_throw(request.("before"))
+    assert {:inspection_required, %{identity: identity}} = catch_throw(request.("before"))
+    assert identity == first.identity
+
+    assert {:ok, observation} = MixInspector.execute_request(first)
+    :ets.insert(memo, {{:inspection_reply, identity}, {:ok, observation}, first.root})
+    assert {:ok, ^observation, :fresh} = request.("before")
+
+    assert {:inspection_required, second} = catch_throw(request.("changed"))
+    {slot, key, "before"} = first.identity
+    assert {^slot, ^key, "changed"} = second.identity
+
+    Process.put(:blitz_resumed_inspections, %{slot => true})
+    assert {:unknown, :inspection_inputs_changed} = request.("changed")
+  end
+
+  @tag skip: @inspection_skip
   @tag timeout: 30_000
   test "inspector deadline is reported and probe protocol directories are cleaned", %{root: root} do
     fixture(root, "a", [])

@@ -633,25 +633,29 @@ defmodule Blitz.Scheduler do
 
   defp expire_memory_wait(state) do
     if state.memory_blocked? and map_size(state.running) == 0 and
+         MapSet.size(state.awaiting) == 0 and
          MemoryWait.exhausted?(state.memory_wait, now(state)) do
-      Enum.reduce(state.pending, state, fn item, acc ->
-        if fits_memory?(acc, item.resources.memory_mib) do
-          acc
-        else
-          reason =
-            if acc.memory.degraded?, do: :memory_telemetry_timeout, else: :memory_headroom_timeout
-
-          admission_failure(
-            acc,
-            item,
-            reason,
-            "#{reason}: shared memory wait allowance (#{acc.options.memory_wait_timeout}ms) exhausted"
-          )
-        end
-      end)
+      expire_memory_job(
+        state,
+        Enum.find(state.pending, &(not fits_memory?(state, &1.resources.memory_mib)))
+      )
     else
       state
     end
+  end
+
+  defp expire_memory_job(state, nil), do: state
+
+  defp expire_memory_job(state, item) do
+    reason =
+      if state.memory.degraded?, do: :memory_telemetry_timeout, else: :memory_headroom_timeout
+
+    admission_failure(
+      state,
+      item,
+      reason,
+      "#{reason}: shared memory wait allowance (#{state.options.memory_wait_timeout}ms) exhausted"
+    )
   end
 
   defp admission_failure(state, item, reason, message) do
@@ -978,7 +982,9 @@ defmodule Blitz.Scheduler do
   end
 
   defp handle_message(state, {:DOWN, ref, :process, _pid, reason})
-       when is_map_key(state.running, ref), do: complete_worker(state, ref, {:crash, reason})
+       when is_map_key(state.running, ref) do
+    complete_worker(state, ref, {:crash, reason})
+  end
 
   defp handle_message(state, {:DOWN, ref, :process, _pid, _reason}) do
     guard_down(ref)
@@ -996,18 +1002,22 @@ defmodule Blitz.Scheduler do
   defp cancel_job(state, ref, mode) do
     case Enum.find(state.pending, &(&1.index == ref)) do
       nil when mode == :any ->
-        case Enum.find(state.running, fn {_monitor, job} ->
-               job.kind != :resource_sample and job.item.index == ref
-             end) do
-          nil -> state
-          {monitor, job} -> cancel_active(state, monitor, job)
-        end
+        cancel_running_job(state, ref)
 
       nil ->
         state
 
       item ->
         state |> remove_pending(item) |> deliver(item, :canceled)
+    end
+  end
+
+  defp cancel_running_job(state, ref) do
+    case Enum.find(state.running, fn {_monitor, job} ->
+           job.kind != :resource_sample and job.item.index == ref
+         end) do
+      nil -> state
+      {monitor, job} -> cancel_active(state, monitor, job)
     end
   end
 

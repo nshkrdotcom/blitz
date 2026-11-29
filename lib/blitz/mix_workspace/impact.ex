@@ -212,36 +212,40 @@ defmodule Blitz.MixWorkspace.Impact do
     state.items
     |> Map.keys()
     |> Enum.sort()
-    |> Enum.reduce(state, fn index, acc ->
-      item = acc.items[index]
+    |> Enum.reduce(state, fn index, acc -> advance_item(acc, acc.items[index]) end)
+  end
 
-      cond do
-        item.phase in [:done, :blocked] ->
-          acc
+  defp advance_item(state, %{phase: phase}) when phase in [:done, :blocked], do: state
 
-        acc.failed? and acc.fail_fast? and
-            item.phase in [:waiting, :prepared, :awaiting_inspection] ->
-          put_item(acc, %{item | phase: :blocked})
+  defp advance_item(%{failed?: true, fail_fast?: true} = state, %{phase: phase} = item)
+       when phase in [:waiting, :prepared, :awaiting_inspection],
+       do: put_item(state, %{item | phase: :blocked})
 
-        item.phase == :waiting and predecessor_failed?(acc, item) ->
-          put_item(acc, %{item | phase: :blocked})
+  defp advance_item(state, %{phase: :waiting} = item) do
+    cond do
+      predecessor_failed?(state, item) ->
+        put_item(state, %{item | phase: :blocked})
 
-        item.phase == :waiting and predecessor_done?(acc, item) and preparation_ready?(acc, item) ->
-          if item[:resolved?] do
-            enqueue_local(acc, item, :prepare, fn ->
-              prepare_task(item.entry, item, acc.context)
-            end)
-          else
-            enqueue_local(acc, item, :resolve, fn -> refresh_command(item.entry, acc.context) end)
-          end
+      predecessor_done?(state, item) and preparation_ready?(state, item) ->
+        enqueue_preparation(state, item)
 
-        item.phase == :prepared and command_ready?(acc, item) ->
-          launch_prepared(acc, item)
+      true ->
+        state
+    end
+  end
 
-        true ->
-          acc
-      end
-    end)
+  defp advance_item(state, %{phase: :prepared} = item) do
+    if command_ready?(state, item), do: launch_prepared(state, item), else: state
+  end
+
+  defp advance_item(state, _item), do: state
+
+  defp enqueue_preparation(state, %{resolved?: true} = item) do
+    enqueue_local(state, item, :prepare, fn -> prepare_task(item.entry, item, state.context) end)
+  end
+
+  defp enqueue_preparation(state, item) do
+    enqueue_local(state, item, :resolve, fn -> refresh_command(item.entry, state.context) end)
   end
 
   defp predecessor_done?(_state, %{predecessor: nil}), do: true
@@ -263,10 +267,7 @@ defmodule Blitz.MixWorkspace.Impact do
     opaque? = opaque_callbacks?(item.entry, state.context.workspace)
 
     Enum.all?(state.items, fn {index, other} ->
-      index == item.index or other.phase in [:done, :blocked, :waiting] or
-        (not opaque? and other.phase not in [:command, :verify] and
-           other[:resume_phase] != :verify) or
-        (not opaque? and not intersects?(other.scope.writes, item.scope.reads))
+      preparation_compatible?(item, index, other, opaque?)
     end) and
       (not opaque? or
          Enum.all?(state.items, fn {index, other} ->
@@ -274,30 +275,42 @@ defmodule Blitz.MixWorkspace.Impact do
          end))
   end
 
-  defp command_ready?(state, item) do
-    Enum.all?(state.items, fn {index, other} ->
-      cond do
-        index == item.index or other.phase in [:done, :blocked] ->
-          true
-
-        other.phase == :waiting and not predecessor_done?(state, other) ->
-          true
-
-        other.phase == :waiting and index > item.index ->
-          true
-
-        other.phase == :prepared and index > item.index ->
-          true
-
-        other.phase in [:preparing, :awaiting_inspection] and other[:resume_phase] != :verify and
-            index > item.index ->
-          not intersects?(item.scope.writes, other.scope.reads)
-
-        true ->
-          not scopes_conflict?(item.scope, other.scope)
-      end
-    end)
+  defp preparation_compatible?(item, index, other, opaque?) do
+    index == item.index or other.phase in [:done, :blocked, :waiting] or
+      (not opaque? and not executing_or_verifying?(other)) or
+      (not opaque? and not intersects?(other.scope.writes, item.scope.reads))
   end
+
+  defp executing_or_verifying?(item),
+    do: item.phase in [:command, :verify] or item[:resume_phase] == :verify
+
+  defp command_ready?(state, item) do
+    Enum.all?(state.items, fn {index, other} -> command_compatible?(state, item, index, other) end)
+  end
+
+  defp command_compatible?(_state, item, index, _other) when index == item.index, do: true
+
+  defp command_compatible?(_state, _item, _index, %{phase: phase})
+       when phase in [:done, :blocked],
+       do: true
+
+  defp command_compatible?(state, item, index, %{phase: :waiting} = other),
+    do:
+      index > item.index or not predecessor_done?(state, other) or
+        not scopes_conflict?(item.scope, other.scope)
+
+  defp command_compatible?(_state, item, index, %{phase: :prepared}) when index > item.index,
+    do: true
+
+  defp command_compatible?(_state, item, index, %{phase: phase} = other)
+       when phase in [:preparing, :awaiting_inspection] and index > item.index do
+    if other[:resume_phase] == :verify,
+      do: not scopes_conflict?(item.scope, other.scope),
+      else: not intersects?(item.scope.writes, other.scope.reads)
+  end
+
+  defp command_compatible?(_state, item, _index, other),
+    do: not scopes_conflict?(item.scope, other.scope)
 
   defp scopes_conflict?(a, b),
     do:
@@ -315,9 +328,9 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp put_item(state, item), do: %{state | items: Map.put(state.items, item.index, item)}
 
-  defp enqueue_local(state, item, phase, work) do
+  defp enqueue_local(state, item, phase, work, resumed \\ %{}) do
     ref = make_ref()
-    job = %{kind: phase, index: item.index, work: work}
+    job = %{kind: phase, index: item.index, work: work, resumed: resumed}
 
     :ok =
       Scheduler.submit(state.scheduler, ref, %{
@@ -325,6 +338,7 @@ defmodule Blitz.MixWorkspace.Impact do
         resources: %{cpu: 1, memory_mib: 64, priority: if(phase == :verify, do: 1, else: 0)},
         work: fn ->
           Process.put(:blitz_pending_inspections, [])
+          Process.put(:blitz_resumed_inspections, resumed)
 
           value =
             try do
@@ -377,10 +391,10 @@ defmodule Blitz.MixWorkspace.Impact do
     Observation.invalidate([observation_cache: state.context.memo], roots)
     # A fresh reply is invocation-local, never a second authoritative cache.
     # Drop replies in the actual mutation scope before any subsequent reads.
-    for {{:inspection_reply, slot}, _, _, root, _before} <-
-          :ets.match_object(state.context.memo, {{:inspection_reply, :_}, :_, :_, :_, :_}),
+    for {{:inspection_reply, identity}, _, root} <-
+          :ets.match_object(state.context.memo, {{:inspection_reply, :_}, :_, :_}),
         roots == :all or Enum.any?(roots, &(within?(root, &1) or within?(&1, root))) do
-      :ets.delete(state.context.memo, {:inspection_reply, slot})
+      :ets.delete(state.context.memo, {:inspection_reply, identity})
     end
 
     Enum.reduce(state.items, state, fn {index, other}, acc ->
@@ -392,7 +406,7 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp settle(state, %{kind: :inspection, request: request}, outcome) do
-    {waiters, inspections} = Map.pop!(state.inspections, request.slot)
+    {waiters, inspections} = Map.pop!(state.inspections, request.identity)
     state = %{state | inspections: inspections}
 
     result =
@@ -407,16 +421,18 @@ defmodule Blitz.MixWorkspace.Impact do
 
     :ets.insert(
       state.context.memo,
-      {{:inspection_reply, request.slot}, request.key, result, request.root,
-       request.opts[:inspection_before]}
+      {{:inspection_reply, request.identity}, result, request.root}
     )
+
+    {slot, _key, _before} = request.identity
 
     Enum.reduce(waiters, state, fn job, acc ->
       item = acc.items[job.index]
+      resumed = Map.put(job.resumed, slot, true)
 
       if acc.failed? and acc.fail_fast?,
         do: put_item(acc, %{item | phase: :blocked}),
-        else: enqueue_local(acc, item, job.kind, job.work)
+        else: enqueue_local(acc, item, job.kind, job.work, resumed)
     end)
   end
 
@@ -455,9 +471,9 @@ defmodule Blitz.MixWorkspace.Impact do
       state =
         put_item(state, %{item | phase: :awaiting_inspection} |> Map.put(:resume_phase, job.kind))
 
-      case Map.fetch(state.inspections, request.slot) do
+      case Map.fetch(state.inspections, request.identity) do
         {:ok, waiters} ->
-          %{state | inspections: Map.put(state.inspections, request.slot, [job | waiters])}
+          %{state | inspections: Map.put(state.inspections, request.identity, [job | waiters])}
 
         :error ->
           ref = make_ref()
@@ -471,7 +487,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
           %{
             state
-            | inspections: Map.put(state.inspections, request.slot, [job]),
+            | inspections: Map.put(state.inspections, request.identity, [job]),
               jobs: Map.put(state.jobs, ref, %{kind: :inspection, request: request})
           }
       end
@@ -480,7 +496,13 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp settle(state, %{kind: :resolve, index: index}, {:ok, {{:value, entry}, []}}) do
     item = state.items[index]
-    put_item(state, item |> Map.merge(%{entry: entry, resolved?: true, phase: :waiting}))
+    config = MixWorkspace.task_config!(state.context.workspace, entry.task)
+    scope = if declared_reader?(entry, config), do: %{item.scope | writes: []}, else: item.scope
+
+    put_item(
+      state,
+      %{item | entry: entry, phase: :waiting, scope: scope} |> Map.put(:resolved?, true)
+    )
   end
 
   defp settle(state, %{kind: :prepare, index: index}, {:ok, {{:value, prepared}, records}}) do
@@ -512,9 +534,6 @@ defmodule Blitz.MixWorkspace.Impact do
     publish_result(state, state.items[index], value)
   end
 
-  defp settle(_state, _job, {:error, {:raised, :error, %Mix.Error{} = error, stack}}),
-    do: reraise(error, stack)
-
   defp settle(_state, _job, {:error, {:raised, :error, %ArgumentError{} = error, stack}}),
     do: reraise(error, stack)
 
@@ -530,12 +549,23 @@ defmodule Blitz.MixWorkspace.Impact do
         command,
         0,
         [],
-        "workspace #{job.kind} failed: #{inspect(outcome, limit: 5)}"
+        "workspace #{job.kind} failed: #{job_failure_reason(outcome)}"
       )
 
     metadata = item[:metadata] || %{entry: item.entry, occurrence?: true}
     finish_occurrence(state, item, %{status: :failed, metadata: metadata}, result)
   end
+
+  defp job_failure_reason({:error, {:raised, :error, %Mix.Error{} = error, _stack}}),
+    do: Exception.message(error)
+
+  defp job_failure_reason(outcome), do: inspect(outcome, limit: 5)
+
+  defp declared_reader?(entry, %{read_only?: true, preflight?: false}) do
+    ImpactPolicy.standard_task(entry.command) in [nil, :compile, :test, :credo, :dialyzer, :docs]
+  end
+
+  defp declared_reader?(_entry, _config), do: false
 
   defp publish_inspections(state, records) do
     if not state.context.ordinary? and not (state.failed? and state.fail_fast?) do
@@ -592,18 +622,20 @@ defmodule Blitz.MixWorkspace.Impact do
     }
 
     if result && Result.failed?(result) do
-      if state.fail_fast? and not state.failed? do
-        Enum.each(state.jobs, fn {ref, job} ->
-          if job.kind == :command,
-            do: Scheduler.cancel_queued(state.scheduler, ref),
-            else: Scheduler.cancel(state.scheduler, ref)
-        end)
-      end
+      if state.fail_fast? and not state.failed?, do: cancel_after_failure(state)
 
       %{state | failed?: true}
     else
       state
     end
+  end
+
+  defp cancel_after_failure(state) do
+    Enum.each(state.jobs, fn {ref, job} ->
+      if job.kind == :command,
+        do: Scheduler.cancel_queued(state.scheduler, ref),
+        else: Scheduler.cancel(state.scheduler, ref)
+    end)
   end
 
   defp with_context(workspace, store, opts, internal_opts, fun, mode \\ :impact) do
@@ -839,23 +871,28 @@ defmodule Blitz.MixWorkspace.Impact do
         opaque_callbacks?(entry, context.workspace)
 
     writes =
-      cond do
-        opaque_preparation? ->
-          :all
-
-        classification.kind in [:writer, :acquisition] and
-            not scoped_writer?(state, classification, own, context.workspace.root) ->
-          :all
-
-        classification.kind in [:writer, :acquisition] ->
-          Enum.map(own_roots, &{:root, &1})
-
-        true ->
-          []
-      end
+      writer_scope(
+        opaque_preparation?,
+        classification,
+        state,
+        own,
+        context.workspace.root,
+        own_roots
+      )
 
     %{reads: readers, writes: writes, prepare_read_only?: not opaque_preparation?}
   end
+
+  defp writer_scope(true, _classification, _state, _own, _root, _roots), do: :all
+
+  defp writer_scope(false, %{kind: kind} = classification, state, own, root, roots)
+       when kind in [:writer, :acquisition] do
+    if scoped_writer?(state, classification, own, root),
+      do: Enum.map(roots, &{:root, &1}),
+      else: :all
+  end
+
+  defp writer_scope(false, _classification, _state, _own, _root, _roots), do: []
 
   defp scoped_writer?(_state, _classification, own, own), do: false
 
@@ -916,18 +953,22 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp proof_required?(entry, config, context) do
+    custom_reader? =
+      config.read_only? and
+        (not is_nil(config.cache_key) or not is_nil(entry.opts[:command_mapper_cache_key]))
+
+    not context.ordinary? and config.cache? and known_command_variant?(entry, config) and
+      (not is_nil(ImpactPolicy.standard_task(entry.command)) or custom_reader?)
+  end
+
+  defp known_command_variant?(entry, config) do
     env_keyed? =
       not (is_function(config.env) or is_tuple(config.env)) or not is_nil(config.cache_key)
 
     mapper_keyed? =
       is_nil(entry.opts[:command_mapper]) or not is_nil(entry.opts[:command_mapper_cache_key])
 
-    custom_reader? =
-      config.read_only? and
-        (not is_nil(config.cache_key) or not is_nil(entry.opts[:command_mapper_cache_key]))
-
-    not context.ordinary? and config.cache? and env_keyed? and mapper_keyed? and
-      (not is_nil(ImpactPolicy.standard_task(entry.command)) or custom_reader?)
+    env_keyed? and mapper_keyed?
   end
 
   defp prepare_acquisition(dependent, state, context, item) do
@@ -1145,7 +1186,7 @@ defmodule Blitz.MixWorkspace.Impact do
         Store.revoke_scope!(context.store, :all)
         Store.clear_inspections!(context.store)
         :ets.match_delete(context.memo, {{:mix_inspection, :_}, :_})
-        :ets.match_delete(context.memo, {{:inspection_reply, :_}, :_, :_, :_, :_})
+        :ets.match_delete(context.memo, {{:inspection_reply, :_}, :_, :_})
 
       scope.writes != [] ->
         Store.revoke_scope!(context.store, %{project_path: metadata.entry.project})
@@ -1207,10 +1248,6 @@ defmodule Blitz.MixWorkspace.Impact do
 
     config = MixWorkspace.task_config!(context.workspace, entry.task)
 
-    unknown_variant? =
-      ((is_function(config.env) or is_tuple(config.env)) and is_nil(config.cache_key)) or
-        (not is_nil(entry.opts[:command_mapper]) and is_nil(entry.opts[:command_mapper_cache_key]))
-
     {command_hash, env_hash, executable_hash} =
       ImpactPolicy.command_identity(entry.command, state,
         memo: context.memo,
@@ -1220,7 +1257,7 @@ defmodule Blitz.MixWorkspace.Impact do
         env_keys: context.workspace.env_keys ++ config.env_keys,
         explicit_env_keys: Enum.map(entry.original.env, &elem(&1, 0)),
         semantic_keys: {config.cache_key, entry.opts[:command_mapper_cache_key]},
-        unknown_variant?: unknown_variant?
+        unknown_variant?: not known_command_variant?(entry, config)
       )
 
     git_known? =
@@ -1248,7 +1285,6 @@ defmodule Blitz.MixWorkspace.Impact do
         })
       end
 
-    config = MixWorkspace.task_config!(context.workspace, entry.task)
     outputs = required_outputs(entry.command, config.required_outputs)
 
     exact_hash = output_task_hash(task_hash, outputs)
