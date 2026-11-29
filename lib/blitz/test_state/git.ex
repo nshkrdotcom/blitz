@@ -69,15 +69,20 @@ defmodule Blitz.TestState.Git do
 
   @spec files(String.t(), keyword()) :: {:ok, [String.t()]} | {:unknown, term()} | {:ok, :nonrepo}
   def files(root, opts \\ []) do
-    case discovery(root, opts) do
-      {:ok, {:repo, _repository}} ->
+    root = Path.expand(root)
+
+    case repository_presence(root) do
+      {:ok, true} ->
         with {:ok, entries} <- inventory(root, opts),
              :ok <- validate_gitlinks(entries, root, opts) do
           {:ok, reject_excluded(Enum.map(entries, &elem(&1, 0)), root, opts)}
         end
 
-      other ->
-        other
+      {:ok, false} ->
+        {:ok, :nonrepo}
+
+      {:unknown, _reason} = unknown ->
+        unknown
     end
   end
 
@@ -124,8 +129,11 @@ defmodule Blitz.TestState.Git do
   defp inventory(root, opts) do
     observed(opts, :git_inventory, root, fn ->
       # Tags distinguish untracked names from staged index records, even
-      # when a filename contains tabs or looks like an index record.
+      # when a filename contains tabs or looks like an index record. An
+      # absolute literal directory pathspec makes Git reject a worktree that
+      # does not contain this root. We need no separate rev-parse for inventory.
       args = [
+        "--literal-pathspecs",
         "ls-files",
         "-t",
         "--stage",
@@ -134,7 +142,7 @@ defmodule Blitz.TestState.Git do
         "--others",
         "--exclude-standard",
         "--",
-        "."
+        String.trim_trailing(root, "/") <> "/"
       ]
 
       with {:ok, bytes} <- run(root, args, opts), do: parse_inventory(bytes)
@@ -142,13 +150,16 @@ defmodule Blitz.TestState.Git do
   end
 
   defp discover(root, opts) do
-    with {:ok, %{type: :directory}} <- File.stat(root),
-         {:ok, expected?} <- repository_marker?(root) do
+    with {:ok, expected?} <- repository_presence(root) do
       if expected?, do: discover_repository(root, opts), else: {:ok, :nonrepo}
-    else
+    end
+  end
+
+  defp repository_presence(root) do
+    case File.stat(root) do
+      {:ok, %{type: :directory}} -> repository_marker?(root)
       {:error, reason} -> {:unknown, {:repository_root, reason}}
       {:ok, _stat} -> {:unknown, :repository_root_not_directory}
-      {:unknown, _reason} = unknown -> unknown
     end
   end
 

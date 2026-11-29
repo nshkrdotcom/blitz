@@ -3,7 +3,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   alias Blitz.{Command, MixWorkspace, Resources}
   alias Blitz.MixWorkspace.MixInspector
-  alias Blitz.TestState.{FileFingerprint, Git, Hash}
+  alias Blitz.TestState.{FileFingerprint, Hash}
 
   @spec snapshot_all(map(), map(), keyword()) :: map()
   def snapshot_all(workspace, commands, opts \\ []) do
@@ -403,7 +403,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
             {:unknown, _reason} = unknown -> unknown
           end
         after
-          Git.reset_observation(opts)
+          FileFingerprint.reset_observation(opts)
         end
     end
   end

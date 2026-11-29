@@ -164,10 +164,15 @@ are still checked at readiness; actual execution is verified afterward.
 
 Repository inventory is shared only within a dependency observation. A single
 NUL-delimited Git query supplies tracked modes, index stages and untracked
-paths; caller-specific ownership, exclusions and gitlink checks still apply.
-Evaluating project code discards that inventory, and task readiness and
-post-execution verification each construct a fresh observation. File contents
-and configuration guards are not replaced by a clean-Git shortcut.
+paths. An absolute literal directory pathspec checks the project scope against
+Git's effective worktree without a separate discovery subprocess. Caller-specific
+ownership, exclusions and gitlink checks still apply. Regular-file content reads
+can also be shared by a configuration guard and validation fingerprint within
+that observation; category views and symlink authorization remain caller-specific.
+Evaluating project code or retrying a snapshot discards both shared inventories
+and content reads. Task readiness and post-execution verification each construct
+a fresh observation. File contents and configuration guards are not replaced by
+a clean-Git shortcut.
 
 A standard live prerequisite checks the guarded resolved materialization graph
 and current required paths, without recursively constructing validation identities.

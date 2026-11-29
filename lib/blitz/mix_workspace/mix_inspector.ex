@@ -5,7 +5,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   alias Blitz.Command
   alias Blitz.MixWorkspace.IsolatedInspector
-  alias Blitz.TestState.{FileFingerprint, Git, Hash, Probe, Store}
+  alias Blitz.TestState.{FileFingerprint, Hash, Probe, Store}
 
   @schema "blitz-mix-inspection-v2"
   @script Path.join(__DIR__, "inspector.exs")
@@ -51,7 +51,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       try do
         run_inspector(command, root, pair, restriction, opts)
       after
-        Git.reset_observation(opts)
+        FileFingerprint.reset_observation(opts)
       end
 
     case result do

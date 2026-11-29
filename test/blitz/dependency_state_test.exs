@@ -64,8 +64,8 @@ defmodule Blitz.DependencyStateTest do
     assert warm.status == :ok
     assert ProjectState.task_hash(warm, :test) == ProjectState.task_hash(initial, :test)
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
-    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
-    assert :ets.lookup_element(counters, :file_opens, 2) == 6
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
+    assert :ets.lookup_element(counters, :file_opens, 2) == 4
 
     :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}, {:file_opens, 0}])
 
@@ -73,7 +73,7 @@ defmodule Blitz.DependencyStateTest do
     assert materialized.status == :ok
     assert DependencyState.materialization(materialized, command) == {:ok, :present}
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
-    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
     assert :ets.lookup_element(counters, :file_opens, 2) == 4
     refute Map.has_key?(materialized, :files_hash)
     refute Map.has_key?(materialized, :dependency_hash)

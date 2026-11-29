@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   identity. Avoid a second refinement and dependency guard when a guarded
   inspection hit already uses the resolved input surface; retain independent
   task readiness and post-execution observations.
+- Check the project scope in the tagged Git inventory query itself, eliminating
+  a separate discovery subprocess. Share regular-file reads within dependency
+  observations and compute only the complete digest for dependency guards.
 - Load the precompiled isolated inspector on matching runtimes instead of
   recompiling its implementation for every child VM. Distinct runtimes compile
   the same source in the child; inspection identity includes the implementation

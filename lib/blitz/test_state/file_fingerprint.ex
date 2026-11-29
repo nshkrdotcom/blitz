@@ -33,7 +33,27 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   @spec path_tree(String.t(), keyword()) :: String.t() | nil
-  def path_tree(path, opts \\ []), do: project(path, ".", opts).files_hash
+  def path_tree(path, opts \\ []) do
+    with {:ok, root} <- canonical_root(path),
+         {:ok, entries, _counters, [], _opts} <- read_snapshot(root, opts, 1) do
+      category_hash(entries, "files")
+    else
+      _unknown -> nil
+    end
+  end
+
+  # Only share raw observations within one dependency observation. Arbitrary
+  # Mix code and snapshot retries invalidate both names and content reads.
+  @doc false
+  def reset_observation(opts) do
+    Git.reset_observation(opts)
+
+    if table = opts[:observation_cache] do
+      :ets.match_delete(table, {{:file_content, :_}, :_})
+    end
+
+    :ok
+  end
 
   @spec project_files(String.t(), String.t(), keyword()) ::
           {:ok, [String.t()]} | {:unknown, term()}
@@ -71,6 +91,16 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp snapshot(root, project_path, opts, retries) do
+    case read_snapshot(root, opts, retries) do
+      {:ok, entries, counters, reasons, opts} ->
+        build_snapshot(root, project_path, entries, counters, reasons, opts)
+
+      {:unknown, reason} ->
+        unknown_snapshot(root, project_path, reason)
+    end
+  end
+
+  defp read_snapshot(root, opts, retries) do
     with {:ok, pattern_counters} <- validate_declared_patterns(root, opts),
          {:ok, opts} <- expand_declared_patterns(root, opts),
          {:ok, files, counters} <- discover(root, opts) do
@@ -95,20 +125,11 @@ defmodule Blitz.TestState.FileFingerprint do
       changed? = Enum.any?(reasons, &match?({:changed_during_snapshot, _}, &1))
 
       if changed? and retries > 0 do
-        Git.reset_observation(opts)
-        snapshot(root, project_path, Keyword.delete(opts, :seed), retries - 1)
+        reset_observation(opts)
+        read_snapshot(root, Keyword.delete(opts, :seed), retries - 1)
       else
-        build_snapshot(
-          root,
-          project_path,
-          entries,
-          counters,
-          reasons,
-          Keyword.put(opts, :discovered_paths, files)
-        )
+        {:ok, entries, counters, reasons, Keyword.put(opts, :discovered_paths, files)}
       end
-    else
-      {:unknown, reason} -> unknown_snapshot(root, project_path, reason)
     end
   end
 
@@ -417,7 +438,7 @@ defmodule Blitz.TestState.FileFingerprint do
   defp observe(path, root, counters, opts) do
     case File.lstat(path, time: :posix) do
       {:ok, %{type: :regular} = before} ->
-        stream_file(path, before, counters, opts)
+        regular_file(path, before, counters, opts)
 
       {:ok, %{type: :symlink} = before} ->
         observe_link(path, root, before, counters, opts)
@@ -467,6 +488,30 @@ defmodule Blitz.TestState.FileFingerprint do
       Map.merge(entry, identity)
     else
       _changed -> %{status: :unknown, kind: :symlink, reason: :changed_during_snapshot}
+    end
+  end
+
+  # Share content, not a project's classification, discovered paths or
+  # symlink authorization. A stat change within the observation forces a read.
+  defp regular_file(path, before, counters, opts) do
+    case opts[:observation_cache] do
+      nil -> stream_file(path, before, counters, opts)
+      table -> observed_file(table, path, before, counters, opts)
+    end
+  end
+
+  defp observed_file(table, path, before, counters, opts) do
+    key = {:file_content, path}
+    identity = signature(before)
+
+    case :ets.lookup(table, key) do
+      [{^key, %{identity: ^identity} = entry}] ->
+        {entry, counters}
+
+      _other ->
+        {entry, counts} = stream_file(path, before, counters, opts)
+        if entry.status == :present, do: :ets.insert(table, {key, entry})
+        {entry, counts}
     end
   end
 

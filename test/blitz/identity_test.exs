@@ -3,7 +3,7 @@ defmodule Blitz.IdentityTest do
 
   import Blitz.TestSupport.Fixture, only: [git!: 2]
 
-  alias Blitz.TestState.{FileFingerprint, Git, Hash}
+  alias Blitz.TestState.{FileFingerprint, Git, Hash, Probe}
   alias Blitz.TestSupport.Fixture
 
   setup do
@@ -45,6 +45,37 @@ defmodule Blitz.IdentityTest do
     assert snapshot.source_hash
     assert snapshot.format_hash
     assert snapshot.credo_hash
+  end
+
+  test "a guard shares regular file reads only within the current observation", %{root: root} do
+    File.mkdir_p!(Path.join(root, "lib"))
+    source = Path.join(root, "lib/value.ex")
+    File.write!(source, "one")
+    cache = :ets.new(:observation, [:set, :public])
+    counters = :ets.new(:counts, [:set, :public])
+    opts = [observation_cache: cache, counters: counters]
+
+    guard = FileFingerprint.path_tree(root, opts)
+    assert is_binary(guard)
+    assert :ets.lookup_element(counters, :file_opens, 2) == 2
+    snapshot = FileFingerprint.project(root, ".", Keyword.put(opts, :source_paths, ["src"]))
+    assert snapshot.files_hash == guard
+    assert snapshot.source_hash != FileFingerprint.project(root, ".").source_hash
+    assert :ets.lookup_element(counters, :file_opens, 2) == 2
+
+    File.write!(source, "a different size")
+    changed = FileFingerprint.project(root, ".", opts)
+    refute changed.files_hash == guard
+    assert :ets.lookup_element(counters, :file_opens, 2) == 3
+
+    FileFingerprint.reset_observation(opts)
+    File.write!(source, "b different size")
+    refute FileFingerprint.path_tree(root, opts) == changed.files_hash
+    assert :ets.lookup_element(counters, :file_opens, 2) == 5
+
+    File.rm!(Path.join(root, "mix.exs"))
+    FileFingerprint.reset_observation(opts)
+    assert is_nil(FileFingerprint.path_tree(root, opts))
   end
 
   test "nonrepo traversal prunes artifacts and nested ownership before reading", %{root: root} do
@@ -160,13 +191,60 @@ defmodule Blitz.IdentityTest do
     assert {:ok, files} = Git.files(root, declared)
     assert Enum.sort(files) == Enum.sort(["mix.exs", "vendor", name])
     assert {:unknown, :undeclared_gitlink} = Git.files(root, opts)
-    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 1
 
     File.write!(Path.join(root, "new.ex"), "new inventory entry")
     Git.reset_observation(opts)
     assert {:ok, files} = Git.files(root, declared)
     assert "new.ex" in files
-    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
+  end
+
+  @tag skip:
+         if(Blitz.ProcessExecution.supported?(),
+           do: false,
+           else: "bounded Git cleanup is unavailable"
+         )
+  test "absolute literal inventory remains project scoped", %{root: root} do
+    project = Path.join(root, "apps/alpha[*]")
+    sibling = Path.join(root, "apps/bravo")
+    File.mkdir_p!(project)
+    File.mkdir_p!(sibling)
+    File.write!(Path.join(project, "mix.exs"), "# project")
+    File.write!(Path.join(project, "deleted.ex"), "tracked")
+    File.write!(Path.join(sibling, "other.ex"), "outside scope")
+    Fixture.init_git!(root)
+    File.rm!(Path.join(project, "deleted.ex"))
+    name = "untracked with\tand\nnewline.ex"
+    File.write!(Path.join(project, name), "new input")
+    commit = String.trim(git!(root, ["rev-parse", "HEAD"]))
+    git!(root, ["update-index", "--add", "--cacheinfo", "160000,#{commit},apps/bravo/vendor"])
+
+    assert {:ok, files} = Git.files(project)
+    assert files == Enum.sort(["mix.exs", "deleted.ex", name])
+    assert {:unknown, :undeclared_gitlink} = Git.files(root)
+    assert FileFingerprint.project(project, ".").entries["deleted.ex"].status == :missing
+  end
+
+  @tag skip:
+         if(Blitz.ProcessExecution.supported?(),
+           do: false,
+           else: "bounded Git cleanup is unavailable"
+         )
+  test "inventory rejects an effective Git worktree outside the requested root", %{root: root} do
+    Fixture.init_git!(root)
+    unrelated = Fixture.temporary!("unrelated-worktree")
+    File.write!(Path.join(unrelated, "other.ex"), "unrelated content")
+    Fixture.init_git!(unrelated)
+    executable = System.find_executable("git")
+
+    runner = fn cwd, args ->
+      Probe.capture(executable, ["-C", cwd | args], cwd,
+        env: [{"GIT_DIR", Path.join(unrelated, ".git")}, {"GIT_WORK_TREE", unrelated}]
+      )
+    end
+
+    assert {:unknown, _reason} = Git.files(root, runner: runner)
   end
 
   test "combined inventory rejects conflicts and malformed records", %{root: root} do
@@ -179,10 +257,7 @@ defmodule Blitz.IdentityTest do
           {"? ../escape\0", :malformed_git_path},
           {"? unterminated", :unterminated_git_index}
         ] do
-      runner = fn
-        _root, ["rev-parse", "--show-toplevel"] -> {:ok, root <> "\n"}
-        _root, ["ls-files" | _args] -> {:ok, bytes}
-      end
+      runner = fn _root, ["--literal-pathspecs", "ls-files" | _args] -> {:ok, bytes} end
 
       assert {:unknown, ^reason} = Git.files(root, runner: runner)
     end
