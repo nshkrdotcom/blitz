@@ -20,8 +20,9 @@ schedulers only a final fallback if neither an OS count nor affinity is known.
 omitted. Each command's effective demand is
 `min(declared_cpu * 1000, nominal)`, so a wide command can execute on a fractional
 host. Public resource estimates and `budget: [cpu: N]` remain positive whole
-integers. `Resources.detect().cpu` is a compatibility floor (minimum 1), while
-`cpu_millicpus` is authoritative. An explicit ceiling controls admitted weight,
+integers. Resource discovery returns CPU capacity only in `cpu_millicpus`.
+Bounded observation pools derive whole-worker counts locally, allowing one
+worker on a fractional CPU. An explicit ceiling controls admitted weight,
 not the number of child VM scheduler threads.
 
 Default priors depend on actual executable and argv:
@@ -69,9 +70,12 @@ platforms get no invented memory number.
 
 The reserve is applied once to aggregate raw availability:
 `H = floor(raw_available_bytes * 85 / (100 * 1_048_576))`.
-This is a reserve on *available* memory, not installed memory. Compatibility
-`detect().memory_mib` is the initial usable headroom limited by `E`, or `E` if
-headroom is unknown; it is never the scheduler's fixed lifetime ceiling.
+This is a reserve on *available* memory, not installed memory. Discovery
+returns `initial_sample` with tagged status and, when known, `headroom_mib`.
+Preflight and planning bound known headroom by explicit and usable physical
+ceilings. Unknown headroom never becomes a successful observation merely
+because an explicit ceiling is present; file-only planning uses one worker.
+The live scheduler uses fresh samples and its separate admission policy.
 
 On the first valid observation, or a fresh observation with no active work,
 `B = H`. While active work remains, each genuinely fresh observation updates

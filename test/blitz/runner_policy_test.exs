@@ -36,14 +36,13 @@ defmodule Blitz.RunnerPolicyTest do
         nominal = min(value.cpu, explicit_cpu || value.cpu)
 
         %{
-          cpu: max(1, div(nominal, 1000)),
           cpu_millicpus: nominal,
           detected_cpu_millicpus: value.cpu,
           explicit_cpu_millicpus: explicit_cpu,
           explicit_memory_mib: ceilings[:memory_mib],
           physical_memory_mib: 10_000,
           usable_physical_memory_mib: 8500,
-          memory_mib: if(is_integer(value.headroom), do: value.headroom),
+          initial_sample: nil,
           platform: platform
         }
       end,

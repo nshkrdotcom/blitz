@@ -1,7 +1,7 @@
 defmodule Blitz.MixWorkspace.DependencyState do
   @moduledoc false
 
-  alias Blitz.{Command, MixWorkspace}
+  alias Blitz.{Command, MixWorkspace, Resources}
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.TestState.{FileFingerprint, Hash}
 
@@ -678,29 +678,28 @@ defmodule Blitz.MixWorkspace.DependencyState do
       :error ->
         true
 
-      {:ok, capacity} ->
-        memory = Map.get(capacity, :memory_mib)
-        ceiling = Map.get(capacity, :explicit_memory_mib)
-        physical = Map.get(capacity, :usable_physical_memory_mib)
+      {:ok, nil} ->
+        false
 
-        is_integer(memory) and memory >= 384 and
-          (is_nil(ceiling) or ceiling >= 384) and (is_nil(physical) or physical >= 384) and
-          Map.get(capacity, :cpu_millicpus, 0) > 0
+      {:ok, capacity} ->
+        memory = Resources.initial_available_mib(capacity)
+        is_integer(memory) and memory >= 384 and capacity.cpu_millicpus > 0
     end
   end
 
   defp planning_parallelism(opts) do
-    detected = Keyword.get_lazy(opts, :planning_capacity, &Blitz.Resources.detect/0)
-    cpu_millicpus = Map.get(detected, :cpu_millicpus)
+    if Keyword.get(opts, :serial_planning?, false),
+      do: 1,
+      else: planning_slots(Keyword.get_lazy(opts, :planning_capacity, &Resources.detect/0))
+  end
 
-    cpu =
-      if is_integer(cpu_millicpus) and cpu_millicpus > 0,
-        do: max(1, div(cpu_millicpus, 1000)),
-        else: 1
+  defp planning_slots(nil), do: 1
 
-    memory = Map.get(detected, :memory_mib)
-    memory_limit = if is_integer(memory), do: max(1, div(memory, 128)), else: 1
-    max(1, min(System.schedulers_online(), min(cpu, memory_limit)))
+  defp planning_slots(capacity) do
+    cpu_slots = max(1, div(capacity.cpu_millicpus, 1000))
+    memory = Resources.initial_available_mib(capacity)
+    memory_slots = if is_integer(memory), do: max(1, div(memory, 128)), else: 1
+    min(System.schedulers_online(), min(cpu_slots, memory_slots))
   end
 
   defp workspace_inputs(%{extra: extra} = context, _basic) when is_map(extra),

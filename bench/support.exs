@@ -756,24 +756,39 @@ defmodule Blitz.Bench do
       erts: :erlang.system_info(:version) |> to_string(),
       comparison_scope: comparison_scope(budget),
       parent_schedulers: System.schedulers_online(),
-      cpu:
-        Map.take(budget, [
-          :cpu,
-          :cpu_millicpus,
-          :detected_cpu_millicpus,
-          :explicit_cpu_millicpus,
-          :scope,
-          :cpu_sources
-        ]),
-      memory:
-        Map.take(budget, [
-          :memory_mib,
-          :physical_memory_mib,
-          :usable_physical_memory_mib,
-          :explicit_memory_mib,
-          :telemetry_status
-        ])
+      cpu: cpu_report(budget),
+      memory: memory_report(budget)
     }
+  end
+
+  # The 0.5.0 child loads its own library. Read its native report there only;
+  # never reconstruct the removed fields in the current implementation.
+  defp cpu_report(budget) do
+    if modern?() do
+      budget
+      |> Map.take([
+        :cpu_millicpus,
+        :detected_cpu_millicpus,
+        :explicit_cpu_millicpus,
+        :cpu_sources
+      ])
+      |> Map.put(:scope, budget.initial_sample.scope)
+    else
+      Map.take(budget, [:cpu])
+    end
+  end
+
+  defp memory_report(budget) do
+    if modern?() do
+      budget
+      |> Map.take([:physical_memory_mib, :usable_physical_memory_mib, :explicit_memory_mib])
+      |> Map.put(
+        :initial_sample,
+        Map.take(budget.initial_sample, [:status, :headroom_mib, :required?])
+      )
+    else
+      Map.take(budget, [:memory_mib])
+    end
   end
 
   defp comparison_scope(budget) do

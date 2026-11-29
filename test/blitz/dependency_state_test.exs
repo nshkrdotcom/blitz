@@ -385,7 +385,9 @@ defmodule Blitz.DependencyState3Test do
     assert ProjectState.snapshot(workspace, command(root, "a"), options).status == :unknown
   end
 
-  test "explicit low planning capacity does not launch an unaccounted inspector", %{root: root} do
+  test "insufficient or unknown planning headroom never launches an unaccounted inspector", %{
+    root: root
+  } do
     fixture(root, "a", [])
     parent = self()
 
@@ -396,20 +398,35 @@ defmodule Blitz.DependencyState3Test do
 
     capacity = %{
       cpu_millicpus: 1000,
-      memory_mib: 128,
+      initial_sample: %{status: :ok, headroom_mib: 128},
       explicit_memory_mib: nil,
-      usable_physical_memory_mib: 128
+      usable_physical_memory_mib: 2048
     }
 
-    states =
-      ProjectState.snapshot_all(workspace(root, ["a"]),
-        commands: %{"a" => command(root, "a")},
-        planning_capacity: capacity,
-        inspector: inspector
-      )
+    for budget <- [
+          capacity,
+          %{capacity | initial_sample: %{status: :unknown}, explicit_memory_mib: 1024},
+          %{
+            capacity
+            | initial_sample: %{status: :ok, headroom_mib: 1024},
+              explicit_memory_mib: 128
+          },
+          %{
+            capacity
+            | initial_sample: %{status: :ok, headroom_mib: 1024},
+              usable_physical_memory_mib: 128
+          }
+        ] do
+      states =
+        ProjectState.snapshot_all(workspace(root, ["a"]),
+          commands: %{"a" => command(root, "a")},
+          planning_capacity: budget,
+          inspector: inspector
+        )
 
-    assert states["a"].status == :unknown
-    refute_received :inspector_started
+      assert states["a"].status == :unknown
+      refute_received :inspector_started
+    end
   end
 
   @tag skip: @inspection_skip
@@ -477,12 +494,12 @@ defmodule Blitz.DependencyState3Test do
     Enum.each(projects, &fixture(root, &1, []))
     workspace = workspace(root, projects)
 
-    for capacity <- [
-          %{cpu_millicpus: 1000, memory_mib: 2048},
-          %{cpu_millicpus: 8000, memory_mib: 256},
-          %{cpu_millicpus: 8000, memory_mib: nil}
+    for {capacity, slots} <- [
+          {%{cpu_millicpus: 1000, initial_sample: %{status: :ok, headroom_mib: 2048}}, 1},
+          {%{cpu_millicpus: 8000, initial_sample: %{status: :ok, headroom_mib: 256}}, 2},
+          {%{cpu_millicpus: 8000, initial_sample: %{status: :unknown}}, 1}
         ] do
-      expected = min(System.schedulers_online(), if(capacity.memory_mib == 256, do: 2, else: 1))
+      expected = min(System.schedulers_online(), slots)
       parent = self()
       counters = :ets.new(:planning_overlap, [:set, :public])
       :ets.insert(counters, {:active, 0})

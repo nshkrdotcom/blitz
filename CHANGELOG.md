@@ -86,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acquisition lockfile self-invalidation policy; use declared invalidators
   and actual resolved lock identity.
 - Remove automatic ANSI executable substitution; no hidden child VM tuning.
+- **Breaking:** remove flattened resource-discovery CPU/memory fields and the
+  old scalar headroom accessor. Use millicpus and tagged memory observations;
+  explicit ceilings do not stand in for unknown planning headroom.
 
 ### Compatibility and limitations
 

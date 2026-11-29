@@ -85,9 +85,15 @@ defmodule Blitz.ResourcesTest do
   end
 
   test "explicit budget options only lower the detected capacity" do
-    budget = Resources.detect(cpu: 1, memory_mib: 256)
-    assert budget.cpu == 1
-    assert budget.memory_mib <= 256
+    budget = Resources.detect([cpu: 1, memory_mib: 256], resource_probe(%{}))
+    assert budget.cpu_millicpus == 1000
+    assert budget.explicit_memory_mib == 256
+    assert Resources.initial_available_mib(budget) == 256
+    refute Map.has_key?(budget, :cpu)
+    refute Map.has_key?(budget, :memory_mib)
+    refute Map.has_key?(budget, :telemetry_status)
+    refute Map.has_key?(budget, :scope)
+    refute function_exported?(Resources, :headroom, 1)
     refute Map.has_key?(budget, :taskset)
     refute Map.has_key?(budget, :ids)
     assert_raise ArgumentError, fn -> Resources.detect(cpu: 0) end
@@ -166,7 +172,7 @@ defmodule Blitz.ResourcesTest do
     assert budget.physical_memory_mib == 2000
     assert budget.usable_physical_memory_mib == 1700
     assert budget.explicit_memory_mib == 1000
-    assert budget.memory_mib == 510
+    assert Resources.initial_available_mib(budget) == 510
     assert budget.initial_sample.headroom_mib == 510
   end
 
@@ -175,13 +181,19 @@ defmodule Blitz.ResourcesTest do
     assert zero.physical_memory_mib == 0
     assert zero.initial_sample.status == :ok
     assert zero.initial_sample.headroom_mib == 0
+    assert Resources.initial_available_mib(zero) == 0
 
     unknown =
-      Resources.detect([], resource_probe(%{"/cg/job/memory.current" => {:error, :eacces}}))
+      Resources.detect(
+        [memory_mib: 1024],
+        resource_probe(%{"/cg/job/memory.current" => {:error, :eacces}})
+      )
 
     assert unknown.physical_memory_mib == 4096
     assert unknown.initial_sample.status == :unknown
     assert unknown.initial_sample.required?
+    assert unknown.explicit_memory_mib == 1024
+    assert Resources.initial_available_mib(unknown) == nil
   end
 
   test "task profiles and normalization retain only intentional resource overrides" do

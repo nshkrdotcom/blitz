@@ -22,7 +22,7 @@ defmodule Blitz.MixWorkspace do
   any shared databases, ports or mutable external artifacts.
   """
 
-  alias Blitz.Command
+  alias Blitz.{Command, Resources}
   alias Blitz.MixWorkspace.Acquisition
   alias Blitz.TestState.FileFingerprint
 
@@ -371,11 +371,12 @@ defmodule Blitz.MixWorkspace do
       end)
 
   defp preflight(workspace, commands, ceilings) do
-    capacity = Blitz.Resources.detect(ceilings)
-    memory = capacity.memory_mib
+    capacity = Resources.detect(ceilings)
+    memory = Resources.initial_available_mib(capacity)
 
-    if capacity.telemetry_status == :ok and is_integer(memory) and memory >= 384 do
-      observe_preflight(workspace, commands, min(capacity.cpu, div(memory, 384)))
+    if is_integer(memory) and memory >= 384 do
+      cpu_slots = max(1, div(capacity.cpu_millicpus, 1000))
+      observe_preflight(workspace, commands, min(cpu_slots, div(memory, 384)))
     else
       []
     end

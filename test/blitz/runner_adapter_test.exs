@@ -47,14 +47,19 @@ defmodule Blitz.RunnerAdapterTest do
 
   defp fixture(cpu \\ 3000, memory \\ 4096) do
     %{
-      cpu: max(1, div(cpu, 1000)),
       cpu_millicpus: cpu,
       detected_cpu_millicpus: cpu,
       explicit_cpu_millicpus: nil,
       explicit_memory_mib: nil,
       physical_memory_mib: 8192,
       usable_physical_memory_mib: 6963,
-      memory_mib: memory,
+      initial_sample: %{
+        status: :ok,
+        headroom_mib: memory,
+        scope: :fixture,
+        observed_at: System.monotonic_time(:millisecond),
+        id: make_ref()
+      },
       platform: {:unix, :linux}
     }
   end
@@ -64,11 +69,9 @@ defmodule Blitz.RunnerAdapterTest do
       detect: fn _opts -> budget end,
       sample: fn _budget, _opts ->
         %{
-          status: :ok,
-          headroom_mib: budget.memory_mib,
-          scope: :fixture,
-          observed_at: System.monotonic_time(:millisecond),
-          id: make_ref()
+          budget.initial_sample
+          | observed_at: System.monotonic_time(:millisecond),
+            id: make_ref()
         }
       end,
       elastic_sample: fn _budget -> raise "unnecessary pressure probe" end

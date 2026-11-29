@@ -258,9 +258,10 @@ defmodule Blitz.Runner do
     memory = Admission.new(budget, internal.memory_policy)
 
     memory =
-      if Map.has_key?(budget, :initial_sample),
-        do: Admission.observe(memory, budget.initial_sample, 0, 0),
-        else: memory
+      case budget.initial_sample do
+        nil -> memory
+        sample -> Admission.observe(memory, sample, 0, 0)
+      end
 
     state = %{
       pending: Enum.sort_by(items, &{-&1.command.resources.priority, &1.index}),
@@ -328,12 +329,14 @@ defmodule Blitz.Runner do
     }
 
     try do
-      if options.announce?,
-        do:
-          IO.puts(
-            "Blitz: #{budget.cpu_millicpus} mCPU, " <>
-              "#{budget.memory_mib || "unknown"} MiB available, #{length(items)} commands; admission=advisory"
-          )
+      if options.announce? do
+        available = Resources.initial_available_mib(budget)
+
+        IO.puts(
+          "Blitz: #{budget.cpu_millicpus} mCPU, " <>
+            "#{available || "unknown"} MiB available, #{length(items)} commands; admission=advisory"
+        )
+      end
 
       state =
         event(state, :run_started, %{
@@ -343,9 +346,9 @@ defmodule Blitz.Runner do
           explicit_memory_mib: budget.explicit_memory_mib,
           physical_memory_mib: budget.physical_memory_mib,
           usable_physical_memory_mib: budget.usable_physical_memory_mib,
-          scope: Map.get(budget, :scope),
+          scope: budget.initial_sample[:scope],
           sources: Map.get(budget, :cpu_sources),
-          headroom_status: Map.get(budget, :telemetry_status),
+          headroom_status: budget.initial_sample[:status],
           total: length(items),
           scheduler: self()
         })

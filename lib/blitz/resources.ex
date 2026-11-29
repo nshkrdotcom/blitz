@@ -2,9 +2,9 @@ defmodule Blitz.Resources do
   @moduledoc """
   OS resource discovery for one advisory scheduler.
 
-  `cpu_millicpus` is authoritative. The compatibility `cpu` field is its whole
-  CPU floor (at least one), and the parent BEAM scheduler count is only a final
-  fallback. `memory_mib` is the initial usable observation, never a fixed ceiling.
+  CPU capacity is expressed in integer `cpu_millicpus`; the parent BEAM
+  scheduler count is only a final fallback. Memory observations are tagged
+  samples, with `initial_sample` holding the discovery-time observation.
   Explicit ceilings, physical limits and fresh available memory stay separate.
   Visible affinity and cgroup constraints are honored; hidden ancestors and
   future allocations cannot be inferred, and reservations are not isolation.
@@ -39,7 +39,6 @@ defmodule Blitz.Resources do
     usable = reserve(physical_bytes)
 
     budget = %{
-      cpu: max(1, div(nominal, 1000)),
       cpu_millicpus: nominal,
       detected_cpu_millicpus: detected,
       explicit_cpu_millicpus: explicit_cpu,
@@ -62,16 +61,7 @@ defmodule Blitz.Resources do
       probe: probe
     }
 
-    sample = sample(budget)
-    memory = if sample.status == :ok, do: sample.headroom_mib
-    memory = minimum([memory, ceilings[:memory_mib]])
-
-    Map.merge(budget, %{
-      memory_mib: memory,
-      initial_sample: sample,
-      telemetry_status: sample.status,
-      scope: sample.scope
-    })
+    Map.put(budget, :initial_sample, sample(budget))
   end
 
   @doc false
@@ -214,13 +204,19 @@ defmodule Blitz.Resources do
     end
   end
 
+  # Bound discovery-time planning by observed headroom and known ceilings.
+  # An explicit ceiling is not a memory observation. Unknown stays unknown.
   @doc false
-  def headroom(budget) do
-    case sample(budget) do
-      %{status: :ok, headroom_mib: value} -> value
-      _ -> nil
-    end
+  def initial_available_mib(%{initial_sample: %{status: :ok, headroom_mib: headroom}} = budget)
+      when is_integer(headroom) and headroom >= 0 do
+    minimum([
+      headroom,
+      Map.get(budget, :explicit_memory_mib),
+      Map.get(budget, :usable_physical_memory_mib)
+    ])
   end
+
+  def initial_available_mib(%{initial_sample: _sample}), do: nil
 
   @doc false
   def sample(budget, opts \\ []) do

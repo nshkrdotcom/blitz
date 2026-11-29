@@ -1171,11 +1171,13 @@ defmodule Blitz.MixWorkspace.Impact do
           {project, MixWorkspace.command(context.workspace, project, :docs, entry.args)}
         end)
 
+      # Live preparation already holds the scheduler's inspection reservation.
+      # Keep its aggregate walk serial instead of inventing a host observation.
       aggregate_opts =
         opts
         |> Keyword.put(:commands, commands)
         |> Keyword.put(:inspection_command, commands)
-        |> Keyword.put_new(:planning_capacity, %{cpu_millicpus: 1000, memory_mib: 384})
+        |> Keyword.put(:serial_planning?, not is_nil(context.store.lease))
 
       states = ProjectState.snapshot_all(context.workspace, aggregate_opts)
       hashes = states |> Enum.map(fn {id, value} -> {id, value[:docs_hash]} end) |> Enum.sort()

@@ -13,24 +13,27 @@ defmodule Blitz.TestSupport.RunnerFixture do
         explicit_memory = ceilings[:memory_mib]
 
         %{
-          cpu: max(1, div(nominal, 1000)),
           cpu_millicpus: nominal,
           detected_cpu_millicpus: cpu,
           explicit_cpu_millicpus: explicit_cpu,
           explicit_memory_mib: explicit_memory,
           physical_memory_mib: 8192,
           usable_physical_memory_mib: 6963,
-          memory_mib: min(memory, explicit_memory || memory),
+          initial_sample: %{
+            status: :ok,
+            headroom_mib: memory,
+            scope: :fixture,
+            observed_at: System.monotonic_time(:millisecond),
+            id: make_ref()
+          },
           platform: {:unix, :linux}
         }
       end,
       sample: fn budget, _options ->
         %{
-          status: :ok,
-          headroom_mib: budget.memory_mib,
-          scope: :fixture,
-          observed_at: System.monotonic_time(:millisecond),
-          id: make_ref()
+          budget.initial_sample
+          | observed_at: System.monotonic_time(:millisecond),
+            id: make_ref()
         }
       end,
       elastic_sample: fn _budget -> raise "unexpected elastic pressure probe" end

@@ -26,7 +26,11 @@ defmodule Blitz.TestSupport.ObservationFixture do
     # Policy assertions cannot depend on a transient host-memory sample.
     %{
       detect: fn _ceilings ->
-        %{cpu_millicpus: 2000, memory_mib: 2048, usable_physical_memory_mib: 2048}
+        %{
+          cpu_millicpus: 2000,
+          initial_sample: %{status: :ok, headroom_mib: 2048},
+          usable_physical_memory_mib: 2048
+        }
       end
     }
   end

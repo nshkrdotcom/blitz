@@ -21,6 +21,7 @@ single scheduler remain. There is no legacy skip adapter.
 | Automatic Mix-to-Elixir ANSI rewrite | Exact requested executable/argv; opt into supported color explicitly |
 | Universal Mix resource prior | Argument-aware priors and preserved partial overrides |
 | Whole-CPU quota floor and parent scheduler cap | Authoritative mCPU and OS/affinity/quota capacity |
+| `Resources.detect().cpu`, `.memory_mib` and `Resources.headroom/1` | `cpu_millicpus`, tagged `initial_sample`, explicit and physical limits; no flattened fields or legacy accessor |
 | Initial memory headroom treated as fixed ceiling | Dynamic baseline/reservations/sample debits, strict pressure fallback and bounded retry |
 | No shared runner CLI options | Workspace `/4`, outer impact `runner_opts`, reserved `--blitz-*` switches |
 | No CPU elasticity | Fully implemented experimental Linux opt-in; default remains false |

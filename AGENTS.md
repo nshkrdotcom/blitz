@@ -35,7 +35,9 @@
 - Resource estimates describe command demand, not developer machines. Maintain
   mCPU, raw physical capacity, reserve-adjusted capacity, explicit ceilings,
   dynamic headroom baseline, outstanding full peaks and observation debits as
-  separate values. Keep bounded monotonic retries/degraded hold and one shared
+  separate values. Resource discovery exposes mCPU and tagged samples only;
+  do not add flattened CPU/headroom aliases or treat an explicit ceiling as
+  an observation. Keep bounded monotonic retries/degraded hold and one shared
   empty-active wait allowance. Pressure adds the strict live-headroom bound.
 - CPU elasticity is implemented but experimental, opt-in and default false.
   Preserve scoped telemetry, two-window confirmation and 1.5x envelope; no
