@@ -823,9 +823,9 @@ defmodule Blitz.Runner do
         launch_internal_batch(state, :prepare, %{item: item})
 
       split_preparation?(state) ->
-        # Resolve an earlier unknown scope only when it is blocking a prepared
-        # later occurrence. Do not authorize its evidence before its own
-        # predecessor completes.
+        # Resolve an earlier unknown scope when a later occurrence needs it,
+        # including the immediate successor of a peer already preparing.
+        # The speculative decision never authorizes evidence or execution.
         speculative = Enum.find(state.pending, &discover_scope?(&1, state))
 
         if speculative,
@@ -843,7 +843,31 @@ defmodule Blitz.Runner do
       not preparing?(candidate, state) and not active_writer?(state) and
       Map.get(state.scopes[candidate.index], :prepare_read_only?, true) and
       earlier_observations_allow?(candidate, state) and
-      Enum.any?(state.prepared, fn {index, _} -> index > candidate.index end)
+      scope_needed?(candidate, state)
+  end
+
+  defp scope_needed?(candidate, state) do
+    Enum.any?(state.prepared, fn {index, _} -> index > candidate.index end) or
+      Enum.any?(state.running, fn
+        {_ref, %{kind: :prepare, item: peer, entry: entry}} ->
+          peer.stage == candidate.stage and peer.index < candidate.index and
+            not Map.get(entry, :speculative?, false) and
+            peer_successor_blocked?(peer, candidate, state)
+
+        _other ->
+          false
+      end)
+  end
+
+  # A ready peer's immediate successor will need the candidate's unresolved
+  # scope before it can run. Discover that scope alongside the peer rather
+  # than waiting for the peer and its successor to finish preparation first.
+  # All existing writer fences, admission and fresh readiness checks apply.
+  defp peer_successor_blocked?(peer, candidate, state) do
+    Enum.any?(state.pending, fn item ->
+      item.index > candidate.index and item.predecessor == peer.index and
+        conflicting?(state.scopes[candidate.index], state.scopes[item.index])
+    end)
   end
 
   defp unresolved_read_predecessor?(nil, _state), do: false

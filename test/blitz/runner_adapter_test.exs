@@ -41,6 +41,17 @@ defmodule Blitz.RunnerAdapterTest do
     end
   end
 
+  defmodule SplitAdapter do
+    alias Blitz.RunnerAdapterTest.Adapter
+
+    defdelegate conflict(item, context), to: Adapter
+    defdelegate prepared_conflict(item, metadata, context), to: Adapter
+    defdelegate prepare(item, context), to: Adapter
+    defdelegate finish(item, result, metadata, context), to: Adapter
+
+    def before_command(_metadata, _context), do: :ok
+  end
+
   defp command(id, label, resources \\ []) do
     Command.new(id: id, command: "fixture", args: [label], resources: resources)
   end
@@ -128,7 +139,7 @@ defmodule Blitz.RunnerAdapterTest do
       Runner.run_with_adapter(
         stages,
         Keyword.merge([announce?: false, emit_output?: false], options),
-        Adapter,
+        Map.get(context, :adapter, Adapter),
         context,
         provider: provider(budget),
         executor: executor(owner),
@@ -314,6 +325,61 @@ defmodule Blitz.RunnerAdapterTest do
     send(active, {:finish, 0})
     assert {:ok, [[_], [_]], outcomes} = Task.await(task, 30_000)
     assert outcomes[1].status == :skipped
+  end
+
+  test "speculative scope discovery overlaps peer preparation without authorizing a skip" do
+    stages = [
+      %{commands: [command("a", "first-a"), command("b", "first-b")]},
+      %{commands: [command("a", "preflight-a"), command("b", "preflight-b")]},
+      %{commands: [command("a", "next-a"), command("b", "next-b")]}
+    ]
+
+    reader_a = %{reads: [:a], writes: []}
+    reader_b = %{reads: [:b], writes: []}
+    unresolved = %{reads: :all, writes: :all}
+
+    scopes = %{
+      0 => reader_a,
+      1 => reader_b,
+      2 => unresolved,
+      3 => unresolved,
+      4 => reader_a,
+      5 => reader_b
+    }
+
+    task =
+      run(stages, %{
+        adapter: SplitAdapter,
+        scopes: scopes,
+        prepared_scopes: %{2 => reader_a, 3 => reader_b},
+        skips: [2, 3],
+        block_prepare: 2
+      })
+
+    assert_receive {:execute, "first-a", first_a}, 30_000
+    assert_receive {:execute, "first-b", first_b}, 30_000
+    send(first_a, {:finish, 0})
+    assert_receive {:prepare, 2, peer, true}, 30_000
+
+    # The peer cannot finish preparation until this test releases it. The
+    # second preflight must nevertheless discover its scope during that gate.
+    assert_receive {:prepare, 3, _, true}, 30_000
+    send(peer, :continue)
+    assert_receive {:execute, "next-a", next_a}, 30_000
+    refute_received {:execute, "next-b", _}
+
+    # The speculative skip is not evidence. Preparation runs again only once
+    # the actual same-ID predecessor has successfully finalized.
+    send(first_b, {:finish, 0})
+    assert_receive {:verify, 1, _, true}, 30_000
+    assert_receive {:prepare, 3, _, true}, 30_000
+    assert_receive {:execute, "next-b", next_b}, 30_000
+    send(next_a, {:finish, 0})
+    send(next_b, {:finish, 0})
+
+    assert {:ok, [[_, _], [], [_, _]], outcomes} = Task.await(task, 30_000)
+    assert outcomes[2].status == :skipped
+    assert outcomes[3].status == :skipped
   end
 
   test "coordinator crash cannot return before its evidence worker has stopped" do
