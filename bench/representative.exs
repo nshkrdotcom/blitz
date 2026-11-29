@@ -449,14 +449,18 @@ defmodule Blitz.Bench.Representative do
     roots =
       [root | Enum.map(projects, &Path.join(root, &1))] ++ [Path.join(fixture, "external/shared")]
 
+    patterns = [
+      "mix.exs",
+      "mix.lock",
+      ".formatter.exs",
+      "README.md",
+      "lib/**/*.ex",
+      "test/**/*.exs"
+    ]
+
     for dir <- roots,
-        file <-
-          Path.wildcard(
-            Path.join(
-              dir,
-              "{mix.exs,mix.lock,.formatter.exs,README.md,lib/**/*.ex,test/**/*.exs}"
-            )
-          ),
+        pattern <- patterns,
+        file <- Path.wildcard(Path.join(dir, pattern)),
         into: %{} do
       {Path.relative_to(file, fixture),
        Base.encode16(:crypto.hash(:sha256, File.read!(file)), case: :lower)}
