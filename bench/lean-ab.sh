@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+
+smoke=false
+local_smoke=false
+count=20
+while (($#)); do
+  case "$1" in
+    --smoke) smoke=true; shift ;;
+    --local-smoke) local_smoke=true; shift ;;
+    --representative) shift ;;
+    --count) count=${2:?missing project count}; shift 2 ;;
+    *) echo 'Usage: bash bench/lean-ab.sh [--smoke|--local-smoke] [--representative] [--count 10..30]' >&2; exit 2 ;;
+  esac
+done
+[[ $count =~ ^([12][0-9]|30)$ ]]
+mkdir -p "$root/.blitz/bench"
+run=$(mktemp -d "${root}/.blitz/bench/lean.XXXXXXXX")
+log="$run/logs"
+mkdir "$log"
+printf 'Results: %s\n' "$log"
+if $local_smoke; then
+  for scenario in workspace-warm workspace-dirty workspace-missing-deps; do
+    mix run bench/run.exs -- --mode nominal --scenario "$scenario" --repeats 1 \
+      --output "$log/$scenario.ndjson" |& tee "$log/$scenario.log"
+  done
+  exit 0
+fi
+names=(candidate retained fresh released)
+revisions=("$(git rev-parse HEAD)" ae6b2f3a3286c01d674d5fa1fc46ae4db6379673 d1ec3a6d0ca634c81980fbdba973d0d4ac107eae 42394bd21764d507253a57b7815bc6df2a547053)
+paths=("$root")
+setup_status=(0)
+# The generated workload must sit outside any source repository's Git inventory.
+workload=$(mktemp -d "${TMPDIR:-/tmp}/blitz-workload.XXXXXXXX")
+fixture="$workload/fixture"
+printf '%s\n' "$workload" > "$log/workload-path.txt"
+
+# Record uncommitted candidate content with an isolated index and object store.
+snapshot() (
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git rev-parse --absolute-git-dir)/objects"
+  export GIT_INDEX_FILE="$run/index" GIT_OBJECT_DIRECTORY="$run/objects"
+  mkdir -p "$GIT_OBJECT_DIRECTORY"
+  git read-tree HEAD
+  git add -A
+  git diff --cached --check
+  git write-tree
+)
+snapshot > "$log/candidate.tree"
+{
+  elixir --version
+  mix --version
+  uname -srm
+  grep Cpus_allowed_list /proc/self/status
+  printf 'ELIXIR_ERL_OPTIONS=%q\n' "${ELIXIR_ERL_OPTIONS-<unset>}"
+  printf 'ERL_FLAGS=%q\n' "${ERL_FLAGS-<unset>}"
+  printf 'ERL_AFLAGS=%q\n' "${ERL_AFLAGS-<unset>}"
+  printf 'ERL_ZFLAGS=%q\n' "${ERL_ZFLAGS-<unset>}"
+  sha256sum bench/{representative,measurement}.exs bench/{cgroup_measure,lean_report}.py mix.lock
+} > "$log/host.txt"
+
+memory=false
+if python3 bench/cgroup_measure.py --self-test --output "$log/cgroup-self-test.json" > "$log/cgroup-self-test.log" 2>&1; then
+  memory=true
+else
+  status=$?
+  if ((status != 77)); then cat "$log/cgroup-self-test.log" >&2; exit "$status"; fi
+  printf 'Private cgroup unavailable. Wall samples will run without attributable memory.\n'
+fi
+
+printf 'arm\trevision\ttree\n' > "$log/revisions.tsv"
+for i in 0 1 2 3; do
+  revision=${revisions[i]}
+  tree=$(git rev-parse "$revision^{tree}")
+  if ((i == 0)); then
+    tree=$(cat "$log/candidate.tree")
+  else
+    path="$run/${names[i]}"
+    mkdir "$path"
+    git archive "$revision" | tar -x -C "$path"
+    paths+=("$path")
+    status=0
+    locked=$(sha256sum "$path/mix.lock")
+    (cd "$path"; mix deps.get && sha256sum -c <<< "$locked" && mix compile --warnings-as-errors) > "$log/${names[i]}-setup.log" 2>&1 || status=$?
+    setup_status+=("$status")
+    if ((status)); then printf 'Setup failed for %s. See %s.\n' "${names[i]}" "$log"; fi
+  fi
+  printf '%s\t%s\t%s\n' "${names[i]}" "$revision" "$tree" >> "$log/revisions.tsv"
+done
+locked=$(sha256sum mix.lock)
+{
+  mix deps.get
+  sha256sum -c <<< "$locked"
+  mix compile --warnings-as-errors
+} > "$log/candidate-setup.log" 2>&1
+mix run --no-compile bench/representative.exs -- setup "$fixture" /dev/null "$count" cold default heavy > "$log/fixture-setup.log" 2>&1
+mv "$fixture" "$workload/provisioned"
+
+printf 'sample\tstatus\telapsed_seconds_including_setup\n' > "$log/status.tsv"
+run_arm() {
+  local pipeline=$1 scenario=$2 pair=$3 i=$4 mode=$5
+  local label="$pipeline-$scenario-$pair-${names[i]}-$mode" status="${setup_status[i]}" start=$SECONDS
+  local -a cmd=(mix run --no-compile "$root/bench/representative.exs" -- sample "$fixture" "$log/$label.json" "$count" "$scenario" "$mode" "$pipeline")
+  if ((status == 0)); then
+    if [[ -d $fixture ]]; then
+      # Preserve prior diagnostic inputs only until the next sample takes its place.
+      python3 -c 'from pathlib import Path; import shutil,sys; p=Path(sys.argv[1]); assert (p/".blitz-benchmark-owned").is_file(); shutil.rmtree(p)' "$fixture"
+    fi
+    cp -a "$workload/provisioned" "$fixture"
+    if $memory && [[ $mode != trace ]]; then
+      cmd=(python3 "$root/bench/cgroup_measure.py" --output "$log/$label.cgroup.json" -- "${cmd[@]}")
+    fi
+    (cd "${paths[i]}"; "${cmd[@]}") > "$log/$label.log" 2>&1 || status=$?
+  fi
+  printf '%s\t%s\t%s\n' "$label" "$status" "$((SECONDS-start))" | tee -a "$log/status.tsv"
+}
+
+repeats=3
+if $smoke; then repeats=1; fi
+for pipeline in dev heavy; do
+  if [[ $pipeline == dev ]]; then scenarios=(force cold warm leaf transitive config missing-checkout); else scenarios=(cold warm transitive); fi
+  if $smoke; then scenarios=(cold warm); fi
+  for scenario in "${scenarios[@]}"; do
+    for ((pair=1; pair<=repeats; pair++)); do
+      if ((pair % 2)); then order=(0 1 2 3); else order=(3 2 1 0); fi
+      for i in "${order[@]}"; do run_arm "$pipeline" "$scenario" "$pair" "$i" default; done
+      if [[ $pipeline == dev && $scenario == cold ]]; then run_arm "$pipeline" "$scenario" "$pair" 0 elastic; fi
+    done
+  done
+done
+run_arm dev config 1 0 trace
+snapshot > "$log/candidate-after.tree"
+cmp "$log/candidate.tree" "$log/candidate-after.tree"
+python3 bench/lean_report.py "$log" "$repeats" | tee "$log/comparison.txt"

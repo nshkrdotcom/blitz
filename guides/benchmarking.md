@@ -285,3 +285,10 @@ commands, statuses, logs, counts/skips, toolchain/platform, measured comparisons
 and actual remaining limitations. A failed or unrun mandatory gate means the
 release is not fully qualified. Building a local Hex archive does not authorize
 tagging, pushing, or publishing it.
+
+For the representative Linux comparison, run
+`bash bench/lean-ab.sh --representative --count 20` from the repository.
+Add `--smoke` to check one Cold and Warm sample for each pipeline. The driver
+prints its output directory and records work-equivalence failures separately
+from paired timing results. A delegated cgroup v2 directory supplied in
+`BLITZ_CGROUP_PARENT` enables attributable peak measurement.

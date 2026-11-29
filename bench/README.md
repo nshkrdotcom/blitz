@@ -170,3 +170,28 @@ Separate trace records and the ten-project scaling diagnostic are not included
 in the wall-time comparison. The fixture is disposable. Do not interpret
 unavailable attributable memory as a passing measurement or the 0.5 clean-root
 warm shortcut as equivalent safety.
+
+## Representative Linux comparison
+
+Run the dev and heavy pipelines with one command from the Blitz repository.
+
+```bash
+bash bench/lean-ab.sh --representative --count 20
+```
+
+Add `--smoke` for one paired sample per Cold and Warm pipeline. The full run
+provisions the locked tooling and PLTs once, alternates three samples per
+scenario and records a separate diagnostic trace. The candidate runs from
+the current working tree. Historical arms run exact Git archives under
+`.blitz/bench/`. The generated fixture uses a single absolute path outside
+the source repositories. Each arm starts from the same provisioned bytes.
+
+The comparison rejects unequal work and reports matched wall-time samples.
+Inspect `status.tsv`, `comparison.txt` and the sample JSON in the printed
+results directory. Set `BLITZ_CGROUP_PARENT` to a delegated writable cgroup v2
+directory to enable the private-scope self-test and attributable peak
+measurement. Without delegation the driver runs wall-time comparisons and
+reports memory as unqualified.
+
+For a quick current-tree run of the existing work-count scenarios, use
+`bash bench/lean-ab.sh --local-smoke`.
