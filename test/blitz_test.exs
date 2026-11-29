@@ -1,18 +1,18 @@
 defmodule BlitzTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
   import ExUnit.CaptureIO
 
   alias Blitz.{Command, Error, OutputBuffer, Result}
   alias Blitz.TestSupport.CommandGate, as: Gate
-
-  @capacity Blitz.Resources.detect() |> Map.take([:cpu, :cpu_millicpus, :memory_mib])
+  alias Blitz.TestSupport.RunnerFixture
 
   @tag :scheduler_regression
-  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "runs commands in parallel and preserves input result order" do
     Gate.with_gate(fn gate ->
       commands = [Gate.command("slow", "slow"), Gate.command("fast", "fast")]
-      task = Gate.run(gate, fn -> Blitz.run([%{commands: commands}], budget: [cpu: 2]) end)
+
+      task =
+        Gate.run(gate, fn -> RunnerFixture.run([%{commands: commands}], budget: [cpu: 2]) end)
 
       %{"slow" => slow, "fast" => fast} = Gate.starts(gate, ["slow", "fast"])
       Gate.release(fast)
@@ -33,7 +33,8 @@ defmodule BlitzTest do
       Command.new(
         id: "quiet",
         command: System.find_executable("elixir"),
-        args: ["-e", ~s|IO.puts("retained")|]
+        args: ["-e", ~s|IO.puts("retained")|],
+        env: Blitz.TestSupport.Fixture.child_env()
       )
 
     output =
@@ -48,16 +49,14 @@ defmodule BlitzTest do
   end
 
   test "can retain complete child output in a durable command log" do
-    root = Path.join(System.tmp_dir!(), "blitz-output-#{System.unique_integer([:positive])}")
+    root = Blitz.TestSupport.Fixture.temporary!("output")
     output_path = Path.join(root, "nested/command.log")
-
-    on_exit(fn -> File.rm_rf!(root) end)
 
     command =
       Command.new(
         id: "durable",
-        command: System.find_executable("elixir"),
-        args: ["-e", ~s|IO.puts("stdout"); IO.puts(:stderr, "stderr")|],
+        command: "sh",
+        args: ["-c", "printf 'stdout\\n'; printf 'stderr\\n' >&2"],
         output_path: output_path
       )
 
@@ -75,19 +74,19 @@ defmodule BlitzTest do
   end
 
   test "returns a structured error when commands fail" do
-    elixir = System.find_executable("elixir")
-    cwd = System.tmp_dir!()
+    shell = System.find_executable("sh")
+    cwd = Blitz.TestSupport.Fixture.temporary!("cwd")
 
     commands = [
       Blitz.command(
         id: "ok",
-        command: elixir,
-        args: ["-e", ~s|IO.puts("ok")|]
+        command: shell,
+        args: ["-c", "printf 'ok\\n'"]
       ),
       Blitz.command(
         id: "boom",
-        command: elixir,
-        args: ["-e", ~s|IO.puts("first"); IO.puts("second"); System.halt(3)|],
+        command: shell,
+        args: ["-c", "printf 'first\\nsecond\\n'; exit 3"],
         cd: cwd
       )
     ]
@@ -98,7 +97,7 @@ defmodule BlitzTest do
 
       assert [failure] = error.failures
       assert failure.id == "boom"
-      assert failure.command == elixir
+      assert failure.command == shell
       assert failure.cd == cwd
       assert failure.exit_code == 3
       assert failure.failure_kind == :exit
@@ -110,7 +109,7 @@ defmodule BlitzTest do
       assert message =~ "\n\n  boom\n"
       assert message =~ "exit: 3"
       assert message =~ "cwd: #{cwd}"
-      assert message =~ "cmd: #{elixir}"
+      assert message =~ "cmd: #{shell}"
       assert message =~ "duration: "
       assert message =~ "output tail:"
       assert message =~ "first"
@@ -119,13 +118,13 @@ defmodule BlitzTest do
   end
 
   test "raises on failure in bang variant" do
-    elixir = System.find_executable("elixir")
+    shell = System.find_executable("sh")
 
     command =
       Blitz.command(
         id: "boom",
-        command: elixir,
-        args: ["-e", ~s|System.halt(4)|]
+        command: shell,
+        args: ["-c", "exit 4"]
       )
 
     error =
@@ -135,22 +134,19 @@ defmodule BlitzTest do
 
     assert Exception.message(error) =~ "parallel command run failed:"
     assert Exception.message(error) =~ "exit: 4"
-    assert Exception.message(error) =~ "cmd: #{elixir}"
+    assert Exception.message(error) =~ "cmd: #{shell}"
   end
 
   test "keeps only a bounded output tail for failures" do
-    elixir = System.find_executable("elixir")
+    shell = System.find_executable("sh")
 
     command =
       Blitz.command(
         id: "tail",
-        command: elixir,
+        command: shell,
         args: [
-          "-e",
-          ~S"""
-          Enum.each(1..60, fn number -> IO.puts("line #{number}") end)
-          System.halt(9)
-          """
+          "-c",
+          "i=1; while [ \"$i\" -le 60 ]; do printf 'line %s\\n' \"$i\"; i=$((i+1)); done; exit 9"
         ]
       )
 
@@ -175,10 +171,9 @@ defmodule BlitzTest do
   describe "resource-aware pipeline" do
     @describetag :scheduler_regression
 
-    @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
     test "starts a later stage's command before an earlier stage fully completes" do
       Gate.with_gate(fn gate ->
-        task = Gate.run(gate, fn -> Blitz.run(overlapping_stages(), budget: [cpu: 2]) end)
+        task = Gate.run(gate, fn -> RunnerFixture.run(overlapping_stages(), budget: [cpu: 2]) end)
         complete_overlap(gate)
 
         assert {:ok, [[a1, b1], [a2]]} = Gate.await(task)
@@ -194,7 +189,7 @@ defmodule BlitzTest do
           %{commands: [Gate.command("a", "a2")]}
         ]
 
-        task = Gate.run(gate, fn -> Blitz.run(stages) end)
+        task = Gate.run(gate, fn -> RunnerFixture.run(stages) end)
         %{"a1" => a1} = Gate.starts(gate, ["a1"])
         Gate.release(a1)
         Gate.completion(gate, "a")
@@ -207,7 +202,7 @@ defmodule BlitzTest do
 
     test "enforces one aggregate concurrency bound across overlapping stages" do
       Gate.with_gate(fn gate ->
-        task = Gate.run(gate, fn -> Blitz.run(overlapping_stages(), budget: [cpu: 1]) end)
+        task = Gate.run(gate, fn -> RunnerFixture.run(overlapping_stages(), budget: [cpu: 1]) end)
         %{"a1" => a1} = Gate.starts(gate, ["a1"])
         Gate.release(a1)
         Gate.completion(gate, "a")
@@ -234,7 +229,9 @@ defmodule BlitzTest do
           }
         ]
 
-        task = Gate.run(gate, fn -> Blitz.run(stages, budget: [cpu: 1], fail_fast?: true) end)
+        task =
+          Gate.run(gate, fn -> RunnerFixture.run(stages, budget: [cpu: 1], fail_fast?: true) end)
+
         %{"a1" => a1} = Gate.starts(gate, ["a1"])
         Gate.release(a1)
         Gate.completion(gate, "a")
@@ -247,7 +244,6 @@ defmodule BlitzTest do
       end)
     end
 
-    @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
     test "a failure allows already launched workers to finish" do
       Gate.with_gate(fn gate ->
         stages = [
@@ -257,7 +253,9 @@ defmodule BlitzTest do
           %{commands: [Gate.command("a", "a2")]}
         ]
 
-        task = Gate.run(gate, fn -> Blitz.run(stages, budget: [cpu: 2], fail_fast?: true) end)
+        task =
+          Gate.run(gate, fn -> RunnerFixture.run(stages, budget: [cpu: 2], fail_fast?: true) end)
+
         %{"a1" => a1, "b1" => b1} = Gate.starts(gate, ["a1", "b1"])
         Gate.release(a1)
         Gate.completion(gate, "a")
@@ -271,10 +269,9 @@ defmodule BlitzTest do
       end)
     end
 
-    @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
     test "announces overlapping starts before earlier-stage completions" do
       Gate.with_gate(fn gate ->
-        task = Gate.run(gate, fn -> Blitz.run(overlapping_stages(), budget: [cpu: 2]) end)
+        task = Gate.run(gate, fn -> RunnerFixture.run(overlapping_stages(), budget: [cpu: 2]) end)
         complete_overlap(gate)
         assert {:ok, _results} = Gate.await(task)
 
@@ -332,31 +329,18 @@ defmodule BlitzTest do
   end
 
   @tag :scheduler_regression
-  test "reports timed out workers distinctly from command exits" do
-    if Blitz.Runner.group_tools_available?() do
-      command = Blitz.command(id: "blocked", command: "sh", args: ["-c", "sleep 30"])
-
-      assert {:error, %Error{} = error, [[failure]]} =
-               Blitz.run([%{commands: [command]}], timeout: 250, announce?: false)
-
-      assert failure.failure_kind == :timeout
-      assert failure.exit_code == nil
-      assert failure.duration_ms >= 0
-      assert Exception.message(error) =~ "reason: timeout after 250ms"
-    end
-  end
-
-  @tag :scheduler_regression
-  test "reports staged worker timeouts without launching pending commands" do
+  test "reports staged deadlines distinctly from exits and blocks pending commands" do
     if Blitz.Runner.group_tools_available?() do
       command = Blitz.command(id: "a", command: "sh", args: ["-c", "sleep 30"])
       stages = [%{commands: [command]}, %{commands: [Gate.command("a", "a2")]}]
 
       assert {:error, %Error{} = error, [[result], []]} =
-               Blitz.run(stages, timeout: 250, announce?: false)
+               Blitz.run(stages, timeout: 100, announce?: false)
 
       assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
       assert result.output_tail == []
+      assert result.duration_ms >= 0
+      assert Exception.message(error) =~ "reason: timeout after 100ms"
     end
   end
 

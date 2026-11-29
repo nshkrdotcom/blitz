@@ -1,13 +1,13 @@
 defmodule Blitz.IdentityTest do
   use ExUnit.Case, async: true
 
+  import Blitz.TestSupport.Fixture, only: [git!: 2]
+
   alias Blitz.TestState.{FileFingerprint, Git, Hash}
 
   setup do
-    root = Path.join(System.tmp_dir!(), "blitz-identity-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(root)
+    root = Blitz.TestSupport.Fixture.temporary!("identity")
     File.write!(Path.join(root, "mix.exs"), "# owned project\n")
-    on_exit(fn -> File.rm_rf!(root) end)
     %{root: root}
   end
 
@@ -174,11 +174,5 @@ defmodule Blitz.IdentityTest do
     assert state.status == :unknown
     assert state.reason == {:declared_pattern_traversal, :eacces}
     assert is_nil(state.files_hash)
-  end
-
-  defp git!(root, args) do
-    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-    assert status == 0, output
-    output
   end
 end

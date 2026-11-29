@@ -48,6 +48,8 @@
 - Use deterministic fake providers/pure transitions and observable command gates
   for policy/concurrency regressions; no sleep-based overlap assertions. Keep
   real Mix integration and process cleanup tests alongside synthetic fixtures.
+  Keep cases async unless they deliberately mutate parent VM-wide state; use
+  the shared case-owned fixtures and isolation rules in `test/README.md`.
 - Store writes require the exclusive v2 lease and valid worker capability.
   Structural JSON, atomic replacement, counter-before-publication ordering,
   latest-eight compact retention and audit preservation are correctness rules.

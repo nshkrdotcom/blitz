@@ -1,15 +1,10 @@
 defmodule Blitz.ProcessExecutionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
   alias Blitz.{Command, ProcessExecution}
 
-  defp temporary do
-    root = Path.join(System.tmp_dir!(), "blitz-process-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
-    root
-  end
+  defp temporary, do: Blitz.TestSupport.Fixture.temporary!("process")
 
   test "raw mix resolves the requested PATH executable without an Elixir substitution" do
     root = temporary()
@@ -45,34 +40,6 @@ defmodule Blitz.ProcessExecutionTest do
         assert result.command == mix
       end)
     end
-  end
-
-  test "capability cache is bounded by path and executable stat identity" do
-    root = temporary()
-    timeout = Path.join(root, "timeout")
-    kill = Path.join(root, "kill")
-    replacement = Path.join(root, "other-timeout")
-    Enum.each([timeout, kill, replacement], &File.write!(&1, "tool"))
-    owner = self()
-
-    probe = fn path ->
-      send(owner, {:probe, path})
-      true
-    end
-
-    expected = {timeout, kill}
-    assert ProcessExecution.group_tools_for(timeout, kill, {:unix, :linux}, probe) == expected
-    assert_receive {:probe, ^timeout}
-    assert ProcessExecution.group_tools_for(timeout, kill, {:unix, :linux}, probe) == expected
-    refute_received {:probe, _}
-    File.write!(timeout, "replacement-size")
-    assert ProcessExecution.group_tools_for(timeout, kill, {:unix, :linux}, probe) == expected
-    assert_receive {:probe, ^timeout}
-
-    assert ProcessExecution.group_tools_for(replacement, kill, {:unix, :linux}, probe) ==
-             {replacement, kill}
-
-    assert_receive {:probe, ^replacement}
   end
 
   test "startup failure closes its durable output file and leaves an actual structured error" do
@@ -201,5 +168,49 @@ defmodule Blitz.ProcessExecutionTest do
         assert_receive {:blitz_process, :cleaned, %{worker: ^worker}}, 30_000
       end
     end
+  end
+end
+
+defmodule Blitz.ProcessCapabilityCacheTest do
+  use ExUnit.Case, async: false
+
+  alias Blitz.ProcessExecution
+
+  # This test deliberately replaces the process-wide capability cache entry.
+  test "capability cache is bounded by path and executable stat identity" do
+    root = Blitz.TestSupport.Fixture.temporary!("tool-cache")
+    key = {ProcessExecution, :group_tools}
+    previous = :persistent_term.get(key, :absent)
+
+    on_exit(fn ->
+      if previous == :absent,
+        do: :persistent_term.erase(key),
+        else: :persistent_term.put(key, previous)
+    end)
+
+    timeout = Path.join(root, "timeout")
+    kill = Path.join(root, "kill")
+    replacement = Path.join(root, "other-timeout")
+    Enum.each([timeout, kill, replacement], &File.write!(&1, "tool"))
+    owner = self()
+
+    probe = fn path ->
+      send(owner, {:probe, path})
+      true
+    end
+
+    expected = {timeout, kill}
+    assert ProcessExecution.group_tools_for(timeout, kill, {:unix, :linux}, probe) == expected
+    assert_receive {:probe, ^timeout}
+    assert ProcessExecution.group_tools_for(timeout, kill, {:unix, :linux}, probe) == expected
+    refute_received {:probe, _}
+    File.write!(timeout, "replacement-size")
+    assert ProcessExecution.group_tools_for(timeout, kill, {:unix, :linux}, probe) == expected
+    assert_receive {:probe, ^timeout}
+
+    assert ProcessExecution.group_tools_for(replacement, kill, {:unix, :linux}, probe) ==
+             {replacement, kill}
+
+    assert_receive {:probe, ^replacement}
   end
 end

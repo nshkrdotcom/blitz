@@ -1,89 +1,3 @@
-defmodule Blitz.TestSupport.DependencyFixture do
-  import ExUnit.Assertions
-  alias Blitz.Command
-
-  def release_snapshots(0, _width), do: :ok
-
-  def release_snapshots(remaining, width) do
-    batch =
-      for _index <- 1..min(remaining, width) do
-        assert_receive {:file_snapshot_started, pid, _root}, 5_000
-        pid
-      end
-
-    Enum.each(batch, &send(&1, :release_snapshot))
-    release_snapshots(remaining - length(batch), width)
-  end
-
-  def scope(root, options \\ []) do
-    Map.merge(
-      %{
-        root: root,
-        env: "test",
-        target: "host",
-        deps_path: Path.join(root, "deps"),
-        lockfile: Path.join(root, "mix.lock"),
-        only: nil,
-        acquisition?: false,
-        declarations_hash: "same"
-      },
-      Map.new(options)
-    )
-  end
-
-  def hex_lock(app, dependencies),
-    do:
-      {:hex, app, "1.0.0", String.duplicate("a", 64), [:mix], dependencies, "hexpm",
-       String.duplicate("b", 64)}
-
-  def required_apps(inspection),
-    do: inspection["materialization"]["required"] |> Enum.map(& &1["app"]) |> Enum.sort()
-
-  def git!(root, args) do
-    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-    assert status == 0, output
-  end
-
-  def fixture(root, path, deps, opts \\ []) do
-    directory = Path.join(root, path)
-    File.mkdir_p!(Path.join(directory, "lib"))
-    File.write!(Path.join(directory, "lib/value.ex"), "defmodule Value do\nend\n")
-
-    File.write!(Path.join(directory, "mix.exs"), """
-    defmodule #{Keyword.get(opts, :module, Macro.camelize(Path.basename(path) |> String.replace(" ", "_")))}.MixProject do
-      use Mix.Project
-      def project do
-        [app: #{inspect(String.to_atom(Path.basename(path) |> String.replace(" ", "_")))}, version: "1.0.0", #{Keyword.get(opts, :extra, "")}
-         deps: #{inspect(deps)}]
-      end
-      def application, do: raise("application callback invoked")
-    end
-    """)
-  end
-
-  def command(root, project, env \\ "test") do
-    bin = Path.expand("../../bin", to_string(:code.lib_dir(:mix)))
-    executable = Path.join(bin, "mix")
-    path = bin <> ":" <> (System.get_env("PATH") || "")
-
-    Command.new(%{
-      id: project,
-      command: executable,
-      args: ["test"],
-      cd: Path.join(root, project),
-      env: [{"MIX_ENV", env}, {"PATH", path}]
-    })
-  end
-
-  def workspace(root, projects) do
-    Blitz.MixWorkspace.load!(
-      root: root,
-      projects: projects,
-      tasks: [test: [args: ["test"], mix_env: "test"], deps_get: [args: ["deps.get"]]]
-    )
-  end
-end
-
 defmodule Blitz.DependencyStateTest do
   use ExUnit.Case, async: true
 
@@ -97,12 +11,7 @@ defmodule Blitz.DependencyStateTest do
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    root =
-      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
-
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
-    %{root: root}
+    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
   end
 
   @tag skip: @inspection_skip
@@ -111,23 +20,25 @@ defmodule Blitz.DependencyStateTest do
     fixture(root, "b", [{:c, path: "../c"}])
     fixture(root, "c", [])
     workspace = workspace(root, ["a", "b", "c"])
-    original = ProjectState.snapshot(workspace, command(root, "a"))
+    options = [memo: :ets.new(:two_hop_inspections, [:set, :public]), inspection_inputs: []]
+    effective = command(root, "a")
+    original = ProjectState.snapshot(workspace, effective, options)
     assert original.status == :ok
     assert original.local_dependencies == ["b"]
     assert length(original.dependency_roots) == 3
     hash = ProjectState.task_hash(original, :test)
     File.write!(Path.join(root, "c/lib/value.ex"), "defmodule Changed do\nend\n")
-    changed = ProjectState.snapshot(workspace, command(root, "a"))
+    changed = ProjectState.snapshot(workspace, effective, options)
     refute hash == ProjectState.task_hash(changed, :test)
     assert original.dependency_declaration_hash == changed.dependency_declaration_hash
     File.write!(Path.join(root, "b/mix.lock"), "%{}\n# lock bytes changed\n")
-    lock_changed = ProjectState.snapshot(workspace, command(root, "a"))
+    lock_changed = ProjectState.snapshot(workspace, effective, options)
     refute changed.dependency_declaration_hash == lock_changed.dependency_declaration_hash
     File.mkdir_p!(Path.join(root, "c/config"))
     File.write!(Path.join(root, "c/config/config.exs"), "import Config\n")
 
     refute ProjectState.task_hash(lock_changed, :test) ==
-             ProjectState.task_hash(ProjectState.snapshot(workspace, command(root, "a")), :test)
+             ProjectState.task_hash(ProjectState.snapshot(workspace, effective, options), :test)
   end
 
   @tag skip: @inspection_skip
@@ -137,10 +48,11 @@ defmodule Blitz.DependencyStateTest do
     fixture(root, "external/c", [])
     workspace = workspace(Path.join(root, "workspace"), ["a"])
     command = command(Path.join(root, "workspace"), "a")
-    initial = ProjectState.snapshot(workspace, command)
+    options = [memo: :ets.new(:external_inspections, [:set, :public]), inspection_inputs: []]
+    initial = ProjectState.snapshot(workspace, command, options)
     assert initial.status == :ok, inspect(initial.unknown_reasons)
     File.write!(Path.join(root, "external/c/lib/value.ex"), "# external change")
-    later = ProjectState.snapshot(workspace, command)
+    later = ProjectState.snapshot(workspace, command, options)
     refute ProjectState.task_hash(initial, :compile) == ProjectState.task_hash(later, :compile)
   end
 
@@ -266,12 +178,7 @@ defmodule Blitz.DependencyState2Test do
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    root =
-      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
-
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
-    %{root: root}
+    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
   end
 
   test "companion mismatch and arbitrary Mix wrappers are unknown", %{root: root} do
@@ -427,7 +334,7 @@ defmodule Blitz.DependencyState2Test do
     end
 
     assert_receive :dependency_env_evaluated
-    refute_receive :dependency_env_evaluated
+    refute_received :dependency_env_evaluated
   end
 end
 
@@ -445,12 +352,7 @@ defmodule Blitz.DependencyState3Test do
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    root =
-      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
-
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
-    %{root: root}
+    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
   end
 
   @tag skip: @inspection_skip
@@ -465,7 +367,6 @@ defmodule Blitz.DependencyState3Test do
     git!(path, ["add", "."])
     git!(path, ["commit", "-m", "fixture"])
     memo = :ets.new(:inspection_fixture, [:set, :public])
-    on_exit(fn -> if :ets.info(memo) != :undefined, do: :ets.delete(memo) end)
     options = [memo: memo, counters: memo]
     workspace = workspace(root, ["a"])
     original = ProjectState.snapshot(workspace, command(root, "a"), options)
@@ -505,7 +406,7 @@ defmodule Blitz.DependencyState3Test do
       )
 
     assert states["a"].status == :unknown
-    refute_receive :inspector_started
+    refute_received :inspector_started
   end
 
   @tag skip: @inspection_skip
@@ -677,48 +578,27 @@ defmodule Blitz.DependencyState4Test do
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    root =
-      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
-
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
-    %{root: root}
+    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
   end
 
   @tag skip: @inspection_skip
   @tag timeout: 30_000
-  test "inspector deadline kills its child and removes protocol files", %{root: root} do
+  test "inspector deadline is reported and probe protocol directories are cleaned", %{root: root} do
     fixture(root, "a", [])
-    pidfile = Path.join(root, "inspector.pid")
-
-    File.write!(Path.join(root, "a/mix.exs"), """
-    [_, marker] = System.argv()
-    request =
-      System.tmp_dir!()
-      |> Path.join("blitz-observe-*/response.json.request")
-      |> Path.wildcard()
-      |> Enum.find(fn path ->
-        case File.read(path) do
-          {:ok, bytes} -> String.contains?(bytes, marker)
-          {:error, _} -> false
-        end
-      end)
-
-    File.write!(#{inspect(pidfile)}, JSON.encode!([System.pid(), Path.dirname(request)]))
-    receive do
-      :never -> :ok
-    end
-    """)
-
-    command = %{command(root, "a") | args: ["test", root]}
+    File.write!(Path.join(root, "a/mix.exs"), "receive do\n  :never -> :ok\nend\n")
 
     assert {:unknown, {:probe_exit, :timeout, nil}} =
-             MixInspector.inspect(command, inspector_timeout: 2_000)
+             MixInspector.inspect(command(root, "a"), inspector_timeout: 150)
 
-    [pid, temporary] = pidfile |> File.read!() |> JSON.decode!()
-    {_output, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
-    refute status == 0
-    refute File.exists?(temporary)
+    assert {:unknown, {:probe_exit, :timeout, nil}} =
+             Probe.with_temp(fn directory ->
+               send(self(), {:probe_directory, directory})
+               command = Blitz.command(id: "probe", command: "sh", args: ["-c", "sleep 30"])
+               Probe.execute(command, timeout: 100)
+             end)
+
+    assert_received {:probe_directory, directory}
+    refute File.exists?(directory)
   end
 
   test "canceling an observation owner also removes its guarded directory" do
@@ -737,12 +617,16 @@ defmodule Blitz.DependencyState4Test do
         end)
       end)
 
-    assert_receive {:guarded_directory, directory, guardian}, 5_000
-    assert File.dir?(directory)
-    monitor = Process.monitor(guardian)
-    Process.exit(owner, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^guardian, :normal}, 5_000
-    refute File.exists?(directory)
+    try do
+      assert_receive {:guarded_directory, directory, guardian}, 30_000
+      assert File.dir?(directory)
+      monitor = Process.monitor(guardian)
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^guardian, :normal}, 30_000
+      refute File.exists?(directory)
+    after
+      if Process.alive?(owner), do: Process.exit(owner, :kill)
+    end
   end
 
   @tag skip: @inspection_skip

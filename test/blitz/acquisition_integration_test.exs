@@ -2,6 +2,7 @@ defmodule Blitz.AcquisitionIntegrationTest do
   use ExUnit.Case, async: true
 
   alias Blitz.MixWorkspace.Impact
+  import Blitz.TestSupport.AcquisitionFixture
 
   @moduletag timeout: 180_000
   @quiet [announce?: false, emit_output?: false]
@@ -75,6 +76,16 @@ defmodule Blitz.AcquisitionIntegrationTest do
       assert tasks(two) == ["deps_get"]
     end)
   end
+end
+
+defmodule Blitz.AcquisitionFailureTest do
+  use ExUnit.Case, async: true
+
+  alias Blitz.MixWorkspace.Impact
+  import Blitz.TestSupport.AcquisitionFixture
+
+  @moduletag timeout: 180_000
+  @quiet [announce?: false, emit_output?: false]
 
   test "a successful fake fetch fails a known missing prerequisite and blocks the dependent" do
     fixture(fn root, config ->
@@ -141,6 +152,16 @@ defmodule Blitz.AcquisitionIntegrationTest do
              )
     end)
   end
+end
+
+defmodule Blitz.AcquisitionScopeTest do
+  use ExUnit.Case, async: true
+
+  alias Blitz.MixWorkspace.Impact
+  import Blitz.TestSupport.AcquisitionFixture
+
+  @moduletag timeout: 180_000
+  @quiet [announce?: false, emit_output?: false]
 
   test "missing acquisition configuration and conflicting scopes are rejected" do
     fixture(fn _root, config ->
@@ -194,16 +215,7 @@ defmodule Blitz.AcquisitionIntegrationTest do
   end
 
   test "known empty dependencies never fabricate an acquisition occurrence" do
-    fixture(fn root, config ->
-      File.write!(Path.join(root, "mix.exs"), project_source("[]"))
-
-      File.write!(Path.join(root, "test/actual_test.exs"), """
-      defmodule ActualTest do
-        use ExUnit.Case
-        test "actual validation", do: assert(1 + 1 == 2)
-      end
-      """)
-
+    fixture([], fn root, config ->
       config = Keyword.update!(config, :tasks, &Keyword.delete(&1, :deps_get))
 
       assert %{selected: 1, skipped: 0, total: 1} =
@@ -211,86 +223,5 @@ defmodule Blitz.AcquisitionIntegrationTest do
 
       refute File.exists?(Path.join(root, "deps"))
     end)
-  end
-
-  defp tasks(summary), do: Enum.map(summary.executed_results, & &1.task)
-
-  defp fixture(fun) do
-    base = Path.join(System.tmp_dir!(), "blitz acquisition #{System.unique_integer([:positive])}")
-    root = Path.join(base, "consumer")
-    remote = Path.join(base, "remote")
-    File.mkdir_p!(Path.join(root, "test"))
-    File.mkdir_p!(Path.join(remote, "lib"))
-
-    try do
-      File.write!(Path.join(remote, "mix.exs"), """
-      defmodule LocalDependency.MixProject do
-        use Mix.Project
-        def project, do: [app: :local_dependency, version: "0.1.0", deps: []]
-      end
-      """)
-
-      File.write!(
-        Path.join(remote, "lib/local_dependency.ex"),
-        "defmodule LocalDependency do\n  def value, do: 42\nend\n"
-      )
-
-      git!(remote, ["init", "--quiet"])
-      git!(remote, ["add", "."])
-
-      git!(remote, [
-        "-c",
-        "user.name=Blitz Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--quiet",
-        "-m",
-        "Fixture"
-      ])
-
-      commit = git!(remote, ["rev-parse", "HEAD"]) |> String.trim()
-      deps = "[{:local_dependency, git: #{inspect(remote)}, ref: #{inspect(commit)}}]"
-      File.write!(Path.join(root, "mix.exs"), project_source(deps))
-      File.write!(Path.join(root, "test/test_helper.exs"), "ExUnit.start()\n")
-
-      File.write!(Path.join(root, "test/actual_test.exs"), """
-      defmodule ActualTest do
-        use ExUnit.Case
-        test "actual dependency", do: assert(LocalDependency.value() == 42)
-      end
-      """)
-
-      config = [
-        root: root,
-        projects: ["."],
-        tasks: [
-          deps_get: [args: ["deps.get"], preflight?: false],
-          compile: [args: ["compile", "--warnings-as-errors"], mix_env: "test"],
-          test: [args: ["test", "--seed", "0"], mix_env: "test"]
-        ]
-      ]
-
-      fun.(root, config)
-    after
-      File.rm_rf!(base)
-    end
-  end
-
-  defp project_source(deps, app \\ :acquisition_consumer) do
-    """
-    defmodule AcquisitionConsumer.MixProject do
-      use Mix.Project
-      def project, do: [app: #{inspect(app)}, version: "0.1.0", deps: #{deps}]
-    end
-    """
-  end
-
-  defp git!(root, args) do
-    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-    assert status == 0, output
-    output
   end
 end

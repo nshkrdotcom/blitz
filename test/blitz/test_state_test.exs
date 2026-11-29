@@ -1,133 +1,3 @@
-defmodule Blitz.TestSupport.StateFixture do
-  import ExUnit.Assertions
-  alias Blitz.Command
-  alias Blitz.MixWorkspace.Impact
-  alias Blitz.TestState.Store
-
-  def planned_decisions(config, task) do
-    Impact.plan(config, task).stages
-    |> Enum.flat_map(& &1.decisions)
-    |> Enum.filter(&(&1.task == task and &1.occurrence?))
-    |> Map.new(&{&1.command.id, &1.decision})
-  end
-
-  def decision(config, task, project, opts \\ []) do
-    Impact.plan(config, task, [], opts).stages
-    |> Enum.flat_map(& &1.decisions)
-    |> Enum.find(&(&1.task == task and &1.command.id == project and &1.occurrence?))
-  end
-
-  def seed!(config, tasks) do
-    decisions =
-      Enum.flat_map(tasks, fn task ->
-        Impact.plan(config, task).stages
-        |> Enum.flat_map(& &1.decisions)
-        |> Enum.filter(& &1.occurrence?)
-      end)
-
-    Store.with_lease(Store.new(config[:root]), fn store ->
-      Enum.each(decisions, fn item ->
-        assert is_binary(item.task_state_hash), inspect(item)
-
-        Store.record!(
-          store,
-          Map.merge(Impact.expected_identity(item), %{
-            status: "passed",
-            reusable: true,
-            exit_code: 0,
-            duration_ms: 0,
-            output_tail: []
-          })
-        )
-      end)
-    end)
-  end
-
-  def noop(%Command{} = command), do: %{command | command: "sh", args: ["-c", "true"]}
-
-  def flush_mapped do
-    receive do
-      {:mapped, _} -> flush_mapped()
-    after
-      0 -> :ok
-    end
-  end
-
-  def workspace(fun) do
-    root = Path.join(System.tmp_dir!(), "blitz_state_v2_#{System.unique_integer([:positive])}")
-    File.mkdir_p!(root)
-    create_project(root, ".")
-
-    config = [
-      root: root,
-      projects: ["."],
-      tasks: [
-        deps_get: [args: ["deps.get"], preflight?: false],
-        format: [args: ["format", "--check-formatted"], preflight?: false],
-        compile: [args: ["compile"], preflight?: false],
-        test: [args: ["test"], mix_env: "test", preflight?: false],
-        credo: [args: ["credo"], preflight?: false],
-        dialyzer: [args: ["dialyzer"], preflight?: false],
-        docs: [args: ["docs"], preflight?: false]
-      ]
-    ]
-
-    try do
-      fun.(root, config)
-    after
-      File.rm_rf!(root)
-    end
-  end
-
-  def put_task(config, task, value),
-    do: Keyword.update!(config, :tasks, &Keyword.put(&1, task, value))
-
-  def create_project(root, relative, deps \\ "[]") do
-    path = Path.expand(relative, root)
-    name = if relative == ".", do: "sample", else: Path.basename(relative)
-    File.mkdir_p!(Path.join(path, "lib"))
-    File.mkdir_p!(Path.join(path, "test"))
-    File.write!(Path.join(path, "mix.exs"), project_source(name, deps, "0.1.0"))
-    File.write!(Path.join(path, "mix.lock"), "%{}\n")
-
-    File.write!(
-      Path.join(path, "lib/sample.ex"),
-      "defmodule #{Macro.camelize(name)} do\n  def value, do: 1\nend\n"
-    )
-
-    File.write!(Path.join(path, "test/test_helper.exs"), "ExUnit.start()\n")
-
-    File.write!(
-      Path.join(path, "test/sample_test.exs"),
-      "defmodule #{Macro.camelize(name)}Test do\n  use ExUnit.Case\n  test \"ok\", do: assert(true)\nend\n"
-    )
-
-    File.write!(Path.join(path, "README.md"), "# #{name}\n")
-  end
-
-  def project_source(name, deps, version) do
-    """
-    defmodule #{Macro.camelize(name)}.MixProject do
-      use Mix.Project
-      def project, do: [app: :#{name}, version: "#{version}", elixir: "~> 1.18", deps: #{deps}]
-    end
-    """
-  end
-
-  def init_git(root) do
-    for args <- [
-          ["init"],
-          ["config", "user.email", "test@example.com"],
-          ["config", "user.name", "Blitz Test"],
-          ["add", "."],
-          ["commit", "-m", "fixture"]
-        ] do
-      {output, code} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-      assert code == 0, output
-    end
-  end
-end
-
 defmodule Blitz.TestStateTest do
   use ExUnit.Case, async: true
 
@@ -236,93 +106,6 @@ defmodule Blitz.TestStateTest do
       assert decision(config, :compile, ".").decision == :run
       File.write!(path, ~s({"status":"passed","output":"fake hash"))
       assert decision(config, :compile, ".").decision == :run
-    end)
-  end
-
-  test "dirty documentation preserves exact non-doc task states" do
-    workspace(fn root, config ->
-      create_project(root, "apps/demo")
-      config = Keyword.put(config, :projects, [".", "apps/*"])
-      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs])
-      File.write!(Path.join(root, "apps/demo/README.md"), "# changed\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer] do
-        assert decision(config, task, "apps/demo").decision == :skip
-      end
-
-      assert decision(config, :docs, "apps/demo").decision == :run
-      assert decision(config, :docs, ".").decision == :skip
-    end)
-  end
-
-  test "test-only edits affect owner format test and credo while compile remains exact" do
-    workspace(fn root, config ->
-      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs])
-      File.write!(Path.join(root, "test/sample_test.exs"), "# test input change\n")
-
-      for task <- [:format, :test, :credo],
-          do: assert(decision(config, task, ".").decision == :run)
-
-      for task <- [:deps_get, :compile, :dialyzer, :docs],
-          do: assert(decision(config, task, ".").decision == :skip)
-    end)
-  end
-
-  # This integration uses multiple complete plans across four real Mix projects.
-  @tag timeout: 120_000
-  test "source changes propagate through two-hop paths but acquisition ignores source-only edits" do
-    workspace(fn root, config ->
-      create_project(root, "apps/c")
-      create_project(root, "apps/b", ~s([{:c, path: "../c"}]))
-      create_project(root, "apps/a", ~s([{:b, path: "../b"}]))
-      create_project(root, "apps/unrelated")
-      config = Keyword.put(config, :projects, ["apps/*"])
-      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs])
-
-      File.write!(
-        Path.join(root, "apps/c/lib/sample.ex"),
-        "defmodule C do\n  def value, do: 2\nend\n"
-      )
-
-      for task <- [:format, :compile, :test, :credo, :dialyzer, :docs] do
-        assert planned_decisions(config, task) == %{
-                 "apps/a" => :run,
-                 "apps/b" => :run,
-                 "apps/c" => :run,
-                 "apps/unrelated" => :skip
-               }
-      end
-
-      assert planned_decisions(config, :deps_get) == %{
-               "apps/a" => :skip,
-               "apps/b" => :skip,
-               "apps/c" => :skip,
-               "apps/unrelated" => :skip
-             }
-    end)
-  end
-
-  test "upstream lock and mix declarations change dependency-sensitive and acquisition keys" do
-    workspace(fn root, config ->
-      create_project(root, "apps/leaf")
-      create_project(root, "apps/parent", ~s([{:leaf, path: "../leaf"}]))
-      config = Keyword.put(config, :projects, ["apps/*"])
-
-      before =
-        for task <- [:deps_get, :compile, :test, :credo, :docs],
-            into: %{},
-            do: {task, decision(config, task, "apps/parent").task_state_hash}
-
-      File.write!(Path.join(root, "apps/leaf/mix.lock"), "%{}\n\n")
-
-      for {task, hash} <- before do
-        assert is_binary(hash)
-        refute decision(config, task, "apps/parent").task_state_hash == hash
-      end
-
-      seed!(config, [:compile])
-      File.write!(Path.join(root, "apps/leaf/mix.exs"), project_source("leaf", "[]", "0.1.1"))
-      assert decision(config, :compile, "apps/parent").decision == :run
     end)
   end
 
@@ -776,7 +559,6 @@ defmodule Blitz.TestState4Test do
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @quiet [announce?: false, emit_output?: false]
-  @capacity Blitz.Resources.detect() |> Map.take([:cpu, :cpu_millicpus, :memory_mib])
 
   test "an opaque unkeyed environment callback cannot preserve unrelated evidence" do
     workspace(fn root, config ->
@@ -893,6 +675,13 @@ defmodule Blitz.TestState4Test do
 
   test "live warm and source-only runs reuse configuration but not stale validation" do
     workspace(fn root, config ->
+      File.write!(Path.join(root, "test/sample_test.exs"), """
+      defmodule SampleTest do
+        use ExUnit.Case, async: true
+        test "real validation", do: assert(Sample.value() == 1)
+      end
+      """)
+
       parent = self()
 
       sink = fn
@@ -903,10 +692,10 @@ defmodule Blitz.TestState4Test do
       opts = [impact_policy: [inspection_inputs: []], runner_opts: @quiet]
       run = fn -> Impact.run_many_internal!(config, [:test], opts, event_sink: sink) end
       assert [%{selected: 1}] = run.()
-      assert_receive {:observed, %{inspector_subprocesses: cold}}
+      assert_received {:observed, %{inspector_subprocesses: cold}}
       assert cold > 0
       assert [%{selected: 0, skipped: 1}] = run.()
-      assert_receive {:observed, %{inspector_subprocesses: 0}}
+      assert_received {:observed, %{inspector_subprocesses: 0}}
 
       inspection_dir = Path.join(Store.new(root).root, "inspection")
       [record] = Path.wildcard(Path.join(inspection_dir, "*.json"))
@@ -914,17 +703,21 @@ defmodule Blitz.TestState4Test do
 
       File.rm!(record)
       assert [%{selected: 0, skipped: 1}] = run.()
-      assert_receive {:observed, %{inspector_subprocesses: after_removal}}
+      assert_received {:observed, %{inspector_subprocesses: after_removal}}
       assert after_removal > 0
 
       File.write!(record, "{malformed")
       assert [%{selected: 0, skipped: 1}] = run.()
-      assert_receive {:observed, %{inspector_subprocesses: after_corruption}}
+      assert_received {:observed, %{inspector_subprocesses: after_corruption}}
       assert after_corruption > 0
 
-      File.write!(Path.join(root, "lib/sample.ex"), "defmodule Sample do\nend\n# edited\n")
+      File.write!(
+        Path.join(root, "lib/sample.ex"),
+        "defmodule Sample do\n  def value, do: 1\nend\n# edited\n"
+      )
+
       assert [%{selected: 1}] = run.()
-      assert_receive {:observed, %{inspector_subprocesses: 0}}
+      assert_received {:observed, %{inspector_subprocesses: 0}}
 
       File.write!(
         Path.join(root, "mix.exs"),
@@ -932,13 +725,22 @@ defmodule Blitz.TestState4Test do
       )
 
       assert [%{selected: 1}] = run.()
-      assert_receive {:observed, %{inspector_subprocesses: changed}}
+      assert_received {:observed, %{inspector_subprocesses: changed}}
       assert changed > 0
+
+      File.write!(
+        Path.join(root, "lib/sample.ex"),
+        "defmodule Sample do\n  def value, do: 2\nend\n"
+      )
+
+      error = assert_raise Blitz.Error, fn -> run.() end
+      assert [%{exit_code: code, failure_kind: :exit}] = error.failures
+      assert is_integer(code) and code != 0
+      assert_received {:observed, %{inspector_subprocesses: 0}}
     end)
   end
 
   @tag :scheduler_regression
-  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 768
   test "ordinary read-only same-id pipelines overlap independent projects" do
     workspace(fn root, config ->
       create_project(root, "apps/alpha")
@@ -953,10 +755,15 @@ defmodule Blitz.TestState4Test do
       Gate.with_gate(fn gate ->
         task =
           Gate.run(gate, fn ->
-            Impact.run_many!(config, [:compile, :test],
-              command_mapper: mapper,
-              command_mapper_cache_key: "gate read-only validation",
-              runner_opts: [budget: [cpu: 2]]
+            Impact.run_many_internal!(
+              config,
+              [:compile, :test],
+              [
+                command_mapper: mapper,
+                command_mapper_cache_key: "gate read-only validation",
+                runner_opts: [budget: [cpu: 2]]
+              ],
+              provider: Blitz.TestSupport.RunnerFixture.provider()
             )
           end)
 
@@ -974,6 +781,110 @@ defmodule Blitz.TestState4Test do
         Gate.release(root_test)
         assert [%{selected: 2}, %{selected: 2}] = Gate.await(task)
       end)
+    end)
+  end
+end
+
+defmodule Blitz.TestStateSelectionMatrixTest do
+  use ExUnit.Case, async: true
+
+  import Blitz.TestSupport.StateFixture
+
+  test "dirty documentation preserves exact non-doc task states" do
+    workspace(fn root, config ->
+      create_project(root, "apps/demo")
+      config = Keyword.put(config, :projects, [".", "apps/*"])
+      internal = policy_fixture(root, %{"." => [], "apps/demo" => []})
+      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs], internal)
+      File.write!(Path.join(root, "apps/demo/README.md"), "# changed\n")
+
+      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer] do
+        assert decision(config, task, "apps/demo", [], internal).decision == :skip
+      end
+
+      assert planned_decisions(config, :docs, internal) == %{"apps/demo" => :run, "." => :skip}
+    end)
+  end
+
+  test "test-only edits affect owner format test and credo while compile remains exact" do
+    workspace(fn root, config ->
+      internal = policy_fixture(root, %{"." => []})
+      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs], internal)
+      File.write!(Path.join(root, "test/sample_test.exs"), "# test input change\n")
+
+      for task <- [:format, :test, :credo],
+          do: assert(decision(config, task, ".", [], internal).decision == :run)
+
+      for task <- [:deps_get, :compile, :dialyzer, :docs],
+          do: assert(decision(config, task, ".", [], internal).decision == :skip)
+    end)
+  end
+
+  # The full task matrix uses real files/store/decisions and a declared graph.
+  test "source changes propagate through two-hop paths but acquisition ignores source-only edits" do
+    workspace(fn root, config ->
+      create_project(root, "apps/c")
+      create_project(root, "apps/b", ~s([{:c, path: "../c"}]))
+      create_project(root, "apps/a", ~s([{:b, path: "../b"}]))
+      create_project(root, "apps/unrelated")
+      config = Keyword.put(config, :projects, ["apps/*"])
+
+      internal =
+        policy_fixture(root, %{
+          "apps/a" => ["apps/b"],
+          "apps/b" => ["apps/c"],
+          "apps/c" => [],
+          "apps/unrelated" => []
+        })
+
+      seed!(config, [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs], internal)
+
+      File.write!(
+        Path.join(root, "apps/c/lib/sample.ex"),
+        "defmodule C do\n  def value, do: 2\nend\n"
+      )
+
+      for task <- [:format, :compile, :test, :credo, :dialyzer, :docs] do
+        assert planned_decisions(config, task, internal) == %{
+                 "apps/a" => :run,
+                 "apps/b" => :run,
+                 "apps/c" => :run,
+                 "apps/unrelated" => :skip
+               }
+      end
+
+      assert planned_decisions(config, :deps_get, internal) == %{
+               "apps/a" => :skip,
+               "apps/b" => :skip,
+               "apps/c" => :skip,
+               "apps/unrelated" => :skip
+             }
+    end)
+  end
+
+  test "upstream lock and mix declarations change dependency-sensitive and acquisition keys" do
+    workspace(fn root, config ->
+      create_project(root, "apps/leaf")
+      create_project(root, "apps/parent", ~s([{:leaf, path: "../leaf"}]))
+      config = Keyword.put(config, :projects, ["apps/*"])
+
+      internal = policy_fixture(root, %{"apps/parent" => ["apps/leaf"], "apps/leaf" => []})
+
+      before =
+        for task <- [:deps_get, :compile, :test, :credo, :docs],
+            into: %{},
+            do: {task, decision(config, task, "apps/parent", [], internal).task_state_hash}
+
+      File.write!(Path.join(root, "apps/leaf/mix.lock"), "%{}\n\n")
+
+      for {task, hash} <- before do
+        assert is_binary(hash)
+        refute decision(config, task, "apps/parent", [], internal).task_state_hash == hash
+      end
+
+      seed!(config, [:compile], internal)
+      File.write!(Path.join(root, "apps/leaf/mix.exs"), project_source("leaf", "[]", "0.1.1"))
+      assert decision(config, :compile, "apps/parent", [], internal).decision == :run
     end)
   end
 end

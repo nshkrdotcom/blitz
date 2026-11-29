@@ -5,9 +5,7 @@ defmodule Blitz.TestState.StoreV2Test do
   alias Blitz.TestState.{Hash, Json, Store}
 
   setup do
-    root = Path.join(System.tmp_dir!(), "blitz-store-v2-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(root)
-    on_exit(fn -> File.rm_rf!(root) end)
+    root = Blitz.TestSupport.Fixture.temporary!("store-v2")
     {:ok, root: root, store: Store.new(root)}
   end
 

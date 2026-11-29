@@ -40,14 +40,26 @@ defmodule Blitz.MixWorkspace.Impact do
 
   @doc "Plan one task without executing commands, acquiring a lease or writing state."
   @spec plan(MixWorkspace.workspace_config(), atom(), [String.t()], keyword()) :: map()
-  def plan(config, task, args \\ [], opts \\ []) do
+  def plan(config, task, args \\ [], opts \\ []),
+    do: plan_internal!(config, task, args, opts, [])
+
+  @doc false
+  @spec plan_internal!(
+          MixWorkspace.workspace_config(),
+          atom(),
+          [String.t()],
+          keyword(),
+          keyword()
+        ) ::
+          map()
+  def plan_internal!(config, task, args, opts, internal_opts) do
     opts = ImpactPolicy.options!(opts)
     workspace = MixWorkspace.load!(config)
     specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
     store = Store.new(workspace.root, opts)
 
     plan =
-      with_context(workspace, store, opts, fn context ->
+      with_context(workspace, store, opts, internal_opts, fn context ->
         [plan] = specs |> build_plans(context) |> defer_after_writers()
         plan
       end)
@@ -103,10 +115,6 @@ defmodule Blitz.MixWorkspace.Impact do
       {:error, error, _grouped, _outcomes} -> raise error
     end
   end
-
-  @spec with_context(map(), Store.t(), keyword(), (map() -> result)) :: result when result: term()
-  defp with_context(workspace, store, opts, fun),
-    do: with_context(workspace, store, opts, [], fun)
 
   defp with_context(workspace, store, opts, internal_opts, fun) do
     started = System.monotonic_time(:millisecond)
@@ -1094,6 +1102,7 @@ defmodule Blitz.MixWorkspace.Impact do
           workspace_invalidators: invalidator_paths(context.workspace, first.opts)
         ]
 
+        opts = Keyword.merge(opts, advisory_inspection_opts(context))
         states = ProjectState.snapshot_all(context.workspace, opts)
 
         Enum.each(missing, fn entry ->
@@ -1132,10 +1141,18 @@ defmodule Blitz.MixWorkspace.Impact do
         inspection_command: original
       ]
       |> Keyword.merge(extra_opts)
+      |> Keyword.merge(advisory_inspection_opts(context))
 
     state = ProjectState.snapshot(context.workspace, entry.command, opts)
     add_aggregate_docs(state, entry, context, opts)
   end
+
+  # An internal advisory caller may supply the same observation boundary as
+  # ProjectState.snapshot/3. Live evidence can only use the real inspector.
+  defp advisory_inspection_opts(%{store: %{lease: nil}, internal_opts: opts}),
+    do: Keyword.take(opts, [:inspector])
+
+  defp advisory_inspection_opts(_context), do: []
 
   defp inspection_command(entry) do
     original =

@@ -30,8 +30,7 @@ defmodule Blitz.OutputBufferTest do
 
   test "output metrics count raw chunks, bytes and final lines without changing IO" do
     table = :ets.new(:output_metrics, [:set, :public])
-    path = Path.join(System.tmp_dir!(), "blitz-metrics-#{System.unique_integer([:positive])}.log")
-    on_exit(fn -> File.rm(path) end)
+    path = Path.join(Blitz.TestSupport.Fixture.temporary!("metrics"), "output.log")
     first = "one\r\ntwo\n"
     second = ["\e[31m", "partial\e[0m"]
     raw = first <> IO.iodata_to_binary(second)
@@ -82,8 +81,7 @@ defmodule Blitz.OutputBufferTest do
   end
 
   test "CRLF, final partial, ANSI and invalid UTF-8 preserve raw log bytes" do
-    path = Path.join(System.tmp_dir!(), "blitz-raw-#{System.unique_integer([:positive])}.log")
-    on_exit(fn -> File.rm(path) end)
+    path = Path.join(Blitz.TestSupport.Fixture.temporary!("raw"), "output.log")
     raw = "first\r\n\e[31mred\e[0m\n" <> <<255, 0>> <> "\nlast"
     state = OutputBuffer.new("bytes", emit_output?: false, output_path: path)
     state = state |> OutputBuffer.emit(raw) |> OutputBuffer.flush()

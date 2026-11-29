@@ -1,14 +1,13 @@
 defmodule Blitz.ResourceRunnerTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
   alias Blitz.{Error, Resources}
   alias Blitz.TestSupport.CommandGate, as: Gate
+  alias Blitz.TestSupport.RunnerFixture
 
-  @capacity Resources.detect() |> Map.take([:cpu, :cpu_millicpus, :memory_mib])
   @group_tools Blitz.Runner.group_tools_available?()
 
-  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "one memory budget controls overlapping stages" do
     Gate.with_gate(fn gate ->
       commands =
@@ -17,7 +16,9 @@ defmodule Blitz.ResourceRunnerTest do
 
       task =
         Gate.run(gate, fn ->
-          Blitz.run(Enum.map(commands, &%{commands: [&1]}), budget: [cpu: 2, memory_mib: 256])
+          RunnerFixture.run(Enum.map(commands, &%{commands: [&1]}),
+            budget: [cpu: 2, memory_mib: 256]
+          )
         end)
 
       %{"a" => token} = Gate.starts(gate, ["a"])
@@ -29,7 +30,6 @@ defmodule Blitz.ResourceRunnerTest do
     end)
   end
 
-  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "CPU-weighted admission and priority share one budget" do
     Gate.with_gate(fn gate ->
       small = Gate.command("small", "small")
@@ -39,7 +39,11 @@ defmodule Blitz.ResourceRunnerTest do
         | resources: %{cpu: 2, memory_mib: 128, priority: 10}
       }
 
-      task = Gate.run(gate, fn -> Blitz.run([%{commands: [small, heavy]}], budget: [cpu: 2]) end)
+      task =
+        Gate.run(gate, fn ->
+          RunnerFixture.run([%{commands: [small, heavy]}], budget: [cpu: 2])
+        end)
+
       %{"heavy" => token} = Gate.starts(gate, ["heavy"])
       Gate.release(token)
       Gate.completion(gate, "heavy")
@@ -59,14 +63,13 @@ defmodule Blitz.ResourceRunnerTest do
       )
 
     assert {:ok, [[%{id: "wide", exit_code: 0, output_tail: ["ok"]}]]} =
-             Blitz.run([%{commands: [command]}],
+             RunnerFixture.run([%{commands: [command]}],
                budget: [cpu: 1, memory_mib: 256],
                announce?: false,
                emit_output?: false
              )
   end
 
-  @tag skip: is_nil(@capacity.memory_mib)
   test "declared memory demand exceeding the budget reports an admission error" do
     command =
       Blitz.command(
@@ -77,7 +80,7 @@ defmodule Blitz.ResourceRunnerTest do
       )
 
     assert {:error, %Error{}, [[result]]} =
-             Blitz.run([%{commands: [command]}],
+             RunnerFixture.run([%{commands: [command]}],
                budget: [cpu: 1, memory_mib: 256],
                announce?: false,
                emit_output?: false
@@ -96,7 +99,7 @@ defmodule Blitz.ResourceRunnerTest do
 
       assert {:error, %Error{},
               [[%{id: "a", exit_code: 3}, %{id: "b", exit_code: 0}], [%{id: "b", exit_code: 0}]]} =
-               Blitz.run(stages, budget: [cpu: 1])
+               RunnerFixture.run(stages, budget: [cpu: 1])
     end)
   end
 
@@ -108,7 +111,7 @@ defmodule Blitz.ResourceRunnerTest do
       ]
 
       assert {:error, %Error{}, [[%{id: "a", exit_code: 2}], []]} =
-               Blitz.run(stages, budget: [cpu: 1], fail_fast?: true)
+               RunnerFixture.run(stages, budget: [cpu: 1], fail_fast?: true)
     end)
   end
 
@@ -154,40 +157,73 @@ defmodule Blitz.ResourceRunnerTest do
   end
 
   @tag skip: not @group_tools
-  test "deadline terminates a command group including descendants and retains streamed output" do
-    pid_file =
-      Path.join(System.tmp_dir!(), "blitz_grandchild_#{System.unique_integer([:positive])}.pid")
+  test "a real process deadline returns only after its guardian has cleaned up" do
+    owner = self()
+    command = Blitz.command(id: "deadline", command: "sh", args: ["-c", "sleep 30"])
 
-    on_exit(fn ->
-      case File.read(pid_file) do
-        {:ok, pid} -> _ = System.cmd("kill", ["-KILL", String.trim(pid)], stderr_to_stdout: true)
-        _ -> :ok
-      end
+    assert %{failure_kind: :timeout, exit_code: nil} =
+             Blitz.ProcessExecution.run(command, timeout: 100, lifecycle_sink: owner)
 
-      File.rm(pid_file)
-    end)
+    assert_received {:blitz_process, :started, %{worker: ^owner, guard: guard}}
+    assert_received {:blitz_process, :cleaned, %{worker: ^owner}}
+    refute Process.alive?(guard)
+  end
+
+  @tag skip: not @group_tools
+  test "canceling a ready process group kills descendants and preserves streamed output" do
+    root = Blitz.TestSupport.Fixture.temporary!("descendant")
+    pid_file = Path.join(root, "child.pid")
+    output_path = Path.join(root, "output.log")
+    owner = self()
 
     command =
       Blitz.command(
         id: "blocked",
         command: "sh",
-        args: ["-c", "sleep 30 & echo $! > #{pid_file}; printf 'started\\n'; wait"]
+        args: [
+          "-c",
+          "sleep 30 & printf '%s\\n' \"$!\" > \"$1\"; printf 'started\\n'; wait",
+          "fixture",
+          pid_file,
+          "started"
+        ],
+        output_path: output_path
       )
 
-    assert {:error, %Error{}, [[result]]} =
-             Blitz.run([%{commands: [command]}],
-               timeout: 500,
-               announce?: false,
-               emit_output?: false
-             )
+    Gate.with_gate(fn {relay, _device} = gate ->
+      {worker, monitor} =
+        spawn_monitor(fn ->
+          Process.group_leader(self(), relay)
 
-    assert result.failure_kind == :timeout
-    assert result.exit_code == nil
-    assert result.output_tail == ["started"]
+          Blitz.ProcessExecution.run(command,
+            announce?: true,
+            emit_output?: true,
+            lifecycle_sink: owner
+          )
+        end)
 
-    grandchild_pid = pid_file |> File.read!() |> String.trim()
-    assert grandchild_pid =~ ~r/^\d+$/
-    {_out, status} = System.cmd("kill", ["-0", grandchild_pid], stderr_to_stdout: true)
-    assert status != 0
+      try do
+        {"started", token} = Gate.start(gate, ["started"])
+        assert_receive {:blitz_process, :started, %{worker: ^worker, guard: guard}}, 30_000
+        guard_monitor = Process.monitor(guard)
+        grandchild_pid = pid_file |> File.read!() |> String.trim()
+        assert grandchild_pid =~ ~r/^\d+$/
+        Gate.release(token)
+        Process.exit(worker, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 30_000
+        assert_receive {:blitz_process, :cleaned, %{worker: ^worker, reason: :owner_down}}, 30_000
+        assert_receive {:DOWN, ^guard_monitor, :process, ^guard, :normal}, 30_000
+        assert Gate.output(gate) =~ "blocked | started\n"
+        assert File.read!(output_path) == "started\n"
+
+        {status, code} =
+          System.cmd("ps", ["-o", "stat=", "-p", grandchild_pid], stderr_to_stdout: true)
+
+        # A dead child can briefly remain as an unreaped zombie; it cannot run.
+        assert code != 0 or String.starts_with?(String.trim(status), "Z")
+      after
+        if Process.alive?(worker), do: Process.exit(worker, :kill)
+      end
+    end)
   end
 end
