@@ -34,12 +34,17 @@ log_root=$(cd "$log_root" && pwd)
 exec 8>"$log_root/lock"
 flock -n 8 || { echo "Qualification is already running under $log_root." >&2; exit 1; }
 exec 3>&2
+live_log="$log_root/live.log"
+touch "$live_log"
+printf 'Live output: tail -n 40 -F %q\n' "$live_log"
+printf '\n=== Qualification started %s ===\n' "$(date -u +%FT%TZ)" >>"$live_log"
 step=preflight
 log="$log_root/preflight.log"
 on_exit() {
   local status=$?
   if ((status)); then
-    printf '\nQUALIFICATION FAILED (exit %s)\nGate: %s\nLog: %s\n' "$status" "$step" "$log" >&3
+    printf '\nQUALIFICATION FAILED (exit %s)\nGate: %s\nLog: %s\n' "$status" "$step" "$log" |
+      tee -a "$live_log" >&3
     if [[ -s $log ]]; then tail -20 "$log" >&3; fi
   fi
 }
@@ -55,7 +60,7 @@ preflight() {
     { echo 'Commit or move local changes before running qualification.'; return 1; }
   git cat-file -e "$baseline^{commit}" || return
 }
-preflight >"$log" 2>&1
+preflight 2>&1 | tee "$log" >>"$live_log"
 
 # Install the workflow's process and Git capabilities in disposable images.
 image27="blitz-qualify:otp27"
@@ -70,8 +75,8 @@ DOCKERFILE
 
 step=toolchain-images
 log="$log_root/toolchain-images.log"
-build_image "$image27" elixir:1.18.4-otp-27-slim >"$log" 2>&1
-build_image "$image28" elixir:1.19.5-otp-28-slim >>"$log" 2>&1
+build_image "$image27" elixir:1.18.4-otp-27-slim 2>&1 | tee "$log" >>"$live_log"
+build_image "$image28" elixir:1.19.5-otp-28-slim 2>&1 | tee -a "$log" >>"$live_log"
 id27=$(docker image inspect --format '{{.Id}}' "$image27")
 id28=$(docker image inspect --format '{{.Id}}' "$image28")
 revision=$(git rev-parse HEAD)
@@ -97,7 +102,7 @@ elif [[ -f $latest ]]; then
   run_dir="$log_root/$name"
 fi
 mkdir -p "$run_dir"
-printf 'Qualification logs: %s\n' "$run_dir"
+printf 'Qualification logs: %s\n' "$run_dir" | tee -a "$live_log"
 printf '%s\n' "$revision" > "$run_dir/revision"
 mkdir -p "$run_dir/logs" "$run_dir/results" "$run_dir/home27" "$run_dir/home28"
 
@@ -107,7 +112,7 @@ gate() {
   log="$run_dir/logs/$step.log"
   local pass="$log.passed"
   if [[ -f $pass && -s $log ]] && sha256sum --check --status "$pass"; then
-    printf 'PASS (checkpoint) %s\n' "$step"
+    printf 'PASS (checkpoint) %s\n' "$step" | tee -a "$live_log"
     return
   fi
 
@@ -115,15 +120,15 @@ gate() {
   if [[ -f $log ]]; then
     mv -- "$log" "$log.$(date -u +%Y%m%dT%H%M%S%N)"
   fi
-  printf 'RUN %s\n' "$step"
+  printf 'RUN %s\n' "$step" | tee -a "$live_log"
   {
     printf '%q ' "$@"
     printf '\n'
     "$@"
-  } >"$log" 2>&1
+  } 2>&1 | tee "$log" >>"$live_log"
   sha256sum "$log" >"$pass.tmp"
   mv -- "$pass.tmp" "$pass"
-  printf 'PASS %s\n' "$step"
+  printf 'PASS %s\n' "$step" | tee -a "$live_log"
 }
 
 checkout() {
@@ -156,7 +161,7 @@ container() {
 
 step=verify-checkouts
 log="$run_dir/logs/$step.log"
-{ checkout otp27 "$revision" && checkout otp28 "$revision" && checkout baseline "$baseline"; } >"$log" 2>&1
+{ checkout otp27 "$revision" && checkout otp28 "$revision" && checkout baseline "$baseline"; } 2>&1 | tee "$log" >>"$live_log"
 
 for pair in 27 28; do
   gate "provision-otp$pair" container "$pair" "otp$pair" bash -ec '
@@ -249,5 +254,5 @@ step=benchmark-acceptance
 log="$run_dir/logs/$step.log"
 container 28 otp28 bash -ec '
   mix run bench/compare.exs -- --release-gate /qualification/results/*.ndjson
-' >"$log" 2>&1
-printf 'PASS benchmark acceptance\nQualification evidence: %s\n' "$run_dir"
+' 2>&1 | tee "$log" >>"$live_log"
+printf 'PASS benchmark acceptance\nQualification evidence: %s\n' "$run_dir" | tee -a "$live_log"

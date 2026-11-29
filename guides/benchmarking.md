@@ -21,9 +21,16 @@ release gates, tagged and targeted regressions, both fixed ExUnit seeds, the
 controlled and release-default benchmarks, constrained cgroup runs, and the
 synthetic policy matrix. It builds Hex archives locally.
 
-Logs, command statuses, NDJSON and raw benchmark output go under
-`.blitz/qualification/`. A failure prints its gate, exit status, log path and
-log tail. Paste that report back for diagnosis. Run the same command again to
+The command prints one live log to follow from startup through benchmark
+acceptance. With the default output directory, open a second terminal and run:
+
+```sh
+tail -n 40 -F .blitz/qualification/live.log
+```
+
+Individual gate logs, command statuses, NDJSON and raw benchmark output remain
+under `.blitz/qualification/` for diagnosis and checkpoint verification. A
+failure prints its gate, exit status, log path and log tail. Paste that report back for diagnosis. Run the same command again to
 reuse passed gates with intact logs and benchmark records for the same commit,
 images, host boot, and repeat count. A corrective commit starts a new run.
 `--fresh` starts a new run for the same inputs and subsequent invocations resume
