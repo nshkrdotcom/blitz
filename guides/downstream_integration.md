@@ -117,10 +117,10 @@ Acquisition has its own actual lock/deps/env/target/`--only` scope and verifies
 applicable materialization. A successful prod-only fetch cannot certify test
 dependencies. `preflight?: false` assigns bootstrap to the consumer.
 
-Store leases coordinate evidence only; independent runs have independent resource
+Store ownership coordinates evidence only; independent runs have independent resource
 budgets. Use separate explicit store directories for independent concurrent runs.
-Do not remove `.lease` until verifying no process uses that store. V1 state stays
-untouched for rollback, and explicit roots now contain a `v2` child directory.
+Do not remove `.owner` until verifying no process uses that store. V1 and v2 state stay
+untouched for rollback, and explicit roots now contain a `v3` child directory.
 
 Conventional configuration inputs are the default for every root. For
 configuration that reads other files, declare the additional inputs, for example

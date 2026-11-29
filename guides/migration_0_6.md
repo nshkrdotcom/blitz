@@ -6,16 +6,16 @@ single scheduler remain. There is no legacy skip adapter.
 
 | Previous behavior | 0.6.0 contract |
 | --- | --- |
-| `.blitz/test_state_v1` | Cold `.blitz/test_state_v2`; v1 is untouched and never read |
-| Explicit store directory used directly | Always `<store_dir>/v2` |
-| Root-clean pipeline shortcut, baseline and manifest coverage | Only current validated exact-state index coverage |
+| `.blitz/test_state_v1` or `test_state_v2` | Cold `.blitz/test_state_v3`; old stores untouched and never read |
+| Explicit store directory used directly | Always `<store_dir>/v3` |
+| Root-clean pipeline shortcut, baseline and manifest coverage | Only current validated current-record coverage |
 | `fast_skipped?`, baseline decision fields, collapsed warm summary | One summary per supplied spec; explicit exact/unknown/prerequisite reasons |
-| Compact NDJSON history scan and audit deletion | Direct structural JSON indexes; latest eight per scope by persistent sequence; old audit history preserved |
+| Historical indexes, NDJSON, retention and prune | One current JSON record per workspace/project/task/command variant; no migration |
 | Planning-time hash publication | Ready-boundary inputs, pending revocation, post-execution verification |
 | Lockfile self-invalidation option | Acquisition always includes actual lock identity; removed policy key raises |
 | Implicit operator source overlay paths | Explicit `impact_policy.workspace_invalidators`; root `mix.exs` remains generic |
 | Callback name/arity considered identity | Nonempty `cache_key` for task env callback/MFA, `command_mapper_cache_key` for mapper |
-| Custom/alias tasks assumed by friendly name | Explicit stable-validation contract or no reuse; full custom input surface |
+| Custom/alias tasks assumed by friendly name | Explicit `read_only?: true` and stable key, or no reuse; full custom input surface |
 | Writing formatter reusable | Never reusable; check-only format with safe supported args remains eligible |
 | Passed evidence used as artifact assumption | Dependency materialization checked; generated files may be declared with `required_outputs` or provisioned explicitly |
 | Automatic Mix-to-Elixir ANSI rewrite | Exact requested executable/argv; opt into supported color explicitly |
@@ -51,9 +51,9 @@ configuration reads with `impact_policy: [extra_config_inputs: %{"apps/api" =>
 ["VERSION"]}]` (or use a canonical absolute external root as the key). Omit the
 option for conventional projects. All projects use this same contract. Do not
 read undeclared source or depend on `System.argv()` in `project/0`; use explicit
-Mix environment/target or environment inputs, and declare file reads. The child
-is reused across compatible requests, so configuration must be request-local.
-Existing v2 passes and observations remain historical; changed semantic keys
+Mix environment/target or environment inputs, and declare file reads. Each needed uncached context uses a fresh subprocess. Guarded metadata can be
+reused across compatible requests.
+Existing v1 and v2 passes and observations remain untouched; changed semantic keys
 require fresh exact evidence. Ordinary execution and Impact now resolve real
 prerequisites in the common scheduler. No placeholder preflight counts; real
 acquisition results are attached to the dependent task's summary. A cold
@@ -62,7 +62,7 @@ materialization or passing evidence.
 
 ## Upgrade sequence
 
-1. Keep old v1 files for rollback, change the dependency to 0.6.0, and update
+1. Keep old v1/v2 files for rollback, change the dependency to 0.6.0, and update
    code using removed plan/summary fields. Review task resource estimates and
    actual alias/custom task semantics. Do not lower truthful estimates merely
    to bypass physical admission limits.
@@ -81,8 +81,8 @@ materialization or passing evidence.
    and CLI passthrough. Impact child arguments now must follow `--`; prefix typos
    fail immediately. Plain workspace preserves its child-token ordering.
 6. Use a separate store root for independent concurrent runs. Investigate a stale
-   lease owner and verify no process uses the store before manually deleting only
-   its `.lease` directory. Never automatically steal a lock.
+   owner marker and verify no process uses the store before manually deleting only
+   its `.owner` directory. Never automatically steal a lock.
 
 All new runner options are strict. `memory_wait_timeout` is a nonnegative number
 of milliseconds, default 15,000; diagnostics is `:off`, `:summary` or `:trace`;

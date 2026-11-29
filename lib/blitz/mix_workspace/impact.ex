@@ -2,36 +2,37 @@ defmodule Blitz.MixWorkspace.Impact do
   @moduledoc """
   Current-input validation evidence for isolated Mix workspace pipelines.
 
-  `plan/4` is advisory. Live runs hold an exclusive local v2 store lease and
+  `plan/4` is advisory. Live runs hold an exclusive local v3 store ownership and
   resolve every task at its ready boundary in the common scheduler. A skip
   requires complete current inputs, materialized dependencies and the latest
   passed exact record. Passing evidence is published only after verification.
   This is not a build, PLT or documentation artifact cache.
 
   Outer options are `:dry_run`, `:force`, `:only_projects`, `:changed_files`,
-  `:base`, `:head`, `:store_dir`, `:retention`, `:impact_policy`,
+  `:base`, `:head`, `:store_dir`, `:impact_policy`,
   `:command_mapper`, `:command_mapper_cache_key`, `:runner_opts`, and `:explain`.
   Individual task specifications may override only force, selected projects,
   mapper and mapper key. Runner options use `Blitz.run/2` validation and default
   fail-fast to true. An explicit runner diagnostics choice overrides explain's
   default trace setting. Dry runs consult existing observations without starting an inspector, creating
-  evidence, acquiring a write lease or executing planned commands.
+  evidence, acquiring a write ownership or executing planned commands.
 
   Each specification returns its own summary with actual executed/skipped/total
-  counts. `executed_results` holds persisted result maps, including non-reusable
+  counts. `executed_results` holds in-memory result maps, including non-reusable
   successful executions. A conditional preflight that is not needed has no
   occurrence in those counts. Failures persist actual outcomes and raise
-  `Blitz.Error`. V1 evidence, root-clean shortcuts and baseline fallback are not
+  `Blitz.Error`. V1/v2 evidence, root-clean shortcuts and baseline fallback are not
   read. Opaque callback keys are consumer contracts, not automatic proofs.
   """
 
-  alias Blitz.{LocalLock, MixWorkspace, Resources, Result, Runner}
+  alias Blitz.{LocalLock, MixWorkspace, Resources, Result, Scheduler}
 
   alias Blitz.MixWorkspace.{
     Acquisition,
     DependencyState,
     ImpactPolicy,
-    InspectorSession,
+    Environment,
+    MixInspector,
     ProjectState
   }
 
@@ -46,7 +47,7 @@ defmodule Blitz.MixWorkspace.Impact do
           optional(:deferred) => non_neg_integer()
         }
 
-  @doc "Plan one task without executing commands, acquiring a lease or writing state."
+  @doc "Plan one task without executing commands, acquiring ownership or writing state."
   @spec plan(MixWorkspace.workspace_config(), atom(), [String.t()], keyword()) :: map()
   def plan(config, task, args \\ [], opts \\ []),
     do: plan_internal!(config, task, args, opts, [])
@@ -99,7 +100,7 @@ defmodule Blitz.MixWorkspace.Impact do
         specs |> build_plans(context) |> defer_after_writers() |> Enum.map(&dry_summary/1)
       end)
     else
-      Store.with_lease(store, fn leased ->
+      Store.with_owner(store, fn leased ->
         with_context(workspace, leased, opts, internal_opts, &execute_plans(specs, &1))
       end)
     end
@@ -123,16 +124,485 @@ defmodule Blitz.MixWorkspace.Impact do
       {:planning_ms, System.monotonic_time(:millisecond) - planning_started}
     )
 
-    {stages, entries} = execution_inputs(plans)
-    context = %{context | entries: entries}
+    {_stages, entries} = execution_inputs(plans)
     runner_opts = runner_opts(context.opts)
 
-    case Runner.run_with_adapter(stages, runner_opts, __MODULE__, context, context.internal_opts) do
-      {:ok, _grouped, outcomes} ->
-        if context.ordinary?, do: :ok, else: live_summaries(plans, outcomes, runner_opts)
+    scheduler =
+      Scheduler.start(self(), runner_opts, context.internal_opts |> Keyword.drop([:inspector]))
 
-      {:error, error, _grouped, _outcomes} ->
-        raise error
+    try do
+      outcomes = coordinate(entries, scheduler, context, runner_opts)
+      if context.ordinary?, do: :ok, else: live_summaries(plans, outcomes, runner_opts)
+    after
+      Scheduler.close(scheduler)
+    end
+  end
+
+  # The invocation owner is the only semantic state machine and publisher.
+  # A local job may ask for a fresh inspection by returning a descriptor;
+  # it has released its reservation before that child is submitted.
+  defp coordinate(entries, scheduler, context, opts) do
+    {items, _previous} =
+      entries
+      |> Enum.sort()
+      |> Enum.map_reduce(%{}, fn {index, entry}, previous ->
+        item = %{
+          index: index,
+          entry: entry,
+          predecessor: previous[entry.project],
+          phase: :waiting,
+          scope: %{reads: :all, writes: :all},
+          prerequisites: [],
+          prerequisite_done?: false
+        }
+
+        {{index, item}, Map.put(previous, entry.project, index)}
+      end)
+
+    state = %{
+      items: Map.new(items),
+      jobs: %{},
+      inspections: %{},
+      outcomes: %{},
+      results: [],
+      failed?: false,
+      fail_fast?: Keyword.get(opts, :fail_fast?, true),
+      scheduler: scheduler,
+      context: context
+    }
+
+    state = ready_loop(state)
+
+    if Enum.any?(state.results, &Result.failed?/1),
+      do: raise(Blitz.Error.new(Enum.reverse(state.results)))
+
+    state.outcomes
+  end
+
+  defp ready_loop(state) do
+    previous_items = state.items
+    state = advance_ready(state)
+
+    if map_size(state.jobs) == 0 do
+      cond do
+        Enum.all?(state.items, fn {_, item} -> item.phase in [:done, :blocked] end) -> state
+        state.items != previous_items -> ready_loop(state)
+        true -> raise("workspace readiness stalled")
+      end
+    else
+      receive do
+        {:started, pid, _ref} when pid == state.scheduler.pid ->
+          ready_loop(state)
+
+        {:completed, pid, ref, outcome} when pid == state.scheduler.pid ->
+          {job, jobs} = Map.pop!(state.jobs, ref)
+          state = settle(%{state | jobs: jobs}, job, outcome)
+          Scheduler.acknowledge(state.scheduler, ref)
+          ready_loop(state)
+
+        {:DOWN, monitor, :process, pid, reason} = message
+        when monitor == state.scheduler.monitor and pid == state.scheduler.pid ->
+          send(self(), message)
+          exit({:scheduler_crash, reason})
+      end
+    end
+  end
+
+  defp advance_ready(state) do
+    state.items
+    |> Map.keys()
+    |> Enum.sort()
+    |> Enum.reduce(state, fn index, acc ->
+      item = acc.items[index]
+
+      cond do
+        item.phase in [:done, :blocked] ->
+          acc
+
+        acc.failed? and acc.fail_fast? and
+            item.phase in [:waiting, :prepared, :awaiting_inspection] ->
+          put_item(acc, %{item | phase: :blocked})
+
+        item.phase == :waiting and predecessor_failed?(acc, item) ->
+          put_item(acc, %{item | phase: :blocked})
+
+        item.phase == :waiting and predecessor_done?(acc, item) and preparation_ready?(acc, item) ->
+          if item[:resolved?] do
+            enqueue_local(acc, item, :prepare, fn ->
+              prepare_task(item.entry, item, acc.context)
+            end)
+          else
+            enqueue_local(acc, item, :resolve, fn -> refresh_command(item.entry, acc.context) end)
+          end
+
+        item.phase == :prepared and command_ready?(acc, item) ->
+          launch_prepared(acc, item)
+
+        true ->
+          acc
+      end
+    end)
+  end
+
+  defp predecessor_done?(_state, %{predecessor: nil}), do: true
+
+  defp predecessor_done?(state, item),
+    do:
+      state.items[item.predecessor].phase == :done and
+        state.outcomes[item.predecessor].status in [:executed, :skipped]
+
+  defp predecessor_failed?(_state, %{predecessor: nil}), do: false
+
+  defp predecessor_failed?(state, item),
+    do:
+      state.items[item.predecessor].phase == :blocked or
+        (state.items[item.predecessor].phase == :done and
+           state.outcomes[item.predecessor].status == :failed)
+
+  defp preparation_ready?(state, item) do
+    opaque? = opaque_callbacks?(item.entry, state.context.workspace)
+
+    Enum.all?(state.items, fn {index, other} ->
+      index == item.index or other.phase in [:done, :blocked, :waiting] or
+        (not opaque? and other.phase not in [:command, :verify] and
+           other[:resume_phase] != :verify) or
+        (not opaque? and not intersects?(other.scope.writes, item.scope.reads))
+    end) and
+      (not opaque? or
+         Enum.all?(state.items, fn {index, other} ->
+           index >= item.index or other.phase in [:done, :blocked]
+         end))
+  end
+
+  defp command_ready?(state, item) do
+    Enum.all?(state.items, fn {index, other} ->
+      cond do
+        index == item.index or other.phase in [:done, :blocked] ->
+          true
+
+        other.phase == :waiting and not predecessor_done?(state, other) ->
+          true
+
+        other.phase == :waiting and index > item.index ->
+          true
+
+        other.phase == :prepared and index > item.index ->
+          true
+
+        other.phase in [:preparing, :awaiting_inspection] and other[:resume_phase] != :verify and
+            index > item.index ->
+          not intersects?(item.scope.writes, other.scope.reads)
+
+        true ->
+          not scopes_conflict?(item.scope, other.scope)
+      end
+    end)
+  end
+
+  defp scopes_conflict?(a, b),
+    do:
+      intersects?(a.writes, b.reads) or intersects?(b.writes, a.reads) or
+        intersects?(a.writes, b.writes)
+
+  defp intersects?([], _), do: false
+  defp intersects?(_, []), do: false
+  defp intersects?(:all, _), do: true
+  defp intersects?(_, :all), do: true
+
+  defp intersects?(a, b),
+    do:
+      Enum.any?(a, fn {_, x} -> Enum.any?(b, fn {_, y} -> within?(x, y) or within?(y, x) end) end)
+
+  defp put_item(state, item), do: %{state | items: Map.put(state.items, item.index, item)}
+
+  defp enqueue_local(state, item, phase, work) do
+    ref = make_ref()
+    job = %{kind: phase, index: item.index, work: work}
+
+    :ok =
+      Scheduler.submit(state.scheduler, ref, %{
+        id: item.entry.project,
+        resources: %{cpu: 1, memory_mib: 64, priority: if(phase == :verify, do: 1, else: 0)},
+        work: fn ->
+          Process.put(:blitz_pending_inspections, [])
+
+          value =
+            try do
+              {:value, work.()}
+            catch
+              :throw, {:inspection_required, request} -> {:inspection, request}
+            end
+
+          {value, Process.get(:blitz_pending_inspections, [])}
+        end
+      })
+
+    phase = if phase in [:prepare, :resolve], do: :preparing, else: :verify
+    state = put_item(state, %{item | phase: phase} |> Map.delete(:resume_phase))
+    %{state | jobs: Map.put(state.jobs, ref, job)}
+  end
+
+  defp launch_prepared(state, item) do
+    metadata = item.metadata
+
+    if metadata.decision.decision == :skip do
+      finish_occurrence(state, item, %{status: :skipped, metadata: metadata}, nil)
+    else
+      unless state.context.ordinary?, do: revoke_before_attempt!(metadata, state.context)
+      state = invalidate_scope(state, item)
+      ref = make_ref()
+
+      command =
+        Environment.execution_command(metadata.entry.command,
+          inherited_env: state.context.inherited_env
+        )
+
+      :ok =
+        Scheduler.submit(state.scheduler, ref, %{
+          command: command,
+          stage: metadata.entry.spec_index
+        })
+
+      state = put_item(state, %{item | phase: :command})
+      %{state | jobs: Map.put(state.jobs, ref, %{kind: :command, index: item.index})}
+    end
+  end
+
+  defp invalidate_scope(state, %{scope: %{writes: []}}), do: state
+
+  defp invalidate_scope(state, item) do
+    roots =
+      if item.scope.writes == :all, do: :all, else: Enum.map(item.scope.writes, &elem(&1, 1))
+
+    Observation.invalidate([observation_cache: state.context.memo], roots)
+    # A fresh reply is invocation-local, never a second authoritative cache.
+    # Drop replies in the actual mutation scope before any subsequent reads.
+    for {{:inspection_reply, slot}, _, _, root, _before} <-
+          :ets.match_object(state.context.memo, {{:inspection_reply, :_}, :_, :_, :_, :_}),
+        roots == :all or Enum.any?(roots, &(within?(root, &1) or within?(&1, root))) do
+      :ets.delete(state.context.memo, {:inspection_reply, slot})
+    end
+
+    Enum.reduce(state.items, state, fn {index, other}, acc ->
+      if index != item.index and other.phase == :prepared and
+           scopes_conflict?(item.scope, other.scope),
+         do: put_item(acc, %{other | phase: :waiting}),
+         else: acc
+    end)
+  end
+
+  defp settle(state, %{kind: :inspection, request: request}, outcome) do
+    {waiters, inspections} = Map.pop!(state.inspections, request.slot)
+    state = %{state | inspections: inspections}
+
+    result =
+      case outcome do
+        {:ok, result} -> result
+        other -> {:unknown, {:inspection_job, other}}
+      end
+
+    Observation.invalidate([observation_cache: state.context.memo], [
+      request.root | List.wrap(request.opts[:workspace_invalidators])
+    ])
+
+    :ets.insert(
+      state.context.memo,
+      {{:inspection_reply, request.slot}, request.key, result, request.root,
+       request.opts[:inspection_before]}
+    )
+
+    Enum.reduce(waiters, state, fn job, acc ->
+      item = acc.items[job.index]
+
+      if acc.failed? and acc.fail_fast?,
+        do: put_item(acc, %{item | phase: :blocked}),
+        else: enqueue_local(acc, item, job.kind, job.work)
+    end)
+  end
+
+  defp settle(state, %{kind: :command, index: index}, {:ok, %Result{} = result}) do
+    item = state.items[index]
+    state = invalidate_scope(state, item)
+    metadata = item.metadata
+
+    if needs_verification?(result, metadata, state.context) and
+         not (state.failed? and state.fail_fast?) do
+      enqueue_local(state, item, :verify, fn -> verify_result(result, metadata, state.context) end)
+    else
+      reason =
+        if Result.failed?(result),
+          do: "command failed",
+          else: "not reusable or verification canceled"
+
+      publish_result(
+        state,
+        item,
+        {result, metadata.state, false, metadata.decision.task_state_hash, reason}
+      )
+    end
+  end
+
+  defp settle(state, %{kind: :command, index: index}, :canceled),
+    do: put_item(state, %{state.items[index] | phase: :blocked})
+
+  defp settle(state, job, {:ok, {{:inspection, request}, records}}) do
+    state = publish_inspections(state, records)
+    item = state.items[job.index]
+
+    if state.failed? and state.fail_fast? do
+      put_item(state, %{item | phase: :blocked})
+    else
+      state =
+        put_item(state, %{item | phase: :awaiting_inspection} |> Map.put(:resume_phase, job.kind))
+
+      case Map.fetch(state.inspections, request.slot) do
+        {:ok, waiters} ->
+          %{state | inspections: Map.put(state.inspections, request.slot, [job | waiters])}
+
+        :error ->
+          ref = make_ref()
+
+          :ok =
+            Scheduler.submit(state.scheduler, ref, %{
+              id: "mix-inspection",
+              resources: %{cpu: 1, memory_mib: 384},
+              work: fn -> MixInspector.execute_request(request) end
+            })
+
+          %{
+            state
+            | inspections: Map.put(state.inspections, request.slot, [job]),
+              jobs: Map.put(state.jobs, ref, %{kind: :inspection, request: request})
+          }
+      end
+    end
+  end
+
+  defp settle(state, %{kind: :resolve, index: index}, {:ok, {{:value, entry}, []}}) do
+    item = state.items[index]
+    put_item(state, item |> Map.merge(%{entry: entry, resolved?: true, phase: :waiting}))
+  end
+
+  defp settle(state, %{kind: :prepare, index: index}, {:ok, {{:value, prepared}, records}}) do
+    state = publish_inspections(state, records)
+    item = state.items[index]
+
+    metadata =
+      case prepared do
+        {:skip, metadata} -> metadata
+        {:run, _command, metadata} -> metadata
+        {:acquire, _command, metadata} -> metadata
+      end
+
+    scope =
+      conflict_scope(
+        metadata.entry,
+        metadata.state,
+        metadata.decision.classification,
+        state.context
+      )
+
+    scope = if metadata.decision.decision == :skip, do: %{scope | writes: []}, else: scope
+    put_item(state, item |> Map.merge(%{phase: :prepared, metadata: metadata, scope: scope}))
+  end
+
+  defp settle(state, %{kind: :verify, index: index}, {:ok, {{:value, value}, records}}) do
+    state = publish_inspections(state, records)
+    value = if state.failed? and state.fail_fast?, do: put_elem(value, 2, false), else: value
+    publish_result(state, state.items[index], value)
+  end
+
+  defp settle(_state, _job, {:error, {:raised, :error, %Mix.Error{} = error, stack}}),
+    do: reraise(error, stack)
+
+  defp settle(_state, _job, {:error, {:raised, :error, %ArgumentError{} = error, stack}}),
+    do: reraise(error, stack)
+
+  defp settle(state, %{index: index}, :canceled),
+    do: put_item(state, %{state.items[index] | phase: :blocked})
+
+  defp settle(state, %{index: index} = job, outcome) do
+    item = state.items[index]
+    command = if item[:metadata], do: item.metadata.entry.command, else: item.entry.command
+
+    result =
+      Result.startup_error(
+        command,
+        0,
+        [],
+        "workspace #{job.kind} failed: #{inspect(outcome, limit: 5)}"
+      )
+
+    metadata = item[:metadata] || %{entry: item.entry, occurrence?: true}
+    finish_occurrence(state, item, %{status: :failed, metadata: metadata}, result)
+  end
+
+  defp publish_inspections(state, records) do
+    if not state.context.ordinary? and not (state.failed? and state.fail_fast?) do
+      Enum.each(records, fn {slot, record} ->
+        Store.put_inspection!(state.context.store, slot, record)
+      end)
+    end
+
+    state
+  end
+
+  defp publish_result(state, item, {result, post_state, reusable?, key, reason}) do
+    metadata = item.metadata
+
+    record =
+      result_record(state.context.store, result, metadata, post_state, reusable?, key, reason)
+
+    if not state.context.ordinary? and is_binary(record.command_hash) and
+         metadata.decision.classification.kind != :opaque_writer do
+      Store.record!(state.context.store, record)
+    end
+
+    metadata = Map.put(metadata, :record, record)
+
+    outcome = %{
+      status: if(Result.failed?(result), do: :failed, else: :executed),
+      metadata: metadata
+    }
+
+    if metadata[:prerequisite?] == true and not Result.failed?(result) and
+         not (state.failed? and state.fail_fast?) do
+      state = %{state | results: [result | state.results]}
+
+      put_item(state, %{
+        item
+        | phase: :waiting,
+          prerequisite_done?: true,
+          prerequisites: item.prerequisites ++ [outcome],
+          scope: %{reads: :all, writes: :all}
+      })
+    else
+      finish_occurrence(state, item, outcome, result)
+    end
+  end
+
+  defp finish_occurrence(state, item, outcome, result) do
+    outcome = Map.put(outcome, :prerequisites, item.prerequisites)
+    state = put_item(state, %{item | phase: :done})
+
+    state = %{
+      state
+      | outcomes: Map.put(state.outcomes, item.index, outcome),
+        results: if(result, do: [result | state.results], else: state.results)
+    }
+
+    if result && Result.failed?(result) do
+      if state.fail_fast? and not state.failed? do
+        Enum.each(state.jobs, fn {ref, job} ->
+          if job.kind == :command,
+            do: Scheduler.cancel_queued(state.scheduler, ref),
+            else: Scheduler.cancel(state.scheduler, ref)
+        end)
+      end
+
+      %{state | failed?: true}
+    else
+      state
     end
   end
 
@@ -148,7 +618,7 @@ defmodule Blitz.MixWorkspace.Impact do
     ceilings = opts |> Keyword.get(:runner_opts, []) |> Keyword.get(:budget, [])
 
     capacity =
-      if is_nil(store.lease) and mode != :ordinary do
+      if is_nil(store.owner) and mode != :ordinary do
         if is_atom(provider), do: provider.detect(ceilings), else: provider.detect.(ceilings)
       end
 
@@ -160,12 +630,11 @@ defmodule Blitz.MixWorkspace.Impact do
       memo: memo,
       counters: memo,
       inherited_env: System.get_env(),
-      entries: %{},
       inspection_available?: true,
       internal_opts: internal_opts,
       planning_capacity: capacity,
       git:
-        if(store.lease || mode == :ordinary,
+        if(store.owner || mode == :ordinary,
           do: %{},
           else: Git.metadata(workspace.root, counters: memo, store_dir: store.root)
         )
@@ -174,7 +643,6 @@ defmodule Blitz.MixWorkspace.Impact do
     try do
       fun.(context)
     after
-      InspectorSession.close(memo)
       emit_metrics(context, started)
     end
   end
@@ -187,12 +655,8 @@ defmodule Blitz.MixWorkspace.Impact do
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,
-      :inspector_requests,
       :inspector_cache_hits,
-      :inspector_faults,
-      :inspector_recycles,
       :inspector_process_ms,
-      :inspector_request_ms,
       :planning_ms
     ]
 
@@ -207,12 +671,7 @@ defmodule Blitz.MixWorkspace.Impact do
         {key, value}
       end)
 
-    store_metrics = if context.store.lease, do: Store.metrics(context.store), else: %{}
-
-    fields =
-      Map.merge(counters, store_metrics)
-      |> Map.put(:elapsed_ms, System.monotonic_time(:millisecond) - started)
-      |> Map.put(:prune_observation, :before_teardown)
+    fields = Map.put(counters, :elapsed_ms, System.monotonic_time(:millisecond) - started)
 
     case Keyword.get(context.internal_opts, :event_sink) do
       fun when is_function(fun, 2) -> fun.(:impact_metrics, fields)
@@ -351,29 +810,18 @@ defmodule Blitz.MixWorkspace.Impact do
     {stages, entries}
   end
 
-  @doc false
-  def conflict(item, context) do
-    entry = Map.fetch!(context.entries, item.index)
-
-    %{
-      reads: :all,
-      writes: :all,
-      prepare_read_only?: not opaque_callbacks?(entry, context.workspace)
-    }
-  end
-
-  @doc false
-  def prepared_conflict(_item, metadata, context) do
-    scope =
-      conflict_scope(metadata.entry, metadata.state, metadata.decision.classification, context)
-
-    if metadata.occurrence? and metadata.decision.decision != :skip,
-      do: scope,
-      else: %{scope | writes: []}
-  end
-
   defp conflict_scope(entry, state, classification, context) do
     roots = Map.get(state, :dependency_roots, [])
+
+    roots =
+      if state[:aggregate_docs_hash],
+        do:
+          Enum.map(
+            MixWorkspace.project_paths(context.workspace),
+            &Path.expand(&1, context.workspace.root)
+          ) ++ roots,
+        else: roots
+
     own = Path.expand(entry.project, context.workspace.root)
     own_roots = Enum.uniq([own, Map.get(state, :root, own)])
 
@@ -434,37 +882,28 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp opaque_task?(%{read_only?: true}, _opaque_mapper?), do: false
 
-  defp opaque_task?(config, opaque_mapper?) do
-    env = if config, do: config.env
-    opaque_env? = (is_function(env) or is_tuple(env)) and is_nil(config.cache_key)
-    opaque_env? or opaque_mapper?
-  end
-
-  @doc false
-  def prepare(item, %{ordinary?: true} = context) do
-    prepare_task(Map.fetch!(context.entries, item.index), item, context)
-  end
-
-  def prepare(item, context) do
-    Store.with_worker(context.store, fn store ->
-      context = %{context | store: store}
-      entry = Map.fetch!(context.entries, item.index)
-
-      prepare_task(entry, item, context)
-    end)
-  end
+  defp opaque_task?(_config, opaque_mapper?), do: opaque_mapper?
 
   defp prepare_task(entry, item, context) do
-    entry = refresh_command(entry, context)
-    state = ready_snapshot(entry, context)
     config = MixWorkspace.task_config!(context.workspace, entry.task)
+    proof? = proof_required?(entry, config, context)
+
+    metadata? =
+      proof? or config.preflight? or not is_nil(ImpactPolicy.standard_task(entry.command))
+
+    state =
+      if metadata? do
+        ready_snapshot(entry, Map.put(context, :metadata_only?, not proof?))
+      else
+        %{status: :unknown, reason: :no_metadata_required, dependency_roots: []}
+      end
 
     if config.preflight? and match?({:missing, _}, prerequisites(entry.command, state)) do
       if Map.get(item, :prerequisite_done?, false) do
         Mix.raise("dependency materialization remains missing after acquisition")
       end
 
-      prepare_acquisition(entry, state, context)
+      prepare_acquisition(entry, state, context, item)
     else
       decision = decide(entry, state, context)
       metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
@@ -476,9 +915,28 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
-  defp prepare_acquisition(dependent, state, context) do
-    entry = acquisition_entry(dependent, state, context)
-    fetch_state = ready_snapshot(entry, context)
+  defp proof_required?(entry, config, context) do
+    env_keyed? =
+      not (is_function(config.env) or is_tuple(config.env)) or not is_nil(config.cache_key)
+
+    mapper_keyed? =
+      is_nil(entry.opts[:command_mapper]) or not is_nil(entry.opts[:command_mapper_cache_key])
+
+    custom_reader? =
+      config.read_only? and
+        (not is_nil(config.cache_key) or not is_nil(entry.opts[:command_mapper_cache_key]))
+
+    not context.ordinary? and config.cache? and env_keyed? and mapper_keyed? and
+      (not is_nil(ImpactPolicy.standard_task(entry.command)) or custom_reader?)
+  end
+
+  defp prepare_acquisition(dependent, state, context, item) do
+    entry =
+      Observation.immutable([memo: context.memo], {:ready_acquisition, item.index}, fn ->
+        acquisition_entry(dependent, state, context)
+      end)
+
+    fetch_state = ready_snapshot(entry, Map.put(context, :metadata_only?, context.ordinary?))
     validate_preflight_scope!(state, entry.command, fetch_state)
     decision = acquisition_decision(entry, fetch_state, context)
 
@@ -493,7 +951,7 @@ defmodule Blitz.MixWorkspace.Impact do
     }
 
     explain(decision, entry.opts)
-    {:run_prerequisite, entry.command, metadata}
+    {:acquire, entry.command, metadata}
   end
 
   defp preflight_decision(%{classification: %{kind: :acquisition}} = decision), do: decision
@@ -524,90 +982,30 @@ defmodule Blitz.MixWorkspace.Impact do
     )
   end
 
-  @doc false
-  def inspector_retained?(context), do: InspectorSession.retained?(context.memo)
+  defp needs_verification?(result, metadata, context) do
+    config = MixWorkspace.task_config!(context.workspace, metadata.entry.task)
 
-  @doc false
-  def close_inspector(context), do: InspectorSession.close(context.memo)
-
-  @doc false
-  def before_command(metadata, %{ordinary?: true} = context) do
-    invalidate_writer(metadata, context)
+    not Result.failed?(result) and
+      (metadata[:required_preflight?] == true or
+         metadata.decision.classification.kind == :acquisition or config.required_outputs != [] or
+         (not context.ordinary? and metadata.decision.classification.reusable? and
+            metadata.decision.known?))
   end
 
-  def before_command(metadata, context) do
-    Store.with_worker(context.store, fn store ->
-      context = %{context | store: store}
-      revoke_before_attempt!(metadata, context)
-      invalidate_writer(metadata, context)
-    end)
-  end
+  defp verify_result(result, metadata, context) do
+    config = MixWorkspace.task_config!(context.workspace, metadata.entry.task)
 
-  defp invalidate_writer(metadata, context) do
-    if metadata.decision.classification.kind in [:writer, :opaque_writer, :acquisition] do
-      Observation.invalidate(observation_cache: context.memo)
-    end
+    context =
+      context
+      |> Map.put(:fresh_observation?, true)
+      |> Map.put(:metadata_only?, not proof_required?(metadata.entry, config, context))
 
-    :ok
-  end
-
-  @doc false
-  def finish(item, result, metadata, %{ordinary?: true} = context) do
-    metadata = metadata || fallback_metadata(item, context)
-    context = Map.put(context, :observation_minimum, Observation.boundary(context.memo))
     post_state = fresh_snapshot(metadata.entry, context)
-    result = verify_prerequisite(result, metadata, post_state, context)
     post = decide(metadata.entry, post_state, context, false)
-
-    changed? =
-      metadata.decision.input_state_hash != post.input_state_hash or post_state.status != :ok
-
-    if changed?, do: Observation.invalidate(observation_cache: context.memo)
-    metadata = Map.put(metadata, :observation_changed?, changed?)
-
-    if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
-  end
-
-  def finish(item, result, metadata, context) do
-    Store.with_worker(context.store, fn store ->
-      context = %{context | store: store}
-      metadata = metadata || fallback_metadata(item, context)
-
-      if not is_nil(result.admission_reason) do
-        revoke_before_attempt!(metadata, context)
-      end
-
-      finalize(result, metadata, context)
-    end)
-  end
-
-  defp finalize(result, metadata, context) do
-    entry = metadata.entry
-    pre = metadata.decision
-    # Verify the actual invocation; do not evaluate a callback a second time.
-    post_entry = entry
-    context = Map.put(context, :observation_minimum, Observation.boundary(context.memo))
-    post_state = fresh_snapshot(post_entry, context)
-    post = decide(post_entry, post_state, context, false)
     result = verify_prerequisite(result, metadata, post_state, context)
     result = verify_outputs(result, post)
     {reusable?, key, reason} = reuse_outcome(result, metadata, post, post_state)
-
-    revoke_replaced_key(context.store, pre, key)
-
-    record = result_record(context.store, result, metadata, post_state, reusable?, key, reason)
-    git = result_git_metadata(context)
-    record = Store.record!(context.store, Map.merge(record, git))
-    changed? = pre.input_state_hash != post.input_state_hash or post_state.status != :ok
-    if changed?, do: Observation.invalidate(observation_cache: context.memo)
-    metadata = Map.merge(metadata, %{record: record, observation_changed?: changed?})
-    if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
-  end
-
-  defp revoke_replaced_key(store, pre, key) do
-    if key && key != pre.task_state_hash && pre.task_state_hash do
-      Store.revoke_scope!(store, expected_identity(pre), :unverified)
-    end
+    {result, post_state, reusable? and not context.ordinary?, key, reason}
   end
 
   defp result_record(store, result, metadata, post_state, reusable?, key, reason) do
@@ -639,31 +1037,8 @@ defmodule Blitz.MixWorkspace.Impact do
       output_tail: result.output_tail,
       observation: %{
         before: Map.get(metadata.state, :status),
-        after: Map.get(post_state, :status),
-        repo_observed: "after_execution"
-      },
-      repo_commit: nil,
-      repo_tree: nil,
-      dirty: nil
-    }
-  end
-
-  defp result_git_metadata(context) do
-    # A new Git observation is audit metadata only; no clean-tree authority.
-    git =
-      if context.inspection_available? and
-           (context.opts[:explain] == true or context.store.retention == :audit),
-         do:
-           Git.metadata(context.workspace.root,
-             counters: context.counters,
-             store_dir: context.store.root
-           ),
-         else: %{}
-
-    %{
-      repo_commit: Map.get(git, :commit),
-      repo_tree: Map.get(git, :tree),
-      dirty: Map.get(git, :dirty?)
+        after: Map.get(post_state, :status)
+      }
     }
   end
 
@@ -760,58 +1135,32 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
-  defp fallback_metadata(item, context) do
-    entry = Map.fetch!(context.entries, item.index)
-    state = ready_snapshot(entry, context)
-    %{entry: entry, state: state, decision: decide(entry, state, context), occurrence?: true}
-  end
-
   defp revoke_before_attempt!(metadata, context) do
     decision = metadata.decision
-    entry = metadata.entry
+    scope = conflict_scope(metadata.entry, metadata.state, decision.classification, context)
+    identity = expected_identity(decision)
 
     cond do
-      decision.classification.kind == :opaque_writer ->
-        Store.revoke_scope!(context.store, :all, :unverified)
+      scope.writes == :all ->
+        Store.revoke_scope!(context.store, :all)
         Store.clear_inspections!(context.store)
         :ets.match_delete(context.memo, {{:mix_inspection, :_}, :_})
+        :ets.match_delete(context.memo, {{:inspection_reply, :_}, :_, :_, :_, :_})
 
-      decision.classification.kind in [:writer, :acquisition] ->
-        revoke_writer!(metadata, context)
+      scope.writes != [] ->
+        Store.revoke_scope!(context.store, %{project_path: metadata.entry.project})
 
-      not decision.known? or not decision.classification.reusable? or decision.outputs != :none ->
-        Store.revoke_scope!(
-          context.store,
-          %{project_path: entry.project, task: Atom.to_string(entry.task)},
-          :unverified
-        )
+      not is_binary(decision.command_hash) ->
+        Store.revoke_scope!(context.store, Map.take(identity, [:project_path, :task]))
 
       true ->
         :ok
     end
 
-    if decision.task_state_hash && decision.command_hash,
-      do: Store.pending!(context.store, expected_identity(decision))
+    if is_binary(decision.command_hash) and decision.classification.kind != :opaque_writer,
+      do: Store.pending!(context.store, identity)
 
     :ok
-  end
-
-  defp revoke_writer!(metadata, context) do
-    own = Path.expand(metadata.entry.project, context.workspace.root)
-
-    if scoped_writer?(
-         metadata.state,
-         metadata.decision.classification,
-         own,
-         context.workspace.root
-       ) do
-      # Exact evidence for other projects is checked against their current
-      # dependency closure. A scoped writer need not erase unrelated indexes.
-      # Revoke the owner's whole scope before attempting any mutation.
-      Store.revoke_scope!(context.store, %{project_path: metadata.entry.project}, :unverified)
-    else
-      Store.revoke_scope!(context.store, :all, :unverified)
-    end
   end
 
   defp decide(entry, state, context, coverage? \\ true) do
@@ -825,7 +1174,28 @@ defmodule Blitz.MixWorkspace.Impact do
       )
 
     classification = ImpactPolicy.classify(entry.command, config, state, opts)
-    base = decision_inputs(entry, state, classification, context)
+
+    base =
+      if context.ordinary? do
+        %{
+          command: entry.command,
+          task: entry.task,
+          classification: classification,
+          known?: false,
+          input_state_hash: nil,
+          task_state_hash: nil,
+          command_hash: nil,
+          env_hash: nil,
+          project_task_hash: nil,
+          workspace_state_hash: nil,
+          materialization: prerequisites(entry.command, state),
+          outputs: required_outputs(entry.command, config.required_outputs),
+          occurrence?: true
+        }
+      else
+        decision_inputs(entry, state, classification, context)
+      end
+
     decision_from_evidence(base, entry, state, context, coverage?)
   end
 
@@ -835,19 +1205,23 @@ defmodule Blitz.MixWorkspace.Impact do
     semantic = ImpactPolicy.semantic_workspace(context.workspace, entry.task, entry.opts)
     workspace_hash = Hash.hash("workspace", semantic)
 
-    {command_hash, env_hash} =
-      if context.inspection_available? do
-        ImpactPolicy.command_identity(entry.command, state,
-          memo: context.memo,
-          inherited_env: context.inherited_env
-        )
-      else
-        {nil,
-         Hash.hash(
-           "effective-env",
-           InspectorSession.effective_env(entry.command, inherited_env: context.inherited_env)
-         )}
-      end
+    config = MixWorkspace.task_config!(context.workspace, entry.task)
+
+    unknown_variant? =
+      ((is_function(config.env) or is_tuple(config.env)) and is_nil(config.cache_key)) or
+        (not is_nil(entry.opts[:command_mapper]) and is_nil(entry.opts[:command_mapper_cache_key]))
+
+    {command_hash, env_hash, executable_hash} =
+      ImpactPolicy.command_identity(entry.command, state,
+        memo: context.memo,
+        observation_cache: context.memo,
+        fresh_observation?: Map.get(context, :fresh_observation?, false),
+        inherited_env: context.inherited_env,
+        env_keys: context.workspace.env_keys ++ config.env_keys,
+        explicit_env_keys: Enum.map(entry.original.env, &elem(&1, 0)),
+        semantic_keys: {config.cache_key, entry.opts[:command_mapper_cache_key]},
+        unknown_variant?: unknown_variant?
+      )
 
     git_known? =
       context.inspection_available? and
@@ -868,6 +1242,7 @@ defmodule Blitz.MixWorkspace.Impact do
           workspace: workspace_hash,
           project: project_hash,
           command: command_hash,
+          executable_content: executable_hash,
           task: entry.task,
           project_path: entry.project
         })
@@ -975,12 +1350,28 @@ defmodule Blitz.MixWorkspace.Impact do
   defp explain_impact?(base, entry, context) do
     context.inspection_available? and entry.opts[:force] != true and
       base.known? and base.classification.reusable? and base.materialization == {:ok, :present} and
-      (entry.opts[:explain] == true or is_nil(context.store.lease) or
+      (entry.opts[:explain] == true or is_nil(context.store.owner) or
          Keyword.has_key?(entry.opts, :changed_files))
   end
 
   defp describe_decision(_base, true, _unknown, _covered, _impact, _evidence),
     do: {:force_run, "force requested", :force}
+
+  defp describe_decision(
+         %{classification: %{reusable?: false, reason: reason}},
+         _force,
+         _unknown,
+         _covered,
+         _impact,
+         _evidence
+       )
+       when reason in [
+              "task cache? is false",
+              "task env callback requires cache_key",
+              "command_mapper requires command_mapper_cache_key",
+              "format may write tracked inputs"
+            ],
+       do: {:run, reason, :uncacheable}
 
   defp describe_decision(%{known?: false}, _force, unknown, _covered, _impact, _evidence),
     do: {:run, "unknown inputs: #{inspect(unknown || :git_or_command_identity)}", :unknown_inputs}
@@ -1036,7 +1427,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp evidence(_base, _store, _coverage?), do: {:error, :not_eligible}
 
   defp evidence_reason({:ok, %{status: status}}), do: "latest exact evidence is #{status}"
-  defp evidence_reason({:error, {:file, :enoent}}), do: "missing exact passing evidence"
+  defp evidence_reason({:error, {:probe_read, :enoent}}), do: "missing exact passing evidence"
   defp evidence_reason({:error, reason}), do: "exact evidence is unavailable: #{inspect(reason)}"
   defp evidence_status({:ok, %{status: status}}), do: status
   defp evidence_status({:error, reason}), do: {:unavailable, reason}
@@ -1083,8 +1474,11 @@ defmodule Blitz.MixWorkspace.Impact do
   defp initial_snapshot_key(entry, context) do
     inspection = inspection_command(entry)
 
-    {:initial_snapshot, entry.project, inspection.command, entry.command.env, inspection.args,
-     invalidator_paths(context.workspace, entry.opts)}
+    {:initial_snapshot, entry.project, inspection.command,
+     Hash.hash(
+       "selected-env",
+       Environment.selected(entry.command, observation_opts(entry, context, []))
+     ), inspection.args, invalidator_paths(context.workspace, entry.opts)}
   end
 
   defp prime_initial_snapshots(entries, context) do
@@ -1111,6 +1505,9 @@ defmodule Blitz.MixWorkspace.Impact do
           memo: context.memo,
           observation_cache: context.memo,
           inherited_env: context.inherited_env,
+          env_keys:
+            context.workspace.env_keys ++
+              MixWorkspace.task_config!(context.workspace, first.task).env_keys,
           counters: context.counters,
           planning_capacity: context.planning_capacity,
           workspace_invalidators: invalidator_paths(context.workspace, first.opts)
@@ -1144,7 +1541,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp fresh_snapshot(entry, context, extra_opts) do
     opts = observation_opts(entry, context, extra_opts)
     state = ProjectState.snapshot(context.workspace, entry.command, opts)
-    add_aggregate_docs(state, entry, context, opts)
+    if opts[:metadata_only?], do: state, else: add_aggregate_docs(state, entry, context, opts)
   end
 
   defp observation_opts(entry, context, extra_opts) do
@@ -1155,9 +1552,14 @@ defmodule Blitz.MixWorkspace.Impact do
       workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
       memo: context.memo,
       observation_cache: context.memo,
-      session_owner: context.memo,
+      dispatch_inspection?: true,
       inherited_env: context.inherited_env,
-      observation_minimum: Map.get(context, :observation_minimum, 0),
+      fresh_observation?: Map.get(context, :fresh_observation?, false),
+      metadata_only?: Map.get(context, :metadata_only?, false),
+      env_keys:
+        context.workspace.env_keys ++
+          MixWorkspace.task_config!(context.workspace, entry.task).env_keys,
+      explicit_env_keys: Enum.map(entry.original.env, &elem(&1, 0)),
       counters: context.counters,
       inspection_command: inspection_command(entry)
     ]
@@ -1169,8 +1571,12 @@ defmodule Blitz.MixWorkspace.Impact do
   # ProjectState.snapshot/3. Live evidence can only use the real inspector.
   defp advisory_inspection_opts(%{ordinary?: true}), do: []
 
-  defp advisory_inspection_opts(%{store: %{lease: nil}, internal_opts: opts}),
-    do: Keyword.merge([cached_only?: true, session_owner: nil], Keyword.take(opts, [:inspector]))
+  defp advisory_inspection_opts(%{store: %{owner: nil}, internal_opts: opts}),
+    do:
+      Keyword.merge(
+        [cached_only?: true, dispatch_inspection?: false],
+        Keyword.take(opts, [:inspector])
+      )
 
   defp advisory_inspection_opts(_context), do: []
 
@@ -1191,13 +1597,13 @@ defmodule Blitz.MixWorkspace.Impact do
           {project, MixWorkspace.command(context.workspace, project, :docs, entry.args)}
         end)
 
-      # Live preparation already holds the scheduler's inspection reservation.
+      # Live aggregate preparation runs as one bounded local job.
       # Keep its aggregate walk serial instead of inventing a host observation.
       aggregate_opts =
         opts
         |> Keyword.put(:commands, commands)
         |> Keyword.put(:inspection_command, commands)
-        |> Keyword.put(:serial_planning?, not is_nil(context.store.lease))
+        |> Keyword.put(:serial_planning?, context.ordinary? or not is_nil(context.store.owner))
 
       states = ProjectState.snapshot_all(context.workspace, aggregate_opts)
       hashes = states |> Enum.map(fn {id, value} -> {id, value[:docs_hash]} end) |> Enum.sort()

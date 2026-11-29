@@ -11,7 +11,7 @@ resource-aware scheduler. It can reuse passing evidence for the exact current
 semantic inputs of a task. It is not an artifact cache, sandbox, distributed
 scheduler or release qualification engine.
 
-> **Breaking changes in 0.6.0 for Impact users.** The v2 evidence store starts
+> **Breaking changes in 0.6.0 for Impact users.** The v3 evidence store starts
 > cold. Baseline and manifest skips are removed, some plan and summary fields
 > have changed, and environment callbacks and command mappers need explicit
 > keys for evidence reuse. See [Migrating to 0.6.0](guides/migration_0_6.md)
@@ -145,14 +145,14 @@ suffix after `--` is forwarded verbatim.
 
 ## Exact evidence and prerequisites
 
-An impact skip requires complete current inputs, an exact latest passing v2
+An impact skip requires complete current inputs, an exact current passing v3
 record, the required materialized dependencies, and no force/opt-out. Root Git
 cleanliness alone cannot skip anything. Recursive local and external path
-inputs, lock/config changes, actual effective argv/env and child toolchain
+inputs, lock/config changes, actual effective argv and selected environment and child toolchain
 identity participate. Unknown inspection runs without reusable evidence. Conventional configuration
 inputs are guarded by default; use per-project `extra_config_inputs` for
-additional configuration reads. Compatible inspections share one isolated
-service, while task evidence always observes current validation inputs.
+additional configuration reads. Guarded metadata is reused; distinct cache misses use admitted fresh subprocesses.
+Task evidence always observes current validation inputs.
 
 Live runs schedule observations without a full preliminary impact plan.
 Independent preparation and verification share the normal resource budget.
@@ -185,7 +185,7 @@ Run the Linux qualification from a clean commit with
 `bash scripts/qualify-release.sh`. The benchmarking guide describes the
 Docker requirements, checkpoints, benchmark acceptance and failure logs.
 
-0.6.0 starts a cold v2 store, removes root-clean/baseline/manifest authorities,
+0.6.0 starts a cold v3 store, removes root-clean/baseline/manifest authorities,
 requires explicit consumer invalidators and callback keys, includes acquisition
 lock identity, and preserves the exact requested toolchain. Use explicit
 `color: true` or child color flags when wanted. See

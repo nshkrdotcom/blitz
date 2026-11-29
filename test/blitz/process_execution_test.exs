@@ -136,11 +136,9 @@ defmodule Blitz.ProcessExecutionTest do
         task =
           Task.async(fn ->
             try do
-              Blitz.Runner.run_with_adapter(
+              Blitz.Runner.run(
                 [%{commands: [command]}],
                 [announce?: false, emit_output?: false],
-                nil,
-                %{},
                 event_sink: owner,
                 executor: fn command, options ->
                   options =
@@ -161,7 +159,7 @@ defmodule Blitz.ProcessExecutionTest do
         Process.exit(if(target == :worker, do: worker, else: scheduler), :kill)
         result = Task.await(task, 30_000)
 
-        assert match?({:error, _, [[%{failure_kind: :worker_crash}]], _}, result) or
+        assert match?({:error, _, [[%{failure_kind: :worker_crash}]]}, result) or
                  match?({:coordinator_failed, _}, result)
 
         refute Process.alive?(worker)

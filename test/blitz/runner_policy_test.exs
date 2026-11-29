@@ -112,11 +112,9 @@ defmodule Blitz.RunnerPolicyTest do
     owner = self()
 
     Task.async(fn ->
-      Runner.run_with_adapter(
+      Runner.run(
         stages,
         Keyword.merge([announce?: false, emit_output?: false], options),
-        nil,
-        %{},
         provider: provider,
         clock: clock,
         event_sink: owner,
@@ -150,7 +148,7 @@ defmodule Blitz.RunnerPolicyTest do
     send(first, {:finish, 0})
     assert_receive {:started, "small2", second}, 30_000
     send(second, {:finish, 0})
-    assert {:ok, [[_, _, _]], _} = Task.await(task, 30_000)
+    assert {:ok, [[_, _, _]]} = Task.await(task, 30_000)
     assert_receive {:blitz_event, :run_finished, %{max_weight: 1900}}, 30_000
   end
 
@@ -163,7 +161,7 @@ defmodule Blitz.RunnerPolicyTest do
     tick(fixture, scheduler, 250, 1024)
     assert_receive {:started, "recover", child}, 30_000
     send(child, {:finish, 0})
-    assert {:ok, [[result]], _} = Task.await(task, 30_000)
+    assert {:ok, [[result]]} = Task.await(task, 30_000)
     assert result.queue_wait_ms == 250
     assert result.duration_ms == 5
     assert_receive {:blitz_event, :run_finished, %{memory_wait_ms: 250}}, 30_000
@@ -183,7 +181,7 @@ defmodule Blitz.RunnerPolicyTest do
           fail_fast?: fail_fast?
         )
 
-      assert {:error, error, [results], _} = Task.await(task, 30_000)
+      assert {:error, error, [results]} = Task.await(task, 30_000)
       assert length(results) == if(fail_fast?, do: 1, else: 2)
 
       assert Enum.all?(
@@ -213,7 +211,7 @@ defmodule Blitz.RunnerPolicyTest do
     assert_receive {:blitz_event, :admission_blocked, %{item: 1, reason: :memory}}, 30_000
     assert_receive {:blitz_event, :memory_wait_started, _}, 30_000
     tick(fixture, scheduler, 1000, 64)
-    assert {:error, _error, [[success, b, c]], _} = Task.await(task, 30_000)
+    assert {:error, _error, [[success, b, c]]} = Task.await(task, 30_000)
     assert success.exit_code == 0
     assert b.admission_reason == :memory_headroom_timeout
     assert c.admission_reason == :memory_headroom_timeout
@@ -234,7 +232,7 @@ defmodule Blitz.RunnerPolicyTest do
     assert_receive {:blitz_event, :recovered, _}, 30_000
     assert_receive {:started, "b", child}, 30_000
     send(child, {:finish, 0})
-    assert {:ok, [[_, _]], _} = Task.await(task, 30_000)
+    assert {:ok, [[_, _]]} = Task.await(task, 30_000)
   end
 
   test "elasticity integrates two intervals, one grant and no reuse of launch credit" do
@@ -261,7 +259,7 @@ defmodule Blitz.RunnerPolicyTest do
     assert_receive {:started, "d", d}, 30_000
     send(b, {:finish, 0})
     send(d, {:finish, 0})
-    assert {:ok, [[_, _, _, _]], _} = Task.await(task, 30_000)
+    assert {:ok, [[_, _, _, _]]} = Task.await(task, 30_000)
     assert_receive {:blitz_event, :run_finished, %{elastic: 1, max_weight: 3000}}, 30_000
   end
 
@@ -283,7 +281,7 @@ defmodule Blitz.RunnerPolicyTest do
       assert_receive {:started, "c", c}, 30_000
       send(b, {:finish, 0})
       send(c, {:finish, 0})
-      assert {:ok, _, _} = Task.await(task, 30_000)
+      assert {:ok, _} = Task.await(task, 30_000)
       assert Agent.get(fixture, & &1.pressure_probes) == 0
     end
   end
@@ -309,11 +307,9 @@ defmodule Blitz.RunnerPolicyTest do
 
     task =
       Task.async(fn ->
-        Runner.run_with_adapter(
+        Runner.run(
           [%{commands: [command("a")]}, %{commands: [command("a")]}],
           [announce?: false],
-          nil,
-          %{},
           provider: provider,
           clock: clock,
           executor: executor,
@@ -323,7 +319,7 @@ defmodule Blitz.RunnerPolicyTest do
 
     assert_receive {:stored, worker}, 30_000
     Process.exit(worker, :kill)
-    assert {:error, _, [[failure], []], _} = Task.await(task, 30_000)
+    assert {:error, _, [[failure], []]} = Task.await(task, 30_000)
     assert failure.failure_kind == :worker_crash
     assert failure.output_tail == ["retained"]
 
@@ -344,12 +340,10 @@ defmodule Blitz.RunnerPolicyTest do
     {_fixture, provider, clock} = start_fixture()
     owner = self()
 
-    assert {:ok, [[_]], _} =
-             Runner.run_with_adapter(
+    assert {:ok, [[_]]} =
+             Runner.run(
                [%{commands: [command("output")]}],
                [announce?: false, emit_output?: false],
-               nil,
-               %{},
                provider: provider,
                clock: clock,
                event_sink: owner,
@@ -410,10 +404,8 @@ defmodule Blitz.RunnerPolicyTest do
     assert Runner.validate_options!([])[:elastic_cpu?] == false
     provider = %{detect: fn _ -> raise "empty run must not detect" end}
 
-    assert {:ok, [[], []], %{}} =
-             Runner.run_with_adapter([%{commands: []}, %{commands: []}], [timeout: 1], nil, %{},
-               provider: provider
-             )
+    assert {:ok, [[], []]} =
+             Runner.run([%{commands: []}, %{commands: []}], [timeout: 1], provider: provider)
   end
 
   test "diagnostics are independent of child output and announcements" do
@@ -421,12 +413,10 @@ defmodule Blitz.RunnerPolicyTest do
 
     output =
       capture_io(fn ->
-        assert {:ok, [[_]], _} =
-                 Runner.run_with_adapter(
+        assert {:ok, [[_]]} =
+                 Runner.run(
                    [%{commands: [command("a")]}],
                    [announce?: false, emit_output?: false, diagnostics: :summary],
-                   nil,
-                   %{},
                    provider: provider,
                    clock: clock,
                    executor: fn command, _opts -> Result.from_command(command, 0, 0, []) end
@@ -460,7 +450,7 @@ defmodule Blitz.RunnerPolicyTest do
     assert_receive {:started, "c", c}, 30_000
     send(c, {:finish, 0})
     send(a, {:finish, 0})
-    assert {:ok, [[_, _, _]], _} = Task.await(task, 30_000)
+    assert {:ok, [[_, _, _]]} = Task.await(task, 30_000)
     assert Agent.get(fixture, & &1.probes) == 2
   end
 
@@ -478,7 +468,7 @@ defmodule Blitz.RunnerPolicyTest do
     send(probe, :release_probe)
     assert_receive {:started, "c", c}, 30_000
     send(c, {:finish, 0})
-    assert {:ok, [[_, _, _]], _} = Task.await(task, 30_000)
+    assert {:ok, [[_, _, _]]} = Task.await(task, 30_000)
     assert_receive {:blitz_event, :run_finished, %{memory_wait_ms: 0}}, 30_000
     assert Agent.get(fixture, & &1.probes) == 2
   end

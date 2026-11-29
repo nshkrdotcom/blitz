@@ -47,7 +47,7 @@ defmodule Blitz.MixWorkspace do
         _ -> Mix.raise("missing :blitz_workspace configuration in mix.exs")
       end
 
-    validate_keys!(workspace, [:root, :projects, :tasks, :isolation], "workspace")
+    validate_keys!(workspace, [:root, :projects, :tasks, :isolation, :env_keys], "workspace")
 
     %{
       root: workspace |> Map.get(:root, File.cwd!()) |> to_string() |> Path.expand(),
@@ -57,6 +57,7 @@ defmodule Blitz.MixWorkspace do
           unless is_atom(name), do: Mix.raise("workspace task names must be atoms")
           {name, normalize_task!(name, task)}
         end),
+      env_keys: env_keys!(workspace),
       isolation: normalize_isolation!(Map.get(workspace, :isolation, []))
     }
   end
@@ -228,6 +229,7 @@ defmodule Blitz.MixWorkspace do
         :resources,
         :cache?,
         :cache_key,
+        :env_keys,
         :read_only?,
         :required_outputs
       ],
@@ -256,9 +258,24 @@ defmodule Blitz.MixWorkspace do
       resources: resources,
       cache?: boolean!(config, :cache?, true),
       cache_key: key,
+      env_keys: env_keys!(config),
       read_only?: boolean!(config, :read_only?, false),
       required_outputs: outputs
     }
+  end
+
+  defp env_keys!(config) do
+    keys = Map.get(config, :env_keys, [])
+
+    unless is_list(keys) and
+             Enum.all?(
+               keys,
+               &(is_binary(&1) and &1 != "" and String.valid?(&1) and
+                   not String.contains?(&1, ["=", <<0>>]))
+             ),
+           do: Mix.raise("env_keys must be a list of nonempty environment keys")
+
+    Enum.sort(Enum.uniq(keys))
   end
 
   defp required_outputs!(config, name) do

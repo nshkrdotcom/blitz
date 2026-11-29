@@ -83,7 +83,7 @@ defmodule Blitz.TestState.FileFingerprint do
         ) :: map()
   def refine(%{root: root, project_path: project_path} = seed, opts) do
     # Previous snapshots contribute counters, not file content. Only the raw
-    # observation cache can share reads within the current read boundary.
+    # observation cache can share reads within the current root epochs.
     observed_project(root, project_path, Keyword.put(opts, :prior_counters, seed.counters))
   end
 
@@ -175,7 +175,7 @@ defmodule Blitz.TestState.FileFingerprint do
   defp observed_project(root, project_path, opts) do
     selection =
       opts
-      |> Keyword.drop([:observation_cache, :observation_minimum, :counters, :prior_counters])
+      |> Keyword.drop([:observation_cache, :fresh_observation?, :counters, :prior_counters])
       |> Enum.sort()
 
     {value, _status} =
@@ -199,9 +199,23 @@ defmodule Blitz.TestState.FileFingerprint do
   defp read_snapshot(root, opts, retries) do
     increment(opts, :project_observations, 1)
 
+    opts =
+      if opts[:metadata_only?] do
+        opts
+        |> Keyword.update(
+          :format_patterns,
+          [],
+          &Enum.filter(&1, fn pattern -> Path.basename(pattern) == ".formatter.exs" end)
+        )
+        |> Keyword.put(:credo_patterns, [])
+        |> Keyword.put(:explicit_paths, [])
+      else
+        opts
+      end
+
     with {:ok, pattern_counters} <- validate_declared_patterns(root, opts),
          {:ok, opts} <- expand_declared_patterns(root, opts),
-         {:ok, files, counters} <- discover(root, opts) do
+         {:ok, files, counters} <- observation_inventory(root, opts) do
       counters = Map.merge(counters, pattern_counters, fn _key, left, right -> left + right end)
       lockfile = Keyword.get(opts, :lockfile, "mix.lock")
 
@@ -223,12 +237,18 @@ defmodule Blitz.TestState.FileFingerprint do
       changed? = Enum.any?(reasons, &match?({:changed_during_snapshot, _}, &1))
 
       if changed? and retries > 0 do
-        reset_observation(opts)
+        Observation.invalidate(opts, [root])
         read_snapshot(root, Keyword.delete(opts, :prior_counters), retries - 1)
       else
         {:ok, entries, counters, reasons, Keyword.put(opts, :discovered_paths, files)}
       end
     end
+  end
+
+  defp observation_inventory(root, opts) do
+    if opts[:metadata_only?],
+      do: {:ok, [], %{file_opens: 0, file_bytes: 0, tree_visits: 0}},
+      else: discover(root, opts)
   end
 
   defp expand_declared_patterns(root, opts) do
@@ -373,7 +393,7 @@ defmodule Blitz.TestState.FileFingerprint do
           :store_dir,
           :counters,
           :observation_cache,
-          :observation_minimum,
+          :fresh_observation?,
           :declared_roots
         ])
 

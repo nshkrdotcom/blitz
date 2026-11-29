@@ -13,7 +13,7 @@ defmodule Blitz.IdentityTest do
     %{root: root}
   end
 
-  test "typed v2 hashes preserve keys, tuple and list types and keyword order" do
+  test "typed v3 hashes preserve keys, tuple and list types and keyword order" do
     refute Hash.hash("x", %{nil => 1}) == Hash.hash("x", %{false => 1})
     refute Hash.hash("x", %{:a => 1}) == Hash.hash("x", %{"a" => 1})
     refute Hash.hash("x", {1, 2}) == Hash.hash("x", [1, 2])
@@ -25,7 +25,7 @@ defmodule Blitz.IdentityTest do
     assert Hash.short(nil) == "unknown"
   end
 
-  test "preencoded category lists retain the exact typed v2 hash" do
+  test "preencoded category lists retain the exact typed v3 hash" do
     entries = [
       {"a.ex", %{status: :present, content_digest: Hash.bytes("a")}},
       {"b.ex", %{status: :missing, kind: :file}}
@@ -114,13 +114,13 @@ defmodule Blitz.IdentityTest do
     assert :ets.lookup_element(counters, :file_opens, 2) == count
 
     File.write!(source, "two")
-    boundary = Observation.boundary(cache)
 
     current =
-      FileFingerprint.project(root, ".", Keyword.put(opts, :observation_minimum, boundary))
+      FileFingerprint.project(root, ".", Keyword.put(opts, :fresh_observation?, true))
 
     refute current.source_hash == initial.source_hash
     assert :ets.lookup_element(counters, :file_opens, 2) > count
+    assert :ok = Observation.invalidate(opts, [root])
   end
 
   @tag skip:

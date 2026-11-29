@@ -28,7 +28,7 @@ defmodule Blitz.TestSupport.StateFixture do
         |> Enum.filter(& &1.occurrence?)
       end)
 
-    Store.with_lease(Store.new(config[:root]), fn store ->
+    Store.with_owner(Store.new(config[:root]), fn store ->
       Enum.each(decisions, fn item ->
         assert is_binary(item.task_state_hash), inspect(item)
 
@@ -102,6 +102,14 @@ defmodule Blitz.TestSupport.StateFixture do
   defp with_child_env(tasks) do
     Enum.map(tasks, fn {task, opts} ->
       {task, Keyword.put_new(opts, :env, Fixture.child_env())}
+    end)
+  end
+
+  def read_only_tasks(config, tasks) do
+    Keyword.update!(config, :tasks, fn configured ->
+      Enum.map(configured, fn {task, opts} ->
+        {task, if(task in tasks, do: Keyword.put(opts, :read_only?, true), else: opts)}
+      end)
     end)
   end
 

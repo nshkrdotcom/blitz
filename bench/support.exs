@@ -603,11 +603,9 @@ defmodule Blitz.Bench do
           Blitz.run(fixture.stages, baseline_options(opts))
 
         true ->
-          apply(Blitz.Runner, :run_with_adapter, [
+          apply(Blitz.Runner, :run, [
             fixture.stages,
             runner_options(opts),
-            nil,
-            %{},
             internal(opts, sink)
           ])
       end
@@ -616,13 +614,7 @@ defmodule Blitz.Bench do
       {:ok, groups} ->
         outcome(List.flatten(groups), 0)
 
-      {:ok, groups, _outcomes} ->
-        outcome(List.flatten(groups), 0)
-
       {:error, error, groups} ->
-        Map.put(outcome(List.flatten(groups), 0), :error, Exception.message(error))
-
-      {:error, error, groups, _outcomes} ->
         Map.put(outcome(List.flatten(groups), 0), :error, Exception.message(error))
     end
   end
@@ -860,7 +852,7 @@ defmodule Blitz.Bench do
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
 
   defp detect(opts), do: apply(Blitz.Resources, :detect, [budget_options(opts)])
-  defp modern?, do: function_exported?(Blitz.Runner, :run_with_adapter, 5)
+  defp modern?, do: function_exported?(Blitz.Runner, :run, 3)
   defp version, do: Application.spec(:blitz, :vsn) |> to_string()
 
   defp host(budget) do
@@ -999,16 +991,9 @@ defmodule Blitz.Bench do
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,
-      :inspector_requests,
       :inspector_cache_hits,
-      :inspector_faults,
-      :inspector_recycles,
       :inspector_process_ms,
-      :inspector_request_ms,
-      :planning_ms,
-      :index_reads,
-      :index_writes,
-      :index_scans
+      :planning_ms
     ]
 
     Map.merge(
@@ -1016,13 +1001,6 @@ defmodule Blitz.Bench do
       Map.new(
         inputs,
         &{&1, measurement(impact[&1], "not an impact run or version lacks this counter")}
-      )
-    )
-    |> Map.put(
-      :prunes,
-      measurement(
-        nil,
-        "Impact counters precede lease teardown; total wall time includes final prune"
       )
     )
   end

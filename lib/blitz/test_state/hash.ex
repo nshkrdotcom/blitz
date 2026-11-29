@@ -1,7 +1,7 @@
 defmodule Blitz.TestState.Hash do
   @moduledoc false
 
-  @schema "blitz-test-state-v2"
+  @schema "blitz-test-state-v3"
   @version Mix.Project.config()[:version]
 
   @type observation(value) :: {:ok, value} | {:unknown, term()}

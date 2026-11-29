@@ -10,6 +10,7 @@ defmodule Blitz.TestStateTest do
 
   test "warm execution re-evaluates the mapper and returns one summary per specification" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       parent = self()
 
       mapper = fn command ->
@@ -52,6 +53,7 @@ defmodule Blitz.TestStateTest do
 
   test "warm evidence is rechecked after a ready-boundary callback changes inputs" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       counter = :ets.new(:ready_boundary_callback, [:set, :public])
       :ets.insert(counter, [{:calls, 0}, {:armed, false}])
 
@@ -83,6 +85,7 @@ defmodule Blitz.TestStateTest do
 
   test "materialized prerequisites do not create an extra mapper call" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       config = put_task(config, :compile, args: ["compile"], preflight?: true)
       counter = :ets.new(:preflight_boundary_callback, [:set, :public])
       :ets.insert(counter, [{:calls, 0}, {:armed, false}])
@@ -113,6 +116,7 @@ defmodule Blitz.TestStateTest do
 
   test "changing explicit mapper key changes identity" do
     workspace(fn _root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       opts = [command_mapper: &noop/1, command_mapper_cache_key: "v1"]
       before = decision(config, :compile, ".", opts)
 
@@ -124,14 +128,14 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
-  test "only the exact current index authorizes a skip; missing and corrupt indexes run" do
+  test "only the exact current record authorizes a skip; missing and corrupt records run" do
     workspace(fn root, config ->
       seed!(config, [:compile])
       state = decision(config, :compile, ".")
       assert state.decision == :skip, inspect(state)
       assert state.coverage_source == :exact_task_state
       refute Map.has_key?(state, :baseline_available?)
-      path = Store.index_path(Store.new(root), state.task_state_hash)
+      path = Store.record_path(Store.new(root), Impact.expected_identity(state))
       File.rm!(path)
       assert decision(config, :compile, ".").decision == :run
       File.write!(path, ~s({"status":"passed","output":"fake hash"))
@@ -202,6 +206,7 @@ defmodule Blitz.TestState2Test do
         put_task(config, :custom,
           args: ["custom"],
           cache_key: "consumer validation",
+          read_only?: true,
           preflight?: false
         )
 
@@ -361,6 +366,7 @@ defmodule Blitz.TestState2Test do
 
   test "aggregate documentation inputs also cover an explicitly keyed custom validator" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       create_project(root, "apps/other")
       config = Keyword.put(config, :projects, [".", "apps/other"])
 
@@ -392,6 +398,7 @@ defmodule Blitz.TestState3Test do
 
   test "a forced failed attempt revokes the prior exact pass" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       marker = root <> ".failure"
       on_exit(fn -> File.rm(marker) end)
 
@@ -419,6 +426,7 @@ defmodule Blitz.TestState3Test do
 
   test "successful exit after changing an input is audited as non-reusable" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       source = Path.join(root, "lib/sample.ex")
 
       mapper = fn command ->
@@ -444,6 +452,7 @@ defmodule Blitz.TestState3Test do
 
   test "cache false artifact producers always execute and do not imply artifact caching" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       config = put_task(config, :compile, args: ["compile"], cache?: false, preflight?: false)
       artifact = Path.join(root, "_build/materialized")
 
@@ -494,6 +503,8 @@ defmodule Blitz.TestState3Test do
 
   test "repeated task occurrences with distinct arguments retain separate outcomes" do
     workspace(fn _root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
+
       mapper = fn command ->
         %{command | command: "sh", args: ["-c", "true", Enum.join(command.args, " ")]}
       end
@@ -599,7 +610,7 @@ defmodule Blitz.TestState4Test do
 
   @quiet [announce?: false, emit_output?: false]
 
-  test "an opaque unkeyed environment callback cannot preserve unrelated evidence" do
+  test "an unkeyed environment callback disables reuse without becoming a writer" do
     workspace(fn root, config ->
       create_project(root, "apps/other")
       config = Keyword.put(config, :projects, [".", "apps/other"])
@@ -608,9 +619,11 @@ defmodule Blitz.TestState4Test do
       callback =
         put_task(config, :compile, args: ["compile"], preflight?: false, env: fn _ -> [] end)
 
-      assert decision(callback, :compile, ".").classification.kind == :opaque_writer
+      assert %{kind: :validation, reusable?: false} =
+               decision(callback, :compile, ".").classification
+
       Impact.run!(callback, :compile, [], only_projects: ["."], runner_opts: @quiet)
-      assert decision(config, :test, "apps/other").decision == :run
+      assert decision(config, :test, "apps/other").decision == :skip
     end)
   end
 
@@ -660,6 +673,8 @@ defmodule Blitz.TestState4Test do
 
   test "required output content and presence control producer reuse" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
+
       config =
         put_task(config, :compile,
           args: ["compile"],
@@ -736,7 +751,7 @@ defmodule Blitz.TestState4Test do
       assert [%{selected: 0, skipped: 1}] = run.()
       assert_received {:observed, %{inspector_subprocesses: 0}}
 
-      inspection_dir = Path.join(Store.new(root).root, "inspection")
+      inspection_dir = Store.inspection_dir(Store.new(root))
       [record] = Path.wildcard(Path.join(inspection_dir, "*.json"))
       assert Bitwise.band(File.stat!(record).mode, 0o777) == 0o600
 
@@ -782,6 +797,7 @@ defmodule Blitz.TestState4Test do
   @tag :scheduler_regression
   test "ordinary read-only same-id pipelines overlap independent projects" do
     workspace(fn root, config ->
+      config = read_only_tasks(config, [:compile, :test, :docs, :dialyzer, :credo])
       create_project(root, "apps/alpha")
       config = Keyword.put(config, :projects, [".", "apps/alpha"])
 

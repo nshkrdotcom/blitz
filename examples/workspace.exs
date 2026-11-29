@@ -36,7 +36,7 @@ defmodule Blitz.Examples.Workspace do
       before_dry = Fixture.snapshot(store.root)
       Impact.run_many!(config, specs, dry_run: true, runner_opts: quiet)
       require!(Fixture.snapshot(store.root) == before_dry, "dry-run mutated evidence")
-      require!(not File.exists?(Path.join(store.root, ".lease")), "dry-run left a lease")
+      require!(not File.exists?(Path.join(store.root, ".owner")), "dry-run left an owner marker")
 
       File.write!(Path.join(root, "apps/alpha/README.md"), "\nDocumentation edit.\n", [:append])
       docs_only = Impact.run!(config, :test, [], runner_opts: quiet)

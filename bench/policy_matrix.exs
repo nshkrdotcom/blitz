@@ -3,8 +3,8 @@ defmodule Blitz.Bench.PolicyMatrix do
   alias Blitz.{Admission, ElasticCPU, Resources}
 
   def run(output) do
-    unless function_exported?(Blitz.Runner, :run_with_adapter, 5),
-      do: raise("the synthetic v2 policy matrix must run in the current checkout")
+    unless function_exported?(Blitz.Runner, :run, 3),
+      do: raise("the synthetic policy matrix must run in the current checkout")
 
     cases = cpu_cases() ++ memory_cases() ++ elastic_cases()
     File.mkdir_p!(Path.dirname(output))

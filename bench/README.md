@@ -63,8 +63,7 @@ is a failed work-equivalence gate, not a speed improvement.
 Controlled estimates put the same CPU/memory demand on both versions' workspace
 tasks. `--estimates defaults` compares each release's end-user defaults instead.
 Keep these comparisons separate. The measured wall interval includes impact
-planning, admission, commands, post-verification, store publication, final pruning,
-and lease teardown. The stopping timestamp is taken as soon as the public
+planning, admission, commands, post-verification, store publication, and owner teardown. The stopping timestamp is taken as soon as the public
 invocation returns; receipt/identity validation and fixture creation/priming
 are outside that interval.
 
@@ -106,13 +105,13 @@ Physical NDJSON contains source version/commit/dirty state, seed, fixture manife
 expected/actual work, explicit options, OS/toolchain/capacity/scope, full wall time,
 per-command execution/queue time, max concurrent commands, advisory reserved mCPU
 and MiB, dynamic baseline/headroom/reservations/sample debits, admission reasons,
-memory/pressure probe counts and time, and impact file/Git/inspector/index counters
+memory/pressure probe counts and time, and impact file/Git/inspector counters
 when available. Raw events and command logs are stored next to the output in
 `logs/`, with a unique `run_id` directory per invocation so sweep entries retain
 their own files. The console and comparison script show median, range and sample count.
 
 Every unavailable counter has a null value and a reason. Impact counters are
-emitted before lease teardown, so they do not invent a final prune count; full wall
+emitted before owner teardown; full wall
 time includes it. `--telemetry` adds two scope-validated pressure samples outside
 the timed interval and reports that overhead separately. Off by default, this does
 not add hidden pressure polling to nominal runs. Event collection remains enabled
@@ -159,7 +158,7 @@ raw records, per-arm logs and a comparison under `.blitz/bench/default-ab-*`.
 The default arms require matching actual child argv, project directory, selected
 Mix environment, toolchain and scheduler counts, source-file manifests,
 compiled outputs and test receipts. The candidate must also have current exact
-v2 evidence after the measured call; this read-only verification is not timed.
+current v3 evidence after the measured call; this read-only verification is not timed.
 Command resource estimates are recorded as resolved requests, not measurements.
 Diagnostic events include monotonic sink-observation timestamps for scheduler
 admission/completion intervals, not exact kernel process start/exit times.

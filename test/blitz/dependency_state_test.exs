@@ -4,7 +4,6 @@ defmodule Blitz.DependencyStateTest do
   import Blitz.TestSupport.DependencyFixture
   alias Blitz.LocalLock
   alias Blitz.MixWorkspace.DependencyState
-  alias Blitz.MixWorkspace.InspectorSession
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.{Hash, Store}
@@ -19,7 +18,7 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
-  test "one paired session evaluates distinct projects and contexts in either order", %{
+  test "fresh children evaluate distinct projects and contexts in either order", %{
     root: root
   } do
     for project <- ["a", "b"] do
@@ -51,7 +50,7 @@ defmodule Blitz.DependencyStateTest do
 
     for order <- [order, Enum.reverse(order)] do
       table = LocalLock.new_table(:session_test)
-      opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
+      opts = [counters: table, inherited_env: System.get_env()]
 
       try do
         for {project, env} <- order do
@@ -75,81 +74,32 @@ defmodule Blitz.DependencyStateTest do
                    MixInspector.decode_response(JSON.encode!(wrong), effective.cd)
         end
 
-        assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 1
-        assert :ets.lookup_element(table, :inspector_requests, 2) == length(order)
-        assert InspectorSession.retained?(table)
+        assert :ets.lookup_element(table, :inspector_subprocesses, 2) == length(order)
       after
-        InspectorSession.close(table)
-        refute InspectorSession.retained?(table)
         LocalLock.delete_table(table)
       end
     end
   end
 
   @tag skip: @inspection_skip
-  test "a timed-out retained request closes the session before another evaluation", %{root: root} do
+  test "a timed-out fresh inspection does not contaminate the next child", %{root: root} do
     fixture(root, "a", [])
     fixture(root, "b", [], extra: ~s|build_path: (Process.sleep(2000); "_build"),|)
-    table = LocalLock.new_table(:session_timeout)
-    opts = [session_owner: table, counters: table]
+    table = LocalLock.new_table(:fresh_timeout)
+    opts = [counters: table]
 
     try do
       assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
 
-      [{:inspector_session, %{pid: pid, directory: directory}}] =
-        :ets.lookup(table, :inspector_session)
-
-      assert {:unknown, :inspector_session_timeout} =
+      assert {:unknown, _} =
                MixInspector.inspect(
                  command(root, "b"),
                  Keyword.put(opts, :inspector_timeout, 100)
                )
 
-      refute InspectorSession.retained?(table)
-      refute Process.alive?(pid)
-      refute File.exists?(directory)
       assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
-      assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
+      assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 3
     after
-      InspectorSession.close(table)
-      LocalLock.delete_table(table)
-    end
-  end
-
-  @tag skip: @inspection_skip
-  test "an unexpected started application invalidates the retained session", %{root: root} do
-    fixture(root, "a", [])
-    fixture(root, "b", [])
-    mixfile = Path.join(root, "b/mix.exs")
-
-    File.write!(
-      mixfile,
-      """
-      :ok = :application.load({:application, :blitz_fixture_leak,
-        [description: ~c"Fixture", vsn: ~c"1", modules: [], registered: [],
-         applications: [:kernel, :stdlib]]})
-      :ok = Application.start(:blitz_fixture_leak)
-      """ <> File.read!(mixfile)
-    )
-
-    table = LocalLock.new_table(:session_application)
-    opts = [session_owner: table, counters: table]
-
-    try do
-      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
-
-      [{:inspector_session, %{pid: pid, directory: directory}}] =
-        :ets.lookup(table, :inspector_session)
-
-      assert {:unknown, :inspector_session_exit} = MixInspector.inspect(command(root, "b"), opts)
-      refute InspectorSession.retained?(table)
-      refute Process.alive?(pid)
-      refute File.exists?(directory)
-
-      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
-      assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
-    after
-      InspectorSession.close(table)
       LocalLock.delete_table(table)
     end
   end
@@ -208,7 +158,7 @@ defmodule Blitz.DependencyStateTest do
         "digest" => Hash.hash("inspection-observation", invalid)
     }
 
-    Store.with_lease(store, fn leased ->
+    Store.with_owner(store, fn leased ->
       Store.put_inspection!(leased, slot, corrupt)
     end)
 
@@ -655,19 +605,17 @@ defmodule Blitz.DependencyStateTest do
   defp persist_inspection(store, memo, command, observation) do
     input = Hash.hash("test-inspection-input", :fixture)
 
-    Store.with_lease(store, fn leased ->
-      Store.with_worker(leased, fn worker ->
-        opts = [memo: memo, inspection_store: worker]
+    Store.with_owner(store, fn leased ->
+      opts = [memo: memo, inspection_store: leased]
 
-        assert :ok =
-                 MixInspector.cache_observation(command, observation, input, opts, :fresh)
+      assert :ok =
+               MixInspector.cache_observation(command, observation, input, opts, :fresh)
 
-        [{{:mix_inspection, slot}, {:ok, record}}] =
-          :ets.match_object(memo, {{:mix_inspection, :_}, :_})
+      [{{:mix_inspection, slot}, {:ok, record}}] =
+        :ets.match_object(memo, {{:mix_inspection, :_}, :_})
 
-        assert {:ok, ^record} = Store.inspection(store, slot)
-        {slot, record}
-      end)
+      assert {:ok, ^record} = Store.inspection(store, slot)
+      {slot, record}
     end)
   end
 end
@@ -679,7 +627,6 @@ defmodule Blitz.DependencyState2Test do
   alias Blitz.LocalLock
   alias Blitz.MixWorkspace.Acquisition
   alias Blitz.MixWorkspace.DependencyState
-  alias Blitz.MixWorkspace.InspectorSession
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.Hash
@@ -746,16 +693,32 @@ defmodule Blitz.DependencyState2Test do
         "resolution_lockfile" => nil
       }
 
-      assert {:ok, decoded} =
-               InspectorSession.request(
-                 command,
-                 command.cd,
-                 pair,
-                 request,
-                 script,
-                 [],
-                 &MixInspector.decode_response(JSON.encode!(&1), command.cd)
-               )
+      response = Path.join(directory, "response.json")
+
+      File.write!(
+        response <> ".request",
+        JSON.encode!(
+          Map.merge(request, %{
+            "request_id" => "bootstrap-test",
+            "inspector_runtime" => artifact.runtime
+          })
+        )
+      )
+
+      File.write!(response <> ".beam", artifact.beam, [:binary])
+
+      child =
+        Command.new(%{
+          id: "bootstrap",
+          command: pair.elixir,
+          args: [script, "--", response],
+          cd: command.cd,
+          env: command.env
+        })
+
+      assert {:ok, _} = Probe.execute(child)
+      assert {:ok, bytes} = Probe.read(response, 8 * 1024 * 1024)
+      assert {:ok, decoded} = MixInspector.decode_response(bytes, command.cd)
 
       decoded
     end)
@@ -820,7 +783,7 @@ defmodule Blitz.DependencyState2Test do
 
     for order <- [requests, Enum.reverse(requests)] do
       table = LocalLock.new_table(:hex_session)
-      opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
+      opts = [counters: table, inherited_env: System.get_env()]
 
       try do
         for {effective, expected} <- order do
@@ -830,11 +793,8 @@ defmodule Blitz.DependencyState2Test do
           assert required_apps(scope) == expected
         end
 
-        assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 1
-        assert :ets.lookup_element(table, :inspector_requests, 2) == length(order)
-        assert InspectorSession.retained?(table)
+        assert :ets.lookup_element(table, :inspector_subprocesses, 2) == length(order)
       after
-        InspectorSession.close(table)
         LocalLock.delete_table(table)
       end
     end
@@ -1220,7 +1180,7 @@ defmodule Blitz.DependencyState4Test do
     fixture(root, "a", [])
     File.write!(Path.join(root, "a/mix.exs"), "receive do\n  :never -> :ok\nend\n")
 
-    assert {:unknown, :inspector_session_timeout} =
+    assert {:unknown, {:probe_exit, :timeout, nil}} =
              MixInspector.inspect(command(root, "a"), inspector_timeout: 150)
 
     assert {:unknown, {:probe_exit, :timeout, nil}} =

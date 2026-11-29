@@ -43,10 +43,10 @@ spec; an unnecessary conditional slot is not an occurrence. Dry-run may add
 outcomes before raising aggregate `Blitz.Error`.
 
 Outer options are `dry_run`, `force`, `only_projects`, `changed_files`, `base`,
-`head`, `store_dir`, `retention`, `impact_policy`, `command_mapper`,
+`head`, `store_dir`, `impact_policy`, `command_mapper`,
 `command_mapper_cache_key`, `runner_opts` and `explain`. Unknown keys fail.
 Per-spec overrides are limited to `force`, `only_projects`, `command_mapper` and
-`command_mapper_cache_key`. Runner/store/retention/ref/change/policy settings are
+`command_mapper_cache_key`. Runner/store/ref/change/policy settings are
 run-wide. `runner_opts` accepts the exact `Blitz.run/2` options; impact defaults
 `fail_fast?: true`, while an explicit false enables collect-all.
 
@@ -55,7 +55,7 @@ removing dependencies from fingerprints. `force` applies to selected real tasks
 and defeats hits, but does not create an unnecessary fetch. `changed_files`
 provides explanation, not proof of unchanged current bytes. Invalid explicit
 Git refs disable reuse even when an older matching record exists. `base/head`
-never replace worktree inspection. Dry-run never creates state, takes a write lease or starts an inspector.
+never replace worktree inspection. Dry-run never creates state, takes ownership or starts an inspector.
 `explain: true` prints decision reasons and requests runner trace unless a caller
 explicitly set diagnostics.
 
@@ -125,7 +125,7 @@ an advisory plan. At readiness, a missing prerequisite yields a real acquisition
 verified success reprepares the dependent occurrence. A validated skip releases same-ID
 successors without creating a `Result`. Independent monitored preparation and
 finalization workers perform snapshots and isolated Mix inspection under the
-same CPU/memory policy; store publication is serialized by the lease owner.
+same CPU/memory policy; store publication is serialized by the invocation owner.
 Configuration observations and current facts may be reused with their guards
 (see Test state). Child completions, owner shutdown, deadlines, heartbeats
 and fail-fast remain responsive while that work runs. Actual OS completion
@@ -141,7 +141,7 @@ unrelated evidence. Unknown-scope callbacks and custom writers conservatively
 fence/invalidate all affected work. Known scoped writers revoke their owned project scope; dependent tasks must
 establish their current closure before reusing evidence. Unrelated and unchanged
 unselected scopes need not be erased. `read_only?: true` on an unkeyed task
-asserts read-only inputs without granting a reusable result. See [Test state](test_state.md) for keys and leases.
+asserts read-only inputs without granting a reusable result. See [Test state](test_state.md) for keys and ownership.
 
 Internal input-oriented conflicts order related readers/writers: an earlier
 formatter or acquisition must finish before a dependent reader is skipped or

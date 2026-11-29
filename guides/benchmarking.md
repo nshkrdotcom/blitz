@@ -232,7 +232,7 @@ human comparison. Records include source version/commit/dirty state, seed and
 fixture manifest, expected and actual work, options, OS/toolchain/capacity/scope,
 parent schedulers, wall time, command and queue durations, concurrency, resource
 reservations, memory baseline/headroom/debits, admission reasons, and available
-planning/file/Git/inspector/index/pressure counters. Missing observations use null
+planning/file/Git/inspector/pressure counters. Missing observations use null
 with a reason. Reservations and wrapper RSS are not workload memory measurements.
 
 The `output_processing` record reports observed chunks, raw bytes, completed
@@ -244,8 +244,7 @@ reason instead of substituting zeros.
 
 The timed interval includes planning, queueing, execution, post-verification,
 publication/pruning, and completion validation. Fixture creation and warming are
-reported separately. Impact counters are captured before lease teardown; the
-harness does not invent a final prune counter, although the full wall interval
+reported separately. Impact counters are captured before owner teardown; the full wall interval
 includes teardown. Optional telemetry probes run outside the interval and report
 their overhead. Event collection measures its own sink time. Compare diagnostics
 off/on with otherwise equivalent work to quantify its cost.
@@ -261,7 +260,7 @@ repeats when noise overlaps a gate. Investigate nominal median wall regressions
 above 10% or trustworthy peak-memory increases above 20% against equal baseline
 work. Isolate inspection/planning, scheduling, and storage costs; fix avoidable
 regressions and rerun. Document any measured correctness-required tradeoff. Check
-actual reductions in redundant file reads, index scans, and repeated acquisition
+actual reductions in redundant file reads, redundant metadata reads, and repeated acquisition
 instead of making unmeasured speed claims.
 
 Correctness remains mandatory: no unsafe skip, extra OOM, misclassified exit or

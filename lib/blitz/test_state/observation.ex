@@ -1,82 +1,114 @@
 defmodule Blitz.TestState.Observation do
   @moduledoc false
-
   alias Blitz.LocalLock
 
-  # The table is owned by the invocation (or by a standalone observation).
-  # A completion boundary is advanced before post-command verification. A
-  # read that started before that boundary cannot certify the terminal result.
-  def boundary(table), do: :ets.update_counter(table, :read_boundary, 1, {:read_boundary, 0})
-
-  def invalidate(opts) do
+  def invalidate(opts, roots \\ :all) do
     if table = opts[:observation_cache] do
-      :ets.update_counter(table, :mutation_generation, 1, {:mutation_generation, 0})
+      case roots do
+        :all ->
+          :ets.update_counter(table, :opaque_epoch, 1, {:opaque_epoch, 0})
+
+        roots ->
+          Enum.each(roots, fn root ->
+            key = {:root_epoch, Path.expand(root)}
+            :ets.update_counter(table, key, 1, {key, 0})
+          end)
+      end
     end
 
     :ok
   end
 
-  def read(opts, identity, fun), do: read_composite(opts, identity, fn _opts -> fun.() end)
+  def read(opts, identity, fun), do: read_composite(opts, identity, fn _ -> fun.() end)
 
-  # A composed observation is only as fresh as its oldest fact. The read's
-  # starting boundary is propagated into every nested fact selection.
   def read_composite(opts, identity, fun) do
     case opts[:observation_cache] do
-      nil -> {fun.(opts), :read}
-      table -> locked_read(table, identity, opts, fun)
+      nil ->
+        {fun.(opts), :read}
+
+      table ->
+        key = {:input_fact, identity}
+
+        LocalLock.with_lock(table, {__MODULE__, key}, fn ->
+          before = epochs(table, identity)
+
+          case :ets.lookup(table, key) do
+            [{^key, ^before, value}] ->
+              if opts[:fresh_observation?],
+                do: refresh(table, key, identity, before, opts, fun),
+                else: {value, :cached}
+
+            _ ->
+              refresh(table, key, identity, before, opts, fun)
+          end
+        end)
     end
   end
+
+  defp refresh(table, key, identity, before, opts, fun) do
+    value = fun.(opts)
+    if epochs(table, identity) == before, do: :ets.insert(table, {key, before, value})
+    {value, :read}
+  end
+
+  defp epochs(table, identity) do
+    paths = fact_paths(identity)
+    opaque = :ets.update_counter(table, :opaque_epoch, 0, {:opaque_epoch, 0})
+
+    roots =
+      :ets.match_object(table, {{:root_epoch, :_}, :_})
+      |> Enum.filter(fn {{:root_epoch, root}, _} -> Enum.any?(paths, &overlap?(&1, root)) end)
+      |> Enum.sort()
+
+    {opaque, roots}
+  end
+
+  defp fact_paths({:file_content, path, _signature}), do: [path]
+  defp fact_paths({:explicit_inputs, _root, paths, _selection}), do: paths
+
+  defp fact_paths({:project, root, selection}) do
+    paths =
+      selection
+      |> Keyword.drop([:declared_roots, :excluded_paths, :store_dir, :git_options])
+      |> absolute_paths()
+
+    [root | paths]
+  end
+
+  defp fact_paths(identity), do: absolute_paths(identity)
+
+  defp absolute_paths(value) when is_binary(value),
+    do: if(Path.type(value) == :absolute, do: [value], else: [])
+
+  defp absolute_paths(value) when is_tuple(value),
+    do: value |> Tuple.to_list() |> absolute_paths()
+
+  defp absolute_paths(value) when is_list(value), do: Enum.flat_map(value, &absolute_paths/1)
+  defp absolute_paths(value) when is_map(value), do: value |> Map.to_list() |> absolute_paths()
+  defp absolute_paths(_), do: []
+
+  defp overlap?(a, b),
+    do: a == b or String.starts_with?(a, b <> "/") or String.starts_with?(b, a <> "/")
 
   def immutable(opts, identity, fun) do
     case opts[:memo] do
-      nil -> fun.()
-      table -> immutable_read(table, {:invocation_fact, identity}, fun)
+      nil ->
+        fun.()
+
+      table ->
+        key = {:invocation_fact, identity}
+
+        LocalLock.with_lock(table, {__MODULE__, key}, fn ->
+          case :ets.lookup(table, key) do
+            [{^key, value}] ->
+              value
+
+            [] ->
+              value = fun.()
+              :ets.insert(table, {key, value})
+              value
+          end
+        end)
     end
   end
-
-  defp immutable_read(table, key, fun) do
-    LocalLock.with_lock(table, {__MODULE__, key}, fn -> immutable_fact(table, key, fun) end)
-  end
-
-  defp immutable_fact(table, key, fun) do
-    case :ets.lookup(table, key) do
-      [{^key, value}] ->
-        value
-
-      [] ->
-        value = fun.()
-        :ets.insert(table, {key, value})
-        value
-    end
-  end
-
-  defp locked_read(table, identity, opts, fun) do
-    key = {:input_fact, identity}
-    minimum = opts[:observation_minimum] || 0
-
-    LocalLock.with_lock(table, {__MODULE__, key}, fn ->
-      input_fact(table, key, minimum, opts, fun)
-    end)
-  end
-
-  defp input_fact(table, key, minimum, opts, fun) do
-    generation = counter(table, :mutation_generation)
-
-    case :ets.lookup(table, key) do
-      [{^key, ^generation, start, value}] when start >= minimum ->
-        {value, :cached}
-
-      _other ->
-        start = max(minimum, counter(table, :read_boundary))
-        value = fun.(Keyword.put(opts, :observation_minimum, start))
-
-        if generation == counter(table, :mutation_generation) do
-          :ets.insert(table, {key, generation, start, value})
-        end
-
-        {value, :read}
-    end
-  end
-
-  defp counter(table, key), do: :ets.update_counter(table, key, 0, {key, 0})
 end

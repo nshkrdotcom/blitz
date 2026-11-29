@@ -4,7 +4,7 @@ defmodule Mix.Tasks.Blitz.Workspace.Impact do
   alias Blitz.MixWorkspace
 
   @moduledoc """
-  Run a configured workspace task using current exact v2 evidence.
+  Run a configured workspace task using current exact v3 evidence.
   Dry-run is provisional and never writes state. `--explain` shows decision
   reasons and enables runner trace unless diagnostics are explicitly set.
 
@@ -12,15 +12,14 @@ defmodule Mix.Tasks.Blitz.Workspace.Impact do
 
       mix blitz.workspace.impact test --dry-run
       mix blitz.workspace.impact compile --base main --head HEAD
-      mix blitz.workspace.impact test --store-dir /tmp/blitz-test-state --retention audit
+      mix blitz.workspace.impact test --store-dir /tmp/blitz-test-state
       mix blitz.workspace.impact --dry-run test -- --seed 0
       mix blitz.workspace.impact test --force --blitz-timeout 120000 -- --seed 0
 
   Before `--`, accept one task and only `--dry-run`, `--force`/`-f`,
-  `--explain`, `--base`, `--head`, `--store-dir`, `--retention compact|audit`,
-  and the shared `mix blitz.workspace` reserved runner switches. Unknown
+  `--explain`, `--base`, `--head`, `--store-dir`, and the shared `mix blitz.workspace` reserved runner switches. Unknown
   flags and extra positionals are errors. Child arguments must follow `--`.
-  Explicit store directories resolve to a `v2` subdirectory.
+  Explicit store directories resolve to a `v3` subdirectory.
   """
 
   @shortdoc "Run a Blitz workspace task with impact-aware skipping"

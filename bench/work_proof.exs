@@ -135,7 +135,7 @@ defmodule Blitz.Bench.WorkProof do
       Enum.all?(["_build", "deps"], &(!File.exists?(Path.join([root, project, &1]))))
     end) and
       Enum.all?(
-        ~w(test_state_v1 test_state_v2),
+        ~w(test_state_v1 test_state_v2 test_state_v3),
         &(!File.exists?(Path.join([root, ".blitz", &1])))
       )
   end
@@ -195,7 +195,7 @@ defmodule Blitz.Bench.WorkProof do
       mismatch(
         reason,
         not candidate? or not exact? or exact.status == "passed",
-        "current exact v2 evidence differs"
+        "current exact evidence differs"
       )
 
     %{
@@ -275,8 +275,8 @@ defmodule Blitz.Bench.WorkProof do
     File.regular?(Path.join([command.env["MIX_BUILD_PATH"], "lib", app, "ebin", module]))
   end
 
-  # Only the candidate owns exact v2 identities. Inspect them after the timed
-  # invocation using the read-only advisory path and the actual published index.
+  # Only the candidate owns exact current identities. Inspect them after the timed
+  # invocation using the read-only advisory path and the actual published record.
   defp exact_evidence(fixture, outcome) do
     latest =
       Map.new(fixture[:prime_records] || [], &{key(&1), &1})
@@ -294,13 +294,12 @@ defmodule Blitz.Bench.WorkProof do
 
         passed =
           case lookup do
-            {:ok, index} ->
+            {:ok, evidence} ->
               decision.decision == :skip and decision.coverage_source == :exact_task_state and
-                index.status == "passed" and index.reusable == true and is_map(record) and
+                evidence.status == "passed" and evidence.reusable == true and is_map(record) and
                 record.status == "passed" and record.reusable == true and
-                index.latest_result_id == record.result_id and
-                index.task_state_hash == record.task_state_hash and
-                index.command_hash == record.command_hash
+                evidence.task_state_hash == record.task_state_hash and
+                identity.command_hash == record.command_hash
 
             _ ->
               false
@@ -312,7 +311,7 @@ defmodule Blitz.Bench.WorkProof do
           decision: decision.decision,
           coverage_source: decision.coverage_source,
           reason: decision.reason,
-          index: lookup,
+          evidence: lookup,
           passed: passed
         }
       end

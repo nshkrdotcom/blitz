@@ -41,9 +41,9 @@ defmodule Blitz.TestSupport.RunnerFixture do
   end
 
   def run(stages, opts \\ []) do
-    case Runner.run_with_adapter(stages, opts, nil, %{}, provider: provider()) do
-      {:ok, grouped, _outcomes} -> {:ok, grouped}
-      {:error, error, grouped, _outcomes} -> {:error, error, grouped}
+    case Runner.run(stages, opts, provider: provider()) do
+      {:ok, grouped} -> {:ok, grouped}
+      {:error, error, grouped} -> {:error, error, grouped}
     end
   end
 end

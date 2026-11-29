@@ -116,11 +116,10 @@ defmodule Blitz.LocalLockTest do
       end)
 
     assert_receive :old_read_started, 5_000
-    minimum = Observation.boundary(table)
 
     second =
       Task.async(fn ->
-        Observation.read(Keyword.put(opts, :observation_minimum, minimum), :fact, fn -> :new end)
+        Observation.read(Keyword.put(opts, :fresh_observation?, true), :fact, fn -> :new end)
       end)
 
     await_queue(table, {Observation, {:input_fact, :fact}}, 2)
@@ -154,6 +153,17 @@ defmodule Blitz.LocalLockTest do
     assert :ets.lookup(table, {:input_fact, :fact}) == []
     assert Observation.read(opts, :fact, fn -> :new end) == {:new, :read}
     assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
+  end
+
+  test "scoped invalidation leaves unrelated input facts reusable", %{table: table} do
+    opts = [observation_cache: table]
+    a = {:file_content, "/scope/a/file", :signature}
+    b = {:file_content, "/scope/b/file", :signature}
+    assert Observation.read(opts, a, fn -> :a end) == {:a, :read}
+    assert Observation.read(opts, b, fn -> :b end) == {:b, :read}
+    assert :ok = Observation.invalidate(opts, ["/scope/a"])
+    assert Observation.read(opts, a, fn -> :new end) == {:new, :read}
+    assert Observation.read(opts, b, fn -> :unexpected end) == {:b, :cached}
   end
 
   test "a killed observation worker cannot publish or strand the next reader", %{table: table} do

@@ -4,7 +4,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   import Kernel, except: [inspect: 1, inspect: 2]
 
   alias Blitz.Command
-  alias Blitz.MixWorkspace.{InspectorSession, IsolatedInspector}
+  alias Blitz.MixWorkspace.{Environment, IsolatedInspector}
   alias Blitz.TestState.{FileFingerprint, Hash, Observation, Probe, Store}
 
   @schema "blitz-mix-inspection-v2-config"
@@ -37,7 +37,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
           {:ok, observation, {:cached, record}}
 
         :miss ->
-          observe_cache_miss(command, root, pair, restriction, opts)
+          observe_cache_miss(command, root, pair, restriction, slot, cache_key, opts)
       end
     end
   rescue
@@ -46,22 +46,48 @@ defmodule Blitz.MixWorkspace.MixInspector do
     :exit, _reason -> {:unknown, :inspector_exit}
   end
 
-  defp observe_cache_miss(command, root, pair, restriction, opts) do
-    if opts[:cached_only?] do
-      {:unknown, :inspection_cache_miss}
-    else
-      observe_fresh(command, root, pair, restriction, opts)
+  defp observe_cache_miss(command, root, pair, restriction, slot, key, opts) do
+    cond do
+      opts[:cached_only?] ->
+        {:unknown, :inspection_cache_miss}
+
+      opts[:dispatch_inspection?] ->
+        case :ets.lookup(opts[:memo], {:inspection_reply, slot}) do
+          [{{:inspection_reply, ^slot}, ^key, result, _root, before}] ->
+            if before == opts[:inspection_before],
+              do: finish_observation(command, result, opts),
+              else: {:unknown, :inspection_mutated_inputs}
+
+          [{{:inspection_reply, ^slot}, _old, _result, _root, _before}] ->
+            {:unknown, :inspection_inputs_changed}
+
+          [] ->
+            throw(
+              {:inspection_required,
+               %{
+                 slot: slot,
+                 key: key,
+                 root: root,
+                 command: command,
+                 pair: pair,
+                 restriction: restriction,
+                 opts: opts
+               }}
+            )
+        end
+
+      true ->
+        result = run_inspector(command, root, pair, restriction, opts)
+        Observation.invalidate(opts, [root | List.wrap(opts[:workspace_invalidators])])
+        finish_observation(command, result, opts)
     end
   end
 
-  defp observe_fresh(command, root, pair, restriction, opts) do
-    result =
-      try do
-        run_inspector(command, root, pair, restriction, opts)
-      after
-        FileFingerprint.reset_observation(opts)
-      end
+  def execute_request(request) do
+    run_inspector(request.command, request.root, request.pair, request.restriction, request.opts)
+  end
 
+  defp finish_observation(command, result, opts) do
     case result do
       {:ok, observation} ->
         unless Keyword.get(opts, :defer_cache, false) do
@@ -76,7 +102,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   end
 
   defp explicit_context(command, opts) do
-    case Map.get(InspectorSession.effective_env(command, opts), "MIX_ENV") do
+    case Map.get(Environment.effective(command, opts), "MIX_ENV") do
       env when is_binary(env) and byte_size(env) > 0 -> :ok
       _other -> {:unknown, :unresolved_mix_cli_environment}
     end
@@ -208,7 +234,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   @spec toolchain(Command.t(), keyword()) :: {:ok, map()} | {:unknown, term()}
   def toolchain(command, opts \\ []) do
-    env = InspectorSession.effective_env(command, opts)
+    env = Environment.effective(command, opts)
 
     relative_path? =
       Enum.any?(String.split(env["PATH"] || "", ":"), &(Path.type(&1) != :absolute))
@@ -218,7 +244,10 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
     cwd = if relative_path? or relative_command?, do: command.cd
     key = {:paired_toolchain, command.command, cwd, env["PATH"]}
-    Observation.immutable(opts, key, fn -> read_toolchain(command) end)
+
+    Observation.immutable(opts, key, fn ->
+      read_toolchain(Environment.execution_command(command, opts))
+    end)
   end
 
   defp read_toolchain(command) do
@@ -281,17 +310,70 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp acquisition_args(_args, _restriction), do: {:unknown, :unsupported_acquisition_arguments}
 
   defp run_inspector(command, root, pair, restriction, opts) do
-    payload = request(command, restriction, opts)
+    Probe.with_temp(fn directory ->
+      response = Path.join(directory, "response.json")
 
-    InspectorSession.request(command, root, pair, payload, @script, opts, fn decoded ->
-      with :ok <- validate_response(decoded, root) do
-        {:ok, Map.put(decoded, "toolchain_identity", pair.identity)}
-      end
+      request =
+        command
+        |> request(restriction, opts)
+        |> Map.put("inspector_runtime", pair.inspector_runtime)
+        |> Map.put("request_id", Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false))
+
+      File.write!(response <> ".request", JSON.encode!(request))
+      File.write!(response <> ".beam", pair.inspector_beam, [:binary, :exclusive])
+      increment(opts, :inspector_subprocesses)
+
+      child =
+        Command.new(%{
+          id: "blitz-mix-inspector",
+          command: pair.elixir,
+          args: [@script, "--", response],
+          cd: root,
+          env: command.env,
+          resources: %{cpu: 1, memory_mib: 384}
+        })
+
+      read_inspection(
+        Environment.execution_command(child, opts),
+        response,
+        root,
+        pair,
+        request,
+        opts
+      )
     end)
   end
 
+  defp read_inspection(child, response, root, pair, request, opts) do
+    with {:ok, _result} <- execute_inspector(child, opts),
+         {:ok, bytes} <- Probe.read(response, @maximum_response),
+         {:ok, decoded} <- decode_response(bytes, root),
+         true <- decoded["request_id"] == request["request_id"],
+         true <- decoded["context"]["env"] == request["mix_env"],
+         true <- decoded["context"]["target"] == (request["mix_target"] || "host"),
+         true <- decoded["toolchain"] == decoded["runtime"] do
+      {:ok,
+       decoded
+       |> Map.drop(["request_id", "runtime"])
+       |> Map.put("toolchain_identity", pair.identity)}
+    else
+      false -> {:unknown, :inspection_context_mismatch}
+      other -> other
+    end
+  end
+
+  defp execute_inspector(child, opts) do
+    started = System.monotonic_time(:millisecond)
+
+    try do
+      Probe.execute(child, timeout: Keyword.get(opts, :inspector_timeout, 10_000))
+    after
+      increment(opts, :inspector_process_ms, System.monotonic_time(:millisecond) - started)
+    end
+  end
+
   defp request(command, restriction, opts) do
-    env = InspectorSession.effective_env(command, opts)
+    env = Environment.effective(command, opts)
 
     %{
       "schema" => @schema,
@@ -305,7 +387,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   end
 
   defp decode_json(bytes) do
-    case JSON.decode(bytes) do
+    case Blitz.TestState.Json.decode(bytes) do
       {:ok, decoded} when is_map(decoded) -> {:ok, decoded}
       _other -> {:unknown, :malformed_inspector_json}
     end
@@ -608,7 +690,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp cache_slot(command, root, restriction, opts) do
     Hash.hash("mix-inspection-slot", {
       root,
-      InspectorSession.effective_env(command, opts),
+      Environment.selected(command, opts),
       configuration_args(command),
       restriction,
       Keyword.get(opts, :resolution_lockfile),
@@ -664,10 +746,9 @@ defmodule Blitz.MixWorkspace.MixInspector do
       :ets.insert(table, {{:mix_inspection, slot}, {:ok, record}})
     end
 
-    # Only a live authorized worker may publish. Plans never write a cache.
+    # Only the owner publishes. Workers return candidate records.
     case Keyword.get(opts, :inspection_store) do
-      %Store{lease: lease, worker_token: token} = store
-      when is_pid(lease) and is_reference(token) ->
+      %Store{owner: owner} = store when is_pid(owner) ->
         # Raw dependency declarations can contain credentials. Keep observations
         # with explicit dependency environments in the invocation-local memo only.
         observation = record["observation"]
@@ -680,7 +761,13 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
         if Enum.all?(declarations, &(&1["system_env"] == [])) and
              byte_size(JSON.encode!(record)) < @maximum_response - 1 do
-          Store.put_inspection!(store, slot, record)
+          if owner == self() do
+            Store.put_inspection!(store, slot, record)
+          else
+            Process.put(:blitz_pending_inspections, [
+              {slot, record} | Process.get(:blitz_pending_inspections, [])
+            ])
+          end
         end
 
       _other ->
@@ -700,7 +787,8 @@ defmodule Blitz.MixWorkspace.MixInspector do
       :counters,
       :git_options,
       :observation_cache,
-      :observation_minimum,
+      :fresh_observation?,
+      :metadata_only?,
       :extra_config_inputs
     ]) ++
       [declared_roots: Enum.sort(Enum.uniq(List.wrap(opts[:active_roots]) ++ roots))]
@@ -727,7 +815,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
     roots = Enum.map(required, & &1["path"])
 
     remote_opts =
-      Keyword.take(opts, [:store_dir, :counters, :observation_cache, :observation_minimum]) ++
+      Keyword.take(opts, [:store_dir, :counters, :observation_cache, :fresh_observation?]) ++
         [declared_roots: Enum.uniq(roots)]
 
     path_opts = path_project_opts(observation, opts)

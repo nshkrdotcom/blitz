@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — Pass 1 candidate
+
+- Extract a generic dynamically fed Scheduler; keep raw same-ID/result policy in
+  Runner and workspace readiness/evidence policy in Impact.
+- Replace retained inspection with resource-admitted fresh subprocesses and
+  guarded independent metadata reuse.
+- Start cold v3 current-variant records with owner-only publication, pending
+  replacement and scoped revocation; leave v1/v2 state untouched.
+- Narrow environment identity to relevant and declared keys while passing the
+  full effective environment. Separate stable command variant and current input.
+- Remove audit/retention/prune and retained session machinery. Adapt maintained
+  harness interfaces; full runtime quality and performance qualification pending.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

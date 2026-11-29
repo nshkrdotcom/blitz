@@ -1,50 +1,44 @@
 # Test state
 
 Blitz stores validation evidence, not build artifacts. A skip requires known,
-complete current semantic inputs, a matching latest passed index, the required
+complete current semantic inputs, a matching current passed record, the required
 materialization and no force or opt-out. Neither root Git cleanliness nor an
 old successful pipeline can replace this check.
 
-## One v2 authority
+## One v3 authority
 
-The default root is `.blitz/test_state_v2`. An explicit `store_dir` always
-resolves to `<store_dir>/v2`, irrespective of existing files. V1 stores are never
-read, migrated, deleted or used as fallback.
+The default root is `.blitz/test_state_v3`. An explicit `store_dir` resolves to
+`<store_dir>/v3`. V1 and v2 stores are never read, migrated, deleted or used as
+fallback.
 
 ```text
-.blitz/test_state_v2/
-  indexes/by_task_state/sha256_<64 hex>.json
-  publication_sequence.json
-  .lease/owner.json
-  results.ndjson                  # audit retention only
-  commits/<commit>.ndjson          # audit retention only, if commit known
+.blitz/test_state_v3/
+  .owner/owner.json
+  workspaces/<workspace-hash>/
+    records/<project-hash>/<task-hash>/<command-variant-hash>.json
+    inspection/<context-hash>.json
 ```
 
-Only the structurally validated per-state JSON file authorizes coverage. Schema,
-workspace/project/task/hash/command identity, types, status, reusable flag,
-result ID and positive publication sequence must match. Missing, unreadable,
-malformed, truncated or incompatible records are misses. A quoted fake status
-inside output cannot authorize coverage. Hash path components are validated
-before filesystem access. Standard Elixir JSON handles ANSI, Unicode, quotes and
-all control characters; output tails with invalid UTF-8 are sanitized. Raw log
-files remain byte-exact.
+Only a structurally validated current record for the exact workspace, project,
+task and command variant can authorize reuse. Its current input hash must match.
+A new attempt replaces the previous input state for the variant; changing inputs
+back does not resurrect an older pass. Different variants coexist. Missing,
+unreadable, malformed, oversized or mismatched records are misses.
 
-| Index status | Reusable? | Meaning |
-| --- | --- | --- |
-| `pending` | false | Known state revoked before an attempt; crash cannot preserve old pass |
-| `passed` | true | Latest actual success with verified stable inputs/materialization |
-| `failed` | false | Latest failed attempt defeats prior coverage |
-| `unverified` | false | Success had changed/unknown inputs, was opted out, or scope was revoked |
+| Status | Meaning |
+| --- | --- |
+| `pending` | Attempt started or success could not be verified; never reusable |
+| `passed` | Verified stable inputs, required materialization and zero exit |
+| `failed` | Failed attempt; never reusable |
 
-A successful exit may be an audit `passed` record with `reusable: false`.
-Skipped or blocked work is never recorded as a new successful execution.
-Actual outcomes include separate child duration, queue wait, failure/admission
-reason and bounded output. Environment values are hashed, never persisted raw.
-Argv and output can still contain secrets; keep state and logs private.
+Skipped or blocked work does not publish success. Result summaries retain actual
+exit, queue wait, child duration and bounded output; persistent evidence contains
+only current identity, status and exit code. No argv, output or environment values
+are persisted in task records. Keep metadata and diagnostic logs private.
 
 ## Identity and scope
 
-Typed canonical SHA-256 hashes use the `blitz-test-state-v2` domain. Atom/string
+Typed canonical SHA-256 hashes use the `blitz-test-state-v3` domain. Atom/string
 keys, nil/false, tuple/list types and list ordering stay distinct. Unsupported
 opaque terms do not become a hash via `inspect`. Inputs include:
 
@@ -57,7 +51,7 @@ opaque terms do not become a hash via `inspect`. Inputs include:
   versions, plus declared consumer keys.
 
 Resource priors, priority, host budgets, timeout, diagnostics, presentation,
-output path, retention and store location are not semantic inputs. Changing only
+output path, store location are not semantic inputs. Changing only
 these advisory settings does not invalidate an exact passing task.
 
 Tracked and nonignored untracked files are inspected from each project's own
@@ -71,7 +65,7 @@ Symlinks outside declared inputs and undeclared submodules cannot silently hide
 inputs. File hashing streams bytes once into a shared category table per
 snapshot, with best-effort before/after identity checks and one retry. Category
 hashes project the same sorted, canonically encoded file entries without
-repeating entry serialization or changing the v2 hash representation.
+repeating entry serialization or changing the typed hash representation.
 
 Dependency declarations are evaluated through direct Mix project APIs in a
 lazy paired Elixir child. The fixed bootstrap loads the compiled inspector on
@@ -97,6 +91,16 @@ inspector. That context, and an unresolved project CLI target preference, runs
 without reusable evidence. Normal workspace construction supplies its explicit
 task environment. Inspection never rewrites the actual command to establish a hit.
 
+### Effective environment selection
+
+All children receive the full effective environment, captured once and overlaid
+with isolation, task and mapper changes (including nil unsets). Only identity
+selection is narrowed: Mix/Hex/Erlang/Elixir/ERTS/Rebar/locale prefixes, explicit
+path/home/XDG/language and native build/toolchain keys, every explicitly set or
+unset key, plus additive workspace and task `env_keys: ["DATABASE_URL"]`. Declare
+external environment inputs explicitly; absence and an empty string differ.
+Keys and typed values are hashed; raw values are not task evidence.
+
 ## Consumer keys and mutation
 
 All task env functions/MFAs require a nonempty `cache_key`, even capture-free
@@ -114,9 +118,8 @@ Blitz.MixWorkspace.Impact.run!(workspace, :test, [],
 ```
 
 A key is the consumer's promise to cover callback code, captures, external inputs
-and stable validation semantics. Changing the key changes identity. Unknown
-custom tasks and aliases use all owned files and dependency inputs; they cannot
-reuse without a key. A non-check formatter remains a writer regardless of key.
+and stable validation semantics. Changing the key changes identity. Unknown custom tasks and aliases require an explicit `read_only?: true`
+contract as well as a key for reuse; they use all owned files and dependencies. A non-check formatter remains a writer regardless of key.
 Inherited environment, databases, network state and arbitrary external reads are
 not inferred. Declare them, force execution, or set `cache?: false`.
 
@@ -124,8 +127,10 @@ Cache eligibility and mutation scope are separate. An opted-out known read-only
 validator invalidates its own project/task evidence. A known writer invalidates
 its owned project scope; dependent evidence is checked against its current
 transitive inputs, including unselected projects on their next invocation.
-An opaque unkeyed environment callback, mapper or custom writer conservatively
-invalidates the store and holds an internal mutation fence. Declare `read_only?: true`
+Env callbacks are trusted producers of environment values, not mutation hooks.
+An unkeyed environment callback disables reuse but does not itself imply a writer.
+An unknown mapper or custom writer conservatively revokes workspace records
+and holds an internal mutation fence. Declare `read_only?: true`
 when an unkeyed task and its callbacks do not mutate validation inputs; it
 still cannot reuse evidence without the required semantic keys. Ordinary
 independent read-only pipelines retain overlap.
@@ -134,7 +139,7 @@ At readiness, current inputs are checked and a known attempted key is marked
 pending before execution. After child completion, a monitored resource-accounted
 worker verifies inputs while same-ID and conflicting successors remain blocked.
 Stable validators may publish the pre-execution key only when both observations
-are known and equal. Changed/unknown inputs yield non-reusable audit success.
+are known and equal. Changed/unknown inputs yield non-reusable success.
 No post-pipeline rehash certifies untested state. Standard acquisition alone may
 publish a verified post-lock/materialization key if declarations/config/env stay
 stable. See [Impact CI](impact_ci.md).
@@ -153,10 +158,10 @@ or bootstrap/force when outputs are not explicitly declared.
 
 ## Configuration observations
 
-Live runs own a shared observation table and a lazy isolated inspector. Equal
-configuration contexts reuse validated normalized metadata in that table or
-in the v2 `inspection/` directory, subject to current configuration and path
-closure guards. Metadata is disposable and never authorizes a task skip by
+Live runs own a shared observation table. Equal configuration contexts reuse
+validated normalized metadata in that table or the workspace `inspection/`
+directory, subject to current configuration and path closure guards. On a miss,
+a fresh Elixir subprocess evaluates one context under Scheduler admission and exits. Metadata is disposable and never authorizes a task skip by
 itself. Older observation keys cannot match this configuration contract.
 
 Configuration is conventional by default: `mix.exs`, `mix.lock`, `config/`,
@@ -212,47 +217,27 @@ its validation decision. A known missing prerequisite yields real acquisition
 and the task is prepared again only after verification. Present prerequisites
 have no command or result occurrence. Advisory plans use existing guarded
 metadata only; a cache miss remains unknown, not an invented prerequisite or
-passing result. They do not start an inspector or take a lease.
+passing result. They do not start an inspector or take ownership.
 
-## Leases, ordering and retention
+## Ownership, ordering and invalidation
 
-Non-dry runs acquire an atomic local-filesystem `.lease` directory before
-planning/reuse/execution and hold it through finalization and any write-driven retention. Pure skips with
-no index publication do not trigger a retention scan. Contenders
-retry for up to five seconds, then fail with a busy diagnostic. They cannot run
-outside the lease. Owner tokens and worker capabilities guard publication;
-canceled/dead workers cannot publish late evidence. Read-only plans never acquire
-or create a lease; coverage while leased is unknown and always provisional.
-This protects evidence integrity, not host scheduling or network filesystems.
-An inventory scan under that lease enumerates every index path, reuses already
-validated cached records, and reads unobserved records. Duplicate sequences
-are checked across the entire inventory before retention or scope revocation.
+Non-dry Impact runs acquire an atomic `.owner` directory before evidence work
+and hold it through settlement. The invocation owner alone publishes records or
+metadata candidates. Advisory reads do not acquire ownership; current coverage
+while another owner is active is provisional. Ordinary workspace and raw runs
+have no evidence ownership requirement.
 
-A crash can leave a stale lease. **Never force-unlock automatically.** Inspect
-its owner marker and verify that no process uses that exact v2 store. Only after
-that verification remove that store's `.lease` directory. Use separate store
-directories for independently concurrent runs. Do not remove another active
-run's lock or any v1 state.
+A crash can leave a stale owner marker. Never steal ownership automatically.
+Inspect `.owner/owner.json`, verify that no invocation or child still uses that
+exact store, and only then manually remove `.owner`. Separate store roots allow
+independent invocations. Atomic same-directory replacement makes partial records
+non-authoritative. Known variants become pending before admission; an unknown
+variant revokes its project/task directory, a known scoped writer revokes its
+owned project directory, and an opaque writer revokes the workspace namespace.
+Sibling workspaces are not scanned or revoked. There is no audit journal,
+publication sequence, retention mode, global index scan, or prune command.
 
-Index replacement uses a unique same-directory temporary file and atomic rename.
-Audit append precedes terminal index publication. A persisted monotonically
-increasing integer sequence is advanced before every publication, including
-pending and revocation. Recovery scans validated indexes once when needed;
-backward clocks and tied timestamps cannot change ordering. Duplicate sequence
-records are invalid. Gaps after crashes are harmless. Atomic rename does not
-claim power-loss transactional durability beyond the local OS/filesystem.
-
-Compact retention keeps the latest eight distinct keys per workspace/project/task
-by publication sequence, plus keys touched during the run until teardown.
-Pruning runs once at teardown, not per decision. Compact mode creates no audit
-stream, but preserves byte-for-byte any existing audit history when retention is
-changed. Audit mode retains indexes/history; audit pruning does not delete it.
-No NDJSON history scan can resurrect a failed/pruned exact record.
-
-```sh
-mix blitz.test_state.prune
-mix blitz.test_state.prune --store-dir /tmp/blitz-state
-```
-
-Prune uses the same exclusive lease and v2 scope. See
-[Migrating to 0.6.0](migration_0_6.md) for intentional format/API changes.
+The invocation uses scoped observation epochs for known mutation roots and an
+opaque epoch for unknown writers. A fresh terminal read verifies actual current
+bytes before a pass; an observation overtaken by invalidation cannot repopulate
+the current cache. This does not provide snapshot isolation against external edits.

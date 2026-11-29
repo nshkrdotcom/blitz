@@ -47,8 +47,8 @@
 - CPU elasticity is implemented but experimental, opt-in and default false.
   Preserve scoped telemetry, two-window confirmation and 1.5x envelope; no
   launch bursts, explicit ceiling bypass or persisted learned history.
-- Capture effective inherited environment for invocation identity. Only the
-  isolated inspector changes request-local environment, restoring it afterward.
+- Capture effective inherited environment for invocation identity. Fresh inspectors inherit the captured effective environment and exit after one
+  evaluation.
   No env-backed scheduling, dependency-source or test-state defaults. Never
   mutate the parent environment to size jobs.
 - Execute the exact requested toolchain/argv. No hidden Mix-to-Elixir rewrite,
@@ -58,10 +58,11 @@
   real Mix integration and process cleanup tests alongside synthetic fixtures.
   Keep cases async unless they deliberately mutate parent VM-wide state; use
   the shared case-owned fixtures and isolation rules in `test/README.md`.
-- Store writes require the exclusive v2 lease and valid worker capability.
-  Structural JSON, atomic replacement, counter-before-publication ordering,
-  latest-eight compact retention and audit preservation are correctness rules.
-  Dry-run never writes, leases or launches an inspector. Stale lease recovery requires manual verification.
+- Store writes require the exclusive v3 owner marker and invocation owner.
+  Structural JSON, atomic current-variant replacement, pending-before-attempt
+  and scope-directed revocation are correctness rules. Dry-run never writes,
+  takes ownership or launches an inspector. Stale owner recovery requires
+  manual verification.
 - README, every guide, CLI/module docs, examples and changelog must match code.
   Keep historical version links, SVG/badges/license and zero third-party runtime
   dependencies. Do not claim unmeasured performance gains.

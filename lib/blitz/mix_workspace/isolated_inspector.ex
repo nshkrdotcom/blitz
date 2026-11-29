@@ -1,4 +1,4 @@
-# Project evaluation stays in the run-owned companion VM. Project input never
+# Project evaluation stays in the disposable companion VM. Project input never
 # reaches the caller as executable code or Erlang terms. Only request-local Mix
 # application state and explicit child environment are set here.
 defmodule Blitz.MixWorkspace.IsolatedInspector do
@@ -22,165 +22,27 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
   @doc false
   def compiled_runtime, do: @compiled_runtime
 
-  @protocol "blitz-inspector-session-1"
-
   @doc false
-  def serve(directory) do
-    System.argv([])
+  def main(response, request) do
     Mix.start()
-    :ok = Application.stop(:mix)
-    # Crypto is inspector-owned: hashing must not change the request baseline.
-    {:ok, _} = Application.ensure_all_started(:crypto)
-    handshake = Path.join(directory, "handshake.json")
+    result = evaluate(Map.put(request, "response_path", response))
 
-    File.write!(
-      handshake <> ".tmp",
-      JSON.encode!(%{"protocol" => @protocol, "runtime" => compiled_runtime()}),
-      [:exclusive]
-    )
+    result =
+      result
+      |> Map.put("request_id", request["request_id"])
+      |> Map.put("runtime", compiled_runtime())
 
-    File.rename!(handshake <> ".tmp", handshake)
-    loop(directory, 0)
-  end
+    bytes = JSON.encode!(result)
 
-  defp loop(directory, previous_id) do
-    path = Path.join(directory, "request.json")
+    bytes =
+      if byte_size(bytes) <= @limit,
+        do: bytes,
+        else:
+          JSON.encode!(
+            Map.put(unknown("response_too_large"), "request_id", request["request_id"])
+          )
 
-    case File.stat(path) do
-      {:error, :enoent} ->
-        Process.sleep(5)
-        loop(directory, previous_id)
-
-      {:ok, %{type: :regular, size: size}} when size <= @limit ->
-        %{
-          "protocol" => @protocol,
-          "id" => id,
-          "root" => root,
-          "environment" => env,
-          "request" => request
-        } = path |> File.read!() |> JSON.decode!()
-
-        true = is_integer(id) and id > previous_id
-        true = is_binary(root) and is_map(env) and is_map(request)
-        File.rm!(path)
-        response = Path.join([directory, Integer.to_string(id), "response.json"])
-        result = evaluate_request(root, env, Map.put(request, "response_path", response))
-        frame = %{"protocol" => @protocol, "id" => id, "response" => result}
-        bytes = JSON.encode!(frame)
-
-        bytes =
-          if byte_size(bytes) <= @limit,
-            do: bytes,
-            else: JSON.encode!(%{frame | "response" => unknown("response_too_large")})
-
-        File.write!(response <> ".tmp", bytes, [:binary, :exclusive])
-        File.rename!(response <> ".tmp", response)
-        loop(directory, id)
-
-      _other ->
-        raise "invalid inspector request frame"
-    end
-  end
-
-  defp evaluate_request(root, env, request) do
-    previous_env = System.get_env()
-
-    requested_env =
-      Enum.reduce(env, previous_env, fn
-        {key, nil}, acc -> Map.delete(acc, key)
-        {key, value}, acc -> Map.put(acc, key, value)
-      end)
-
-    previous_path = :code.get_path()
-    previous_modules = Map.new(:code.all_loaded())
-    previous_required = Code.required_files()
-    previous_apps = Application.started_applications()
-    previous_loaded = Application.loaded_applications()
-
-    try do
-      Enum.each(env, &set_environment/1)
-
-      File.cd!(root, fn ->
-        Mix.start()
-        evaluate(request)
-      end)
-    after
-      # Mix's project/dependency caches can survive application shutdown.
-      # Clear them through Mix before releasing the request's modules.
-      true = is_nil(Mix.Project.get())
-      reset_hex_applications(previous_apps, previous_loaded)
-      Mix.State.clear_cache()
-      :ok = Application.stop(:mix)
-      true = System.get_env() == requested_env
-      Enum.each(env, fn {key, _value} -> set_environment({key, previous_env[key]}) end)
-      true = :code.set_path(previous_path)
-      Code.unrequire_files(Code.required_files() -- previous_required)
-      purge_request_modules(previous_modules, previous_path)
-      true = Enum.sort(Application.started_applications()) == Enum.sort(previous_apps)
-      true = Enum.sort(Application.loaded_applications()) == Enum.sort(previous_loaded)
-    end
-  end
-
-  # Mix can start the installed Hex archive and its OTP dependencies while
-  # converging an ordinary dependency graph. Stop them before purging their
-  # code. Do not treat arbitrary project-started applications as reusable.
-  defp reset_hex_applications(previous_apps, previous_loaded) do
-    started = application_names(Application.started_applications() -- previous_apps) -- [:mix]
-    loaded = application_names(Application.loaded_applications() -- previous_loaded) -- [:mix]
-    added = Enum.uniq(started ++ loaded)
-
-    if added != [] do
-      true = :hex in added
-      order = :hex |> application_order() |> Enum.uniq() |> Enum.reverse()
-      true = added -- order == []
-      Enum.each(order, &release_application(&1, started, loaded))
-    end
-  end
-
-  defp application_names(applications), do: Enum.map(applications, &elem(&1, 0))
-
-  defp application_order(app) do
-    dependencies = Application.spec(app, :applications) || []
-    Enum.flat_map(dependencies, &application_order/1) ++ [app]
-  end
-
-  defp release_application(app, started, loaded) do
-    if app in started, do: :ok = Application.stop(app)
-    if app in loaded, do: :ok = Application.unload(app)
-  end
-
-  defp set_environment({key, nil}), do: System.delete_env(key)
-  defp set_environment({key, value}), do: System.put_env(key, value)
-
-  defp purge_request_modules(previous, paths) do
-    Enum.each(:code.all_loaded(), &purge_request_module(&1, previous, paths))
-  end
-
-  defp purge_request_module({module, location}, previous, paths) do
-    case Map.fetch(previous, module) do
-      {:ok, ^location} ->
-        :ok
-
-      {:ok, _different} ->
-        raise "configuration replaced an existing module"
-
-      :error ->
-        unless runtime_module?(location, paths), do: purge_module(module)
-    end
-  end
-
-  # An empty location denotes code compiled in memory, not a file in the
-  # current directory. Relative paths likewise cannot establish VM ownership.
-  defp runtime_module?(location, paths) do
-    is_list(location) and location != [] and :filename.pathtype(location) == :absolute and
-      :filename.dirname(location) in paths
-  end
-
-  defp purge_module(module) do
-    true = :code.soft_purge(module)
-    true = :code.delete(module)
-    true = :code.soft_purge(module)
-    false = :code.is_loaded(module)
+    File.write!(response, bytes, [:binary, :exclusive])
   end
 
   defp evaluate(request) do

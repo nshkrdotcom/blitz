@@ -97,10 +97,12 @@ defmodule Blitz.CLITest do
     refute opts[:prefix_output?]
   end
 
-  test "retention is strict and a later separator remains a child token" do
+  test "removed retention is rejected and a later separator remains a child token" do
     assert_raise Mix.Error, fn -> CLI.parse(["test", "--retention", "audti"], :impact) end
 
-    assert {"test", ["--", "--forse"], [retention: :audit], []} =
-             CLI.parse(["test", "--retention=audit", "--", "--", "--forse"], :impact)
+    assert_raise Mix.Error, fn -> CLI.parse(["test", "--retention=audit"], :impact) end
+
+    assert {"test", ["--", "--forse"], [], []} =
+             CLI.parse(["test", "--", "--", "--forse"], :impact)
   end
 end

@@ -138,15 +138,14 @@ Zero means no empty-active wait. Expiry produces `:memory_headroom_timeout` or
 Collect-all considers other ready chains without granting each a new allowance.
 Fail-fast stops after its first deterministic failure.
 
-A completed child releases its reservation before impact verification. Each
-monitored preparation/verification worker reserves 1 CPU (clamped) and 384 MiB
-through the same policy. A retained isolated inspector keeps the 384 MiB
-reservation while idle, transfers it to the next admitted observation and can
-be recycled under pressure. Cleanup must complete before releasing that
-reservation. Independent observations can overlap; known writers
-and their affected readers remain ordered. Store publication remains serialized. If no active work and this probe cannot fit,
-impact may use a valid current memo or execute without reusable evidence;
-inspection does not create a deadlock. Heartbeats do not trigger memory probes.
+A completed child releases its reservation before impact verification. Local
+preparation/verification jobs reserve 1 CPU (clamped) and 64 MiB. Each needed
+fresh Mix inspector is a distinct admitted 1 CPU / 384 MiB job; it exits and
+releases its reservation after physical cleanup. Duplicate consumers wait for
+one correlated result without holding reservations. Independent observations
+can overlap; conflicting writers and readers remain ordered by the invocation
+owner. Infeasible inspection returns unknown rather than bypassing admission.
+Heartbeats do not trigger memory probes.
 macOS sample reuse is bounded to 250 ms and retains the same observation debit.
 
 ## Experimental CPU elasticity

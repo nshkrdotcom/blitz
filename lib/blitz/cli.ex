@@ -25,8 +25,7 @@ defmodule Blitz.CLI do
   @impact_values %{
     "--base" => {:impact, :base, :string},
     "--head" => {:impact, :head, :string},
-    "--store-dir" => {:impact, :store_dir, :string},
-    "--retention" => {:impact, :retention, :retention}
+    "--store-dir" => {:impact, :store_dir, :string}
   }
   @impact_booleans %{
     "--dry-run" => {:dry_run, true},
@@ -134,8 +133,6 @@ defmodule Blitz.CLI do
   defp value!(_flag, "off", :diagnostics), do: :off
   defp value!(_flag, "summary", :diagnostics), do: :summary
   defp value!(_flag, "trace", :diagnostics), do: :trace
-  defp value!(_flag, "compact", :retention), do: :compact
-  defp value!(_flag, "audit", :retention), do: :audit
 
   defp value!(flag, value, type) when type in [:positive, :nonnegative] do
     minimum = if type == :positive, do: 1, else: 0

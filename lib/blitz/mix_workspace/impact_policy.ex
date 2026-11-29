@@ -2,7 +2,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   @moduledoc false
 
   alias Blitz.{Command, MixWorkspace, ProcessExecution}
-  alias Blitz.MixWorkspace.InspectorSession
+  alias Blitz.MixWorkspace.Environment
   alias Blitz.TestState.{Hash, Observation}
 
   @builtins %{
@@ -22,7 +22,6 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     :base,
     :head,
     :store_dir,
-    :retention,
     :impact_policy,
     :command_mapper,
     :command_mapper_cache_key,
@@ -41,10 +40,6 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     validate_scalar_options!(opts)
 
     validate_mapper!(opts[:command_mapper])
-
-    if Keyword.has_key?(opts, :retention) and
-         opts[:retention] not in [:compact, :audit, "compact", "audit"],
-       do: raise(ArgumentError, "retention must be :compact or :audit")
 
     if Keyword.has_key?(opts, :impact_policy), do: policy!(opts[:impact_policy])
 
@@ -195,10 +190,10 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
     kind =
       task_kind(task, {
-        (opaque_env? or opaque_mapper?) and not read_only?,
+        opaque_mapper? and not read_only?,
         mutable_format?,
         owned_targets?,
-        consumer_key? or read_only?
+        read_only?
       })
 
     reason =
@@ -266,7 +261,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     do: "formatter targets are outside known owned or explicitly declared inputs"
 
   defp reuse_restriction(:opaque_writer, _scope),
-    do: "custom or aliased task requires a stable validation cache_key"
+    do: "custom or aliased task requires an explicit read-only contract and stable validation key"
 
   defp reuse_restriction(_kind, _scope), do: nil
 
@@ -369,10 +364,12 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
           :mix_env,
           :preflight?,
           :cache_key,
+          :env_keys,
           :read_only?,
           :required_outputs
         ]),
       isolation: workspace.isolation,
+      env_keys: workspace.env_keys,
       policy: policy!(Keyword.get(opts, :impact_policy, [])),
       mapper_cache_key: opts[:command_mapper_cache_key],
       env_callback_code: callback_code(config.env, config.cache_key),
@@ -381,35 +378,45 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     }
   end
 
-  def command_identity(command, state, opts \\ []) do
-    env = InspectorSession.effective_env(command, opts)
-
+  def command_identity(command, _state, opts \\ []) do
     executable =
-      Observation.immutable(opts, {:executable, command.command, command.cd, env["PATH"]}, fn ->
-        ProcessExecution.resolve_executable(command.command, command)
-      end)
+      ProcessExecution.resolve_executable(
+        command.command,
+        Environment.execution_command(command, opts)
+      )
 
-    env_hash = Hash.hash("effective-env", env)
+    env_hash = Hash.hash("selected-env", Environment.selected(command, opts))
 
     executable_hash =
       executable &&
-        Observation.immutable(opts, {:executable_digest, executable}, fn ->
-          executable_digest(executable)
-        end)
+        elem(
+          Observation.read(opts, {:executable_digest, executable}, fn ->
+            executable_digest(executable)
+          end),
+          0
+        )
+
+    canonical = if executable, do: canonical_executable(executable)
 
     identity =
-      if executable_hash do
+      if executable_hash && canonical && opts[:unknown_variant?] != true do
         Hash.hash("command", %{
-          executable: Path.expand(executable),
-          executable_hash: executable_hash,
+          executable: canonical,
           args: command.args,
           cwd: command.cd && Path.expand(command.cd),
           env_hash: env_hash,
-          toolchain: Map.get(state, :toolchain)
+          semantic_keys: opts[:semantic_keys]
         })
       end
 
-    {identity, env_hash}
+    {identity, env_hash, executable_hash}
+  end
+
+  defp canonical_executable(path) do
+    case Blitz.TestState.FileFingerprint.canonical_path(path) do
+      {:ok, canonical} -> canonical
+      _ -> nil
+    end
   end
 
   defp executable_digest(path) do

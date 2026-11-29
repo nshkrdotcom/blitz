@@ -2,7 +2,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   @moduledoc false
 
   alias Blitz.{Command, LocalLock, MixWorkspace, Resources}
-  alias Blitz.MixWorkspace.{InspectorSession, MixInspector}
+  alias Blitz.MixWorkspace.{Environment, MixInspector}
   alias Blitz.TestState.{FileFingerprint, Hash, Observation}
 
   @spec snapshot_all(map(), map(), keyword()) :: map()
@@ -317,7 +317,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
       Keyword.merge(context.opts,
         input_hash: inspection_input_hash(basic, extra),
         defer_cache: true,
-        inspection_candidate: candidate
+        inspection_candidate: candidate,
+        inspection_before: inspection_before(basic, extra)
       )
 
     observation =
@@ -329,6 +330,15 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     {extra, context} = verify_workspace_inputs(extra, context, observation)
     {basic, file_opts, extra, observation, context}
+  end
+
+  defp inspection_before(basic, extra) do
+    entries =
+      Map.new(basic.entries, fn {path, value} ->
+        {path, Map.drop(value, [:identity, :target_identity])}
+      end)
+
+    Hash.hash("inspection-before", {entries, extra.hash, extra.reasons})
   end
 
   # Project code may read or change declared workspace inputs outside the
@@ -361,7 +371,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
             {:unknown, _reason} = unknown -> unknown
           end
         after
-          FileFingerprint.reset_observation(opts)
+          Observation.invalidate(opts, [command.cd | List.wrap(opts[:workspace_invalidators])])
         end
     end
   end
@@ -936,7 +946,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
       :counters,
       :git_options,
       :observation_cache,
-      :observation_minimum
+      :fresh_observation?,
+      :metadata_only?
     ]) ++
       [declared_roots: Map.keys(context.active)]
   end
@@ -954,8 +965,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       Hash.hash(
         "dependency-context",
         {command.command, MixInspector.configuration_args(command),
-         InspectorSession.effective_env(command, opts),
-         MixInspector.acquisition_restriction(command.args),
+         Environment.selected(command, opts), MixInspector.acquisition_restriction(command.args),
          Keyword.get(opts, :resolution_lockfile)}
       )
 
