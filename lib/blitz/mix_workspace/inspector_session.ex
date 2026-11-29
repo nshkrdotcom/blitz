@@ -146,7 +146,9 @@ defmodule Blitz.MixWorkspace.InspectorSession do
       result =
         receive do
           {^token, {:ok, directory}} ->
-            with {:ok, bytes} <- await_file(pid, Path.join(directory, "handshake.json"), deadline),
+            handshake = Path.join(directory, "handshake.json")
+
+            with {:ok, bytes} <- await_file(pid, handshake, deadline),
                  {:ok, %{"protocol" => @protocol, "runtime" => runtime}} <- JSON.decode(bytes),
                  true <-
                    is_map(runtime) and Enum.all?(~w(elixir otp erts), &is_binary(runtime[&1])) do

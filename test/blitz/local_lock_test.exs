@@ -130,6 +130,56 @@ defmodule Blitz.LocalLockTest do
     assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
   end
 
+  test "a read overtaken by a mutation cannot repopulate the current generation", %{table: table} do
+    opts = [observation_cache: table]
+    parent = self()
+
+    first =
+      Task.async(fn ->
+        Observation.read(opts, :fact, fn ->
+          send(parent, :old_generation_started)
+
+          receive do
+            :finish -> :old
+          after
+            5_000 -> exit(:read_gate_timeout)
+          end
+        end)
+      end)
+
+    assert_receive :old_generation_started, 5_000
+    assert :ok = Observation.invalidate(opts)
+    send(first.pid, :finish)
+    assert Task.await(first, 5_000) == {:old, :read}
+    assert :ets.lookup(table, {:input_fact, :fact}) == []
+    assert Observation.read(opts, :fact, fn -> :new end) == {:new, :read}
+    assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
+  end
+
+  test "a killed observation worker cannot publish or strand the next reader", %{table: table} do
+    opts = [observation_cache: table]
+    parent = self()
+
+    task =
+      Task.async(fn ->
+        Observation.read(opts, :fact, fn ->
+          send(parent, :canceled_read_started)
+
+          receive do
+            :finish -> :unexpected
+          after
+            5_000 -> exit(:read_gate_timeout)
+          end
+        end)
+      end)
+
+    assert_receive :canceled_read_started, 5_000
+    assert Task.shutdown(task, :brutal_kill) == nil
+    assert :ets.lookup(table, {:input_fact, :fact}) == []
+    assert Observation.read(opts, :fact, fn -> :new end) == {:new, :read}
+    assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
+  end
+
   defp worker(table, key, label) do
     parent = self()
 

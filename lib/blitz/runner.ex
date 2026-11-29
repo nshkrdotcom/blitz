@@ -1349,7 +1349,9 @@ defmodule Blitz.Runner do
   defp failed_reply?(:command, {:ok, %Result{} = result}), do: Result.failed?(result)
 
   defp failed_reply?(:prepare, {:ok, {tag, _command, _metadata}})
-       when tag in [:run, :run_prerequisite], do: false
+       when tag in [:run, :run_prerequisite] do
+    false
+  end
 
   defp failed_reply?(:prepare, {:ok, {:skip, _metadata}}), do: false
 
