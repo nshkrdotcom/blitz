@@ -169,6 +169,14 @@ Evaluating project code discards that inventory, and task readiness and
 post-execution verification each construct a fresh observation. File contents
 and configuration guards are not replaced by a clean-Git shortcut.
 
+A standard live prerequisite checks the guarded resolved materialization graph
+and current required paths, without recursively constructing validation identities.
+It cannot authorize a validation skip. Task readiness and verification still
+observe the complete applicable dependency closure independently. A guarded
+configuration hit can use the first file snapshot when its input options already
+match the resolved input surface; fresh project-code evaluation or a changed
+input surface still requires refinement and stability checks.
+
 By default, inspection reuse is keyed by the full current observed input surface,
 exact argv/env, toolchain and dependency context. For conventional projects that
 do not inspect arbitrary source/test files in `project/0` or config helpers,

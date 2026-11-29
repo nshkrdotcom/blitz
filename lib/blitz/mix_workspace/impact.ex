@@ -486,7 +486,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp prepare_preflight(entry, context) do
     dependent = refresh_command(entry.dependent, context)
-    state = ready_snapshot(dependent, context)
+    state = prerequisite_snapshot(dependent, context)
     status = prerequisites(dependent.command, state)
 
     case status do
@@ -678,7 +678,7 @@ defmodule Blitz.MixWorkspace.Impact do
       {command, state} =
         if Map.get(metadata, :required_preflight?, false) do
           dependent = metadata.dependent
-          {dependent.command, fresh_snapshot(dependent, context)}
+          {dependent.command, prerequisite_snapshot(dependent, context)}
         else
           {metadata.entry.command, post_state}
         end
@@ -1128,23 +1128,37 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp fresh_snapshot(entry, context, extra_opts) do
-    original = inspection_command(entry)
-
-    opts =
-      [
-        store_dir: context.store.root,
-        inspection_store: context.store,
-        inspection_inputs: inspection_inputs(entry.opts),
-        workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
-        memo: context.memo,
-        counters: context.counters,
-        inspection_command: original
-      ]
-      |> Keyword.merge(extra_opts)
-      |> Keyword.merge(advisory_inspection_opts(context))
-
+    opts = observation_opts(entry, context, extra_opts)
     state = ProjectState.snapshot(context.workspace, entry.command, opts)
     add_aggregate_docs(state, entry, context, opts)
+  end
+
+  defp prerequisite_snapshot(entry, context) do
+    if context.inspection_available? and ImpactPolicy.standard_task(entry.command) do
+      DependencyState.materialization_snapshot(
+        context.workspace,
+        entry.command,
+        observation_opts(entry, context, [])
+      )
+    else
+      # Custom commands own their prerequisite contract and use the full
+      # observation to establish whether that contract is known.
+      fresh_snapshot(entry, context)
+    end
+  end
+
+  defp observation_opts(entry, context, extra_opts) do
+    [
+      store_dir: context.store.root,
+      inspection_store: context.store,
+      inspection_inputs: inspection_inputs(entry.opts),
+      workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
+      memo: context.memo,
+      counters: context.counters,
+      inspection_command: inspection_command(entry)
+    ]
+    |> Keyword.merge(extra_opts)
+    |> Keyword.merge(advisory_inspection_opts(context))
   end
 
   # An internal advisory caller may supply the same observation boundary as

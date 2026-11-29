@@ -81,6 +81,36 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
+  test "a materialized preflight never authorizes reuse after a task readiness edit" do
+    workspace(fn root, config ->
+      config = put_task(config, :compile, args: ["compile"], preflight?: true)
+      counter = :ets.new(:preflight_boundary_callback, [:set, :public])
+      :ets.insert(counter, [{:calls, 0}, {:armed, false}])
+
+      mapper = fn command ->
+        calls = :ets.update_counter(counter, :calls, 1)
+
+        if :ets.lookup_element(counter, :armed, 2) and calls == 2 do
+          File.write!(Path.join(root, "lib/sample.ex"), "# changed after preflight\n", [:append])
+        end
+
+        command
+      end
+
+      opts = [
+        command_mapper: mapper,
+        command_mapper_cache_key: "preflight boundary fixture",
+        runner_opts: @quiet
+      ]
+
+      assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], opts)
+      assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
+      :ets.insert(counter, [{:calls, 0}, {:armed, true}])
+      assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], opts)
+      assert :ets.lookup_element(counter, :calls, 2) == 2
+    end)
+  end
+
   test "changing explicit mapper key changes identity" do
     workspace(fn _root, config ->
       opts = [command_mapper: &noop/1, command_mapper_cache_key: "v1"]

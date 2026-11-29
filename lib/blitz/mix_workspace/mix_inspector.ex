@@ -14,6 +14,16 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   @spec inspect(Command.t(), keyword()) :: {:ok, map()} | {:unknown, term()}
   def inspect(command, opts \\ []) do
+    case observe(command, opts) do
+      {:ok, observation, _origin} -> {:ok, observation}
+      {:unknown, _reason} = unknown -> unknown
+    end
+  end
+
+  @doc false
+  @spec observe(Command.t(), keyword()) ::
+          {:ok, map(), :fresh | {:cached, map()}} | {:unknown, term()}
+  def observe(command, opts) do
     with :ok <- explicit_context(command),
          {:ok, pair} <- toolchain(command),
          {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
@@ -23,8 +33,8 @@ defmodule Blitz.MixWorkspace.MixInspector do
       slot = cache_slot(command, root, restriction, opts)
 
       case cached(slot, cache_key, root, opts) do
-        {:ok, observation} ->
-          {:ok, observation}
+        {:ok, %{"observation" => observation} = record} ->
+          {:ok, observation, {:cached, record}}
 
         :miss ->
           observe_fresh(command, root, pair, restriction, opts)
@@ -44,18 +54,18 @@ defmodule Blitz.MixWorkspace.MixInspector do
         Git.reset_observation(opts)
       end
 
-    maybe_cache(result, command, opts)
-  end
+    case result do
+      {:ok, observation} ->
+        unless Keyword.get(opts, :defer_cache, false) do
+          cache_observation(command, observation, Keyword.get(opts, :input_hash), opts, :fresh)
+        end
 
-  defp maybe_cache({:ok, observation} = result, command, opts) do
-    unless Keyword.get(opts, :defer_cache, false) do
-      cache_observation(command, observation, Keyword.get(opts, :input_hash), opts)
+        {:ok, observation, :fresh}
+
+      {:unknown, _reason} = unknown ->
+        unknown
     end
-
-    result
   end
-
-  defp maybe_cache(result, _command, _opts), do: result
 
   defp explicit_context(command) do
     case Map.get(Map.new(command.env), "MIX_ENV") do
@@ -107,8 +117,14 @@ defmodule Blitz.MixWorkspace.MixInspector do
     end
   end
 
-  @spec cache_observation(Command.t(), map(), String.t() | nil, keyword()) :: :ok | :changed
-  def cache_observation(command, observation, input_hash, opts) do
+  @spec cache_observation(
+          Command.t(),
+          map(),
+          String.t() | nil,
+          keyword(),
+          :fresh | {:cached, map()}
+        ) :: :ok | :changed
+  def cache_observation(command, observation, input_hash, opts, origin) do
     with true <- cache_enabled?(opts),
          true <- reusable_observation?(observation),
          {:ok, restriction} <- acquisition_restriction(command.args),
@@ -126,24 +142,21 @@ defmodule Blitz.MixWorkspace.MixInspector do
         "digest" => Hash.hash("inspection-observation", observation)
       }
 
-      compare_or_remember(slot, record, opts)
+      compare_or_remember(slot, record, opts, origin)
     else
       _other -> :ok
     end
   end
 
-  defp compare_or_remember(slot, record, opts) do
-    case observation_hit(slot, opts) do
-      {:ok, previous} ->
-        if previous == record, do: :ok, else: :changed
+  defp compare_or_remember(_slot, record, _opts, {:cached, previous}),
+    do: if(previous == record, do: :ok, else: :changed)
 
-      :miss ->
-        if is_binary(record["guard"]) and cached_record(slot, opts) != {:ok, record} do
-          remember(slot, record, opts)
-        end
-
-        :ok
+  defp compare_or_remember(slot, record, opts, :fresh) do
+    if is_binary(record["guard"]) and cached_record(slot, opts) != {:ok, record} do
+      remember(slot, record, opts)
     end
+
+    :ok
   end
 
   @spec toolchain(Command.t()) :: {:ok, map()} | {:unknown, term()}
@@ -543,35 +556,9 @@ defmodule Blitz.MixWorkspace.MixInspector do
          :ok <- validate_response(observation, root),
          true <- reusable_observation?(observation),
          true <- is_binary(guard) and dependency_guard(observation, opts) == guard do
-      if table = opts[:observation_cache] do
-        :ets.insert(
-          table,
-          {{:inspection_hit, slot},
-           %{
-             "key" => key,
-             "guard" => guard,
-             "observation" => observation,
-             "digest" => digest
-           }}
-        )
-      end
-
-      {:ok, observation}
+      {:ok, %{"key" => key, "guard" => guard, "observation" => observation, "digest" => digest}}
     else
       _other -> :miss
-    end
-  end
-
-  defp observation_hit(slot, opts) do
-    case opts[:observation_cache] do
-      nil ->
-        :miss
-
-      table ->
-        case :ets.take(table, {:inspection_hit, slot}) do
-          [{{:inspection_hit, ^slot}, record}] -> {:ok, record}
-          [] -> :miss
-        end
     end
   end
 

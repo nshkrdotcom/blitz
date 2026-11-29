@@ -53,19 +53,89 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp snapshot_with_cache(workspace, command, opts) do
-    active = active_roots!(workspace)
+    context = observation_context(workspace, opts)
+    {key, context} = enumerate(command, command.id, context, %{})
+    state(key, command.id, context)
+  end
 
-    context = %{
+  # The isolated inspector already resolves the applicable dependency graph.
+  # A conditional prerequisite needs that graph and its current guard, not
+  # independent validation identities for each path dependency.
+  @doc false
+  @spec materialization_snapshot(map(), Command.t(), keyword()) :: map()
+  def materialization_snapshot(workspace, command, opts \\ []) do
+    with_observation_cache(opts, &materialization_with_cache(workspace, command, &1))
+  end
+
+  defp materialization_with_cache(workspace, command, opts) do
+    context = observation_context(workspace, opts)
+    inspection_command = inspection_command(command, opts)
+    path = command.cd || Path.expand(command.id, workspace.root)
+
+    node =
+      case FileFingerprint.canonical_root(path) do
+        {:ok, root} ->
+          key = {root, context_hash(inspection_command, opts)}
+          {node, _context} = observe_locked_node(key, command.id, inspection_command, context)
+          node
+
+        {:unknown, reason} ->
+          unknown_node(Path.expand(path), command.id, reason)
+      end
+
+    materialization_state(node)
+  end
+
+  defp materialization_state(node) do
+    inspection = node.inspection
+    {roots, scope_known?} = materialization_roots(node)
+
+    %{
+      root: node.root,
+      status: if(node.reasons == [] and scope_known?, do: :ok, else: :unknown),
+      reason: List.first(node.reasons),
+      dependency_roots: Enum.uniq(roots),
+      inspection: inspection,
+      aliases: if(inspection, do: inspection["aliases"], else: []),
+      acquisition_scope: scope(node)
+    }
+  end
+
+  defp materialization_roots(%{
+         inspection:
+           %{"materialization" => %{"status" => "ok", "required" => required}} = inspection,
+         command: command
+       }) do
+    direct_paths =
+      Enum.filter(inspection["declarations"], fn declaration ->
+        declaration["kind"] == "path" and
+          applicable_declaration?(declaration, inspection, command)
+      end)
+
+    paths = required ++ direct_paths ++ inspection["materialization"]["path_dependencies"]
+
+    paths
+    |> Enum.map(& &1["path"])
+    |> Enum.uniq()
+    |> Enum.reduce({[], true}, fn path, {roots, known?} ->
+      case FileFingerprint.canonical_root(path) do
+        {:ok, root} -> {[root, path | roots], known?}
+        {:unknown, _reason} -> {roots, false}
+      end
+    end)
+  end
+
+  defp materialization_roots(_node), do: {[], false}
+
+  defp observation_context(workspace, opts) do
+    %{
       nodes: %{},
-      active: active,
+      active: active_roots!(workspace),
       workspace: workspace,
       opts: opts,
       seeds: %{},
       extra: nil
     }
-
-    {key, context} = enumerate(command, command.id, context, %{})
-    state(key, command.id, context)
   end
 
   @doc false
@@ -266,22 +336,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp inspect_node({root, _context_hash} = key, public_id, inspection_command, context, visiting) do
-    observe = fn -> observe_node(root, public_id, inspection_command, context) end
-
-    # One inspection per identical invocation-local context; independent roots
-    # and contexts never hold this lock while recursively visiting children.
-    {node, context} =
-      case context.opts[:memo] do
-        nil ->
-          observe.()
-
-        memo ->
-          case :global.trans({{__MODULE__, memo, key}, self()}, observe, [node()]) do
-            :aborted -> observe.()
-            result -> result
-          end
-      end
-
+    {node, context} = observe_locked_node(key, public_id, inspection_command, context)
     context = %{context | nodes: Map.put(context.nodes, key, node)}
     visiting = Map.put(visiting, root, true)
     {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
@@ -289,8 +344,25 @@ defmodule Blitz.MixWorkspace.DependencyState do
     {key, %{context | nodes: Map.put(context.nodes, key, node)}}
   end
 
+  defp observe_locked_node({root, _context_hash} = key, public_id, command, context) do
+    observe = fn -> observe_node(root, public_id, command, context) end
+
+    # One inspection per identical invocation-local context; independent roots
+    # and contexts never hold this lock while recursively visiting children.
+    case context.opts[:memo] do
+      nil ->
+        observe.()
+
+      memo ->
+        case :global.trans({{__MODULE__, memo, key}, self()}, observe, [node()]) do
+          :aborted -> observe.()
+          result -> result
+        end
+    end
+  end
+
   defp observe_node(root, public_id, inspection_command, context) do
-    basic = prepare_basic(root, inspection_command, context)
+    {basic, file_opts} = prepare_basic(root, inspection_command, context)
     context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
     {extra, context} = workspace_inputs(context, basic)
 
@@ -305,17 +377,31 @@ defmodule Blitz.MixWorkspace.DependencyState do
         {:unknown, :inspection_capacity_unavailable}
       end
 
-    {build_node(root, public_id, basic, extra, observation, inspection_command, context), context}
+    node =
+      build_node(
+        root,
+        public_id,
+        {basic, file_opts},
+        extra,
+        observation,
+        inspection_command,
+        context
+      )
+
+    {node, context}
   end
 
   defp inspect_project(command, opts) do
     case Keyword.fetch(opts, :inspector) do
       :error ->
-        MixInspector.inspect(command, opts)
+        MixInspector.observe(command, opts)
 
       {:ok, inspector} ->
         try do
-          inspector.(command, opts)
+          case inspector.(command, opts) do
+            {:ok, observation} -> {:ok, observation, :fresh}
+            {:unknown, _reason} = unknown -> unknown
+          end
         after
           Git.reset_observation(opts)
         end
@@ -395,40 +481,14 @@ defmodule Blitz.MixWorkspace.DependencyState do
     |> then(fn {edges, context} -> {Enum.reverse(edges), context} end)
   end
 
-  defp build_node(root, id, basic, extra, {:ok, inspection}, command, context) do
-    paths = inspection["paths"]
-
+  defp build_node(root, id, basic, extra, {:ok, inspection, origin}, command, context) do
     path_roots =
       inspection["declarations"] |> Enum.filter(&(&1["kind"] == "path")) |> Enum.map(& &1["path"])
 
-    opts =
-      configured_file_opts(context, root, paths)
-      |> with_argument_inputs(command)
-      |> Keyword.put(:declared_roots, Map.keys(context.active) ++ path_roots)
+    opts = node_file_opts(context, root, command, inspection["paths"], path_roots)
 
-    refined = FileFingerprint.refine(basic, opts)
-    inspection_changed? = inspection_changed?(basic, refined)
-    file_reasons = refined.unknown_reasons ++ extra.reasons
-
-    file_reasons =
-      if inspection_changed?, do: [:inspection_mutated_inputs | file_reasons], else: file_reasons
-
-    file_reasons =
-      if file_reasons == [] do
-        full_input_hash = inspection_input_hash(refined, extra, context.opts)
-
-        case MixInspector.cache_observation(
-               %{command | cd: root},
-               inspection,
-               full_input_hash,
-               context.opts
-             ) do
-          :ok -> []
-          :changed -> [:inspection_mutated_inputs]
-        end
-      else
-        file_reasons
-      end
+    {refined, file_reasons} =
+      refine_observation(basic, opts, extra, inspection, origin, command, context.opts)
 
     missing_locks =
       for dep <- inspection["declarations"],
@@ -450,7 +510,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     }
   end
 
-  defp build_node(root, id, basic, extra, {:unknown, reason}, command, context) do
+  defp build_node(root, id, {basic, _file_opts}, extra, {:unknown, reason}, command, context) do
     %{
       root: root,
       id: id,
@@ -463,6 +523,52 @@ defmodule Blitz.MixWorkspace.DependencyState do
       stability_reasons: [reason | basic.unknown_reasons ++ extra.reasons],
       context_hash: context_hash(command, context.opts)
     }
+  end
+
+  # On a guarded cache hit, the first snapshot already used the resolved
+  # input surface if these options are equal. No project code has run between
+  # that snapshot and the dependency guard. Reuse the completed observation,
+  # not a fingerprint from another task or execution boundary.
+  defp refine_observation(
+         {basic, basic_opts},
+         opts,
+         extra,
+         _inspection,
+         {:cached, _},
+         _command,
+         _opts
+       )
+       when basic_opts == opts,
+       do: {basic, basic.unknown_reasons ++ extra.reasons}
+
+  defp refine_observation({basic, _}, opts, extra, inspection, origin, command, context_opts) do
+    refined = FileFingerprint.refine(basic, opts)
+    file_reasons = refined.unknown_reasons ++ extra.reasons
+
+    file_reasons =
+      if inspection_changed?(basic, refined),
+        do: [:inspection_mutated_inputs | file_reasons],
+        else: file_reasons
+
+    file_reasons =
+      if file_reasons == [] do
+        full_input_hash = inspection_input_hash(refined, extra, context_opts)
+
+        case MixInspector.cache_observation(
+               %{command | cd: basic.root},
+               inspection,
+               full_input_hash,
+               context_opts,
+               origin
+             ) do
+          :ok -> []
+          :changed -> [:inspection_mutated_inputs]
+        end
+      else
+        file_reasons
+      end
+
+    {refined, file_reasons}
   end
 
   defp state(key, public_id, context) do
@@ -734,12 +840,23 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp prepare_basic(root, command, context) do
     paths = MixInspector.known_paths(%{command | cd: root}, context.opts)
-    opts = configured_file_opts(context, root, paths) |> with_argument_inputs(command)
+    opts = node_file_opts(context, root, command, paths, [])
 
-    case Map.get(context.seeds, root) do
-      nil -> FileFingerprint.project(root, ".", opts)
-      seed -> FileFingerprint.refine(seed, opts)
-    end
+    basic =
+      case Map.get(context.seeds, root) do
+        nil -> FileFingerprint.project(root, ".", opts)
+        seed -> FileFingerprint.refine(seed, opts)
+      end
+
+    {basic, opts}
+  end
+
+  defp node_file_opts(context, root, command, paths, path_roots) do
+    roots = Enum.sort(Enum.uniq(Map.keys(context.active) ++ path_roots))
+
+    configured_file_opts(context, root, paths)
+    |> with_argument_inputs(command)
+    |> Keyword.put(:declared_roots, roots)
   end
 
   defp with_argument_inputs(opts, command) do

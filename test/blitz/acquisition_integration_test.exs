@@ -18,6 +18,11 @@ defmodule Blitz.AcquisitionIntegrationTest do
       assert [%{selected: 0, skipped: 1}, %{selected: 0, skipped: 1}] =
                Impact.run_many!(config, [:compile, :test], runner_opts: @quiet)
 
+      File.rm!(Path.join(root, "mix.lock"))
+      recovered = Impact.run!(config, :test, [], runner_opts: @quiet)
+      assert "deps_get" in tasks(recovered)
+      assert File.regular?(Path.join(root, "mix.lock"))
+
       File.rm_rf!(Path.join(root, "deps/local_dependency"))
       assert File.dir?(Path.join(root, "deps"))
       recovered = Impact.run!(config, :test, [], runner_opts: @quiet)

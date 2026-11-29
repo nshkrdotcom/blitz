@@ -57,17 +57,76 @@ defmodule Blitz.DependencyStateTest do
 
     initial = ProjectState.snapshot(workspace, command, opts)
     assert initial.status == :ok
-    :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}])
+
+    :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}, {:file_opens, 0}])
+
     warm = ProjectState.snapshot(workspace, command, opts)
     assert warm.status == :ok
     assert ProjectState.task_hash(warm, :test) == ProjectState.task_hash(initial, :test)
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
     assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
+    assert :ets.lookup_element(counters, :file_opens, 2) == 6
+
+    :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}, {:file_opens, 0}])
+
+    materialized = DependencyState.materialization_snapshot(workspace, command, opts)
+    assert materialized.status == :ok
+    assert DependencyState.materialization(materialized, command) == {:ok, :present}
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
+    assert :ets.lookup_element(counters, :file_opens, 2) == 4
+    refute Map.has_key?(materialized, :files_hash)
+    refute Map.has_key?(materialized, :dependency_hash)
 
     File.write!(Path.join(root, "b/lib/new.ex"), "# untracked dependency input")
     changed = ProjectState.snapshot(workspace, command, opts)
     assert changed.status == :ok
     refute ProjectState.task_hash(changed, :test) == ProjectState.task_hash(warm, :test)
+  end
+
+  @tag skip: @inspection_skip
+  test "materialization observes a dynamic transitive graph without constructing task identity",
+       %{
+         root: root
+       } do
+    fixture(root, "a", [{:b, path: "../b"}])
+    fixture(root, "b", [])
+    fixture(root, "c", [])
+
+    File.write!(Path.join(root, "b/mix.exs"), """
+    defmodule B.MixProject do
+      use Mix.Project
+      def project do
+        deps =
+          if File.read!(Path.join(__DIR__, "lib/value.ex")) =~ "include c",
+            do: [{:c, path: "../c"}], else: []
+        [app: :b, version: "1.0.0", deps: deps]
+      end
+    end
+    """)
+
+    workspace = workspace(root, ["a", "b", "c"])
+    command = command(root, "a")
+    counters = :ets.new(:materialization_counts, [:set, :public])
+    opts = [memo: :ets.new(:materialization_memo, [:set, :public]), counters: counters]
+
+    initial = DependencyState.materialization_snapshot(workspace, command, opts)
+    assert initial.status == :ok
+    assert required_apps(initial.inspection) == ["b"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+
+    File.write!(Path.join(root, "b/lib/value.ex"), "# include c\n", [:append])
+    changed = DependencyState.materialization_snapshot(workspace, command, opts)
+    assert changed.status == :ok
+    assert required_apps(changed.inspection) == ["b", "c"]
+    assert Path.join(root, "c") in changed.dependency_roots
+    assert DependencyState.materialization(changed, command) == {:ok, :present}
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
+
+    state = ProjectState.snapshot(workspace, command, opts)
+    assert state.status == :ok, inspect(state.unknown_reasons)
+    assert state.transitive_local_dependencies == ["b", "c"]
+    assert is_binary(ProjectState.task_hash(state, :test))
   end
 
   @tag skip: @inspection_skip

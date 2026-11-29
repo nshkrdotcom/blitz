@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refreshing it after project-code evaluation and at independent readiness or
   verification boundaries. Bound raw protocol capture in memory under the
   existing process guardian rather than writing intermediate logs.
+- Separate standard live prerequisite materialization from transitive validation
+  identity. Avoid a second refinement and dependency guard when a guarded
+  inspection hit already uses the resolved input surface; retain independent
+  task readiness and post-execution observations.
 - Load the precompiled isolated inspector on matching runtimes instead of
   recompiling its implementation for every child VM. Distinct runtimes compile
   the same source in the child; inspection identity includes the implementation
