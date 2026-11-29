@@ -3,7 +3,7 @@ defmodule Blitz.IdentityTest do
 
   import Blitz.TestSupport.Fixture, only: [git!: 2]
 
-  alias Blitz.TestState.{FileFingerprint, Git, Hash, Probe}
+  alias Blitz.TestState.{FileFingerprint, Git, Hash, Observation, Probe}
   alias Blitz.TestSupport.Fixture
 
   setup do
@@ -113,7 +113,7 @@ defmodule Blitz.IdentityTest do
     assert :ets.lookup_element(counters, :file_opens, 2) == count
 
     File.write!(source, "two")
-    boundary = Blitz.TestState.Observation.boundary(cache)
+    boundary = Observation.boundary(cache)
 
     current =
       FileFingerprint.project(root, ".", Keyword.put(opts, :observation_minimum, boundary))

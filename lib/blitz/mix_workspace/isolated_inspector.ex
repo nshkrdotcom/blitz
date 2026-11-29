@@ -29,6 +29,8 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     System.argv([])
     Mix.start()
     :ok = Application.stop(:mix)
+    # Crypto is inspector-owned: hashing must not change the request baseline.
+    {:ok, _} = Application.ensure_all_started(:crypto)
     handshake = Path.join(directory, "handshake.json")
 
     File.write!(
@@ -93,6 +95,7 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     previous_modules = Map.new(:code.all_loaded())
     previous_required = Code.required_files()
     previous_apps = Application.started_applications()
+    previous_loaded = Application.loaded_applications()
 
     try do
       Enum.each(env, &set_environment/1)
@@ -102,9 +105,11 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
         evaluate(request)
       end)
     after
-      # Stopping Mix resets the project stack, task/dependency caches and
-      # context via its own application lifecycle, not private ETS tables.
+      # Mix's project/dependency caches can survive application shutdown.
+      # Clear them through Mix before releasing the request's modules.
       true = is_nil(Mix.Project.get())
+      reset_hex_applications(previous_apps, previous_loaded)
+      Mix.State.clear_cache()
       :ok = Application.stop(:mix)
       true = System.get_env() == requested_env
       Enum.each(env, fn {key, _value} -> set_environment({key, previous_env[key]}) end)
@@ -112,48 +117,87 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
       Code.unrequire_files(Code.required_files() -- previous_required)
       purge_request_modules(previous_modules, previous_path)
       true = Enum.sort(Application.started_applications()) == Enum.sort(previous_apps)
+      true = Enum.sort(Application.loaded_applications()) == Enum.sort(previous_loaded)
     end
+  end
+
+  # Mix can start the installed Hex archive and its OTP dependencies while
+  # converging an ordinary dependency graph. Stop them before purging their
+  # code. Do not treat arbitrary project-started applications as reusable.
+  defp reset_hex_applications(previous_apps, previous_loaded) do
+    started = application_names(Application.started_applications() -- previous_apps) -- [:mix]
+    loaded = application_names(Application.loaded_applications() -- previous_loaded) -- [:mix]
+    added = Enum.uniq(started ++ loaded)
+
+    if added != [] do
+      true = :hex in added
+      order = :hex |> application_order() |> Enum.uniq() |> Enum.reverse()
+      true = added -- order == []
+      Enum.each(order, &release_application(&1, started, loaded))
+    end
+  end
+
+  defp application_names(applications), do: Enum.map(applications, &elem(&1, 0))
+
+  defp application_order(app) do
+    dependencies = Application.spec(app, :applications) || []
+    Enum.flat_map(dependencies, &application_order/1) ++ [app]
+  end
+
+  defp release_application(app, started, loaded) do
+    if app in started, do: :ok = Application.stop(app)
+    if app in loaded, do: :ok = Application.unload(app)
   end
 
   defp set_environment({key, nil}), do: System.delete_env(key)
   defp set_environment({key, value}), do: System.put_env(key, value)
 
   defp purge_request_modules(previous, paths) do
-    Enum.each(:code.all_loaded(), fn {module, location} ->
-      case Map.fetch(previous, module) do
-        {:ok, ^location} ->
-          :ok
+    Enum.each(:code.all_loaded(), &purge_request_module(&1, previous, paths))
+  end
 
-        {:ok, _different} ->
-          raise "configuration replaced an existing module"
+  defp purge_request_module({module, location}, previous, paths) do
+    case Map.fetch(previous, module) do
+      {:ok, ^location} ->
+        :ok
 
-        :error ->
-          unless is_list(location) and :filename.dirname(location) in paths do
-            true = :code.soft_purge(module)
-            true = :code.delete(module)
-            true = :code.soft_purge(module)
-          end
-      end
-    end)
+      {:ok, _different} ->
+        raise "configuration replaced an existing module"
+
+      :error ->
+        unless runtime_module?(location, paths), do: purge_module(module)
+    end
+  end
+
+  # An empty location denotes code compiled in memory, not a file in the
+  # current directory. Relative paths likewise cannot establish VM ownership.
+  defp runtime_module?(location, paths) do
+    is_list(location) and location != [] and :filename.pathtype(location) == :absolute and
+      :filename.dirname(location) in paths
+  end
+
+  defp purge_module(module) do
+    true = :code.soft_purge(module)
+    true = :code.delete(module)
+    true = :code.soft_purge(module)
+    false = :code.is_loaded(module)
   end
 
   defp evaluate(request) do
-    try do
-      true = request["schema"] == @schema
-      System.argv([])
-      set_context(request)
+    true = request["schema"] == @schema
+    System.argv([])
+    set_context(request)
 
-      Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
-        {data, lock} = project(Mix.Project.config(), request)
-        materialization = materialization(data["declarations"], lock, data["paths"], request)
-        Map.put(data, "materialization", materialization)
-      end)
-    rescue
-      error -> unknown("inspection_failed:" <> Atom.to_string(error.__struct__))
-    catch
-      :throw, {:unknown, reason} -> unknown(reason)
-      _kind, _reason -> unknown("inspection_failed")
-    end
+    Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
+      {data, lock} = project(Mix.Project.config(), request)
+      materialization = materialization(data["declarations"], lock, data["paths"], request)
+      Map.put(data, "materialization", materialization)
+    end)
+  rescue
+    error -> unknown("inspection_failed:" <> Atom.to_string(error.__struct__))
+  catch
+    :throw, {:unknown, reason} -> unknown(reason)
+    _kind, _reason -> unknown("inspection_failed")
   end
 
   defp set_context(request) do

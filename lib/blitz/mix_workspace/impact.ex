@@ -422,17 +422,18 @@ defmodule Blitz.MixWorkspace.Impact do
     config = workspace.tasks[entry.task]
     tasks = if config && config.preflight?, do: [entry.task, :deps_get], else: [entry.task]
 
-    Enum.any?(tasks, fn task ->
-      config = workspace.tasks[task]
-      env = if config, do: config.env
-      opaque_env? = (is_function(env) or is_tuple(env)) and is_nil(config.cache_key)
+    opaque_mapper? =
+      not is_nil(entry.opts[:command_mapper]) and is_nil(entry.opts[:command_mapper_cache_key])
 
-      opaque_mapper? =
-        not is_nil(entry.opts[:command_mapper]) and
-          is_nil(entry.opts[:command_mapper_cache_key])
+    Enum.any?(tasks, &opaque_task?(workspace.tasks[&1], opaque_mapper?))
+  end
 
-      (opaque_env? or opaque_mapper?) and not (is_map(config) and config.read_only?)
-    end)
+  defp opaque_task?(%{read_only?: true}, _opaque_mapper?), do: false
+
+  defp opaque_task?(config, opaque_mapper?) do
+    env = if config, do: config.env
+    opaque_env? = (is_function(env) or is_tuple(env)) and is_nil(config.cache_key)
+    opaque_env? or opaque_mapper?
   end
 
   @doc false
@@ -663,45 +664,43 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp verify_prerequisite(%Result{failure_kind: nil} = result, metadata, post_state, context) do
-    if Map.get(metadata, :required_preflight?, false) or
-         metadata.decision.classification.kind == :acquisition do
-      {command, state} =
-        if Map.get(metadata, :required_preflight?, false) do
-          dependent = metadata.dependent
-          {dependent.command, ready_snapshot(dependent, context)}
-        else
-          {metadata.entry.command, post_state}
-        end
+    required? = Map.get(metadata, :required_preflight?, false)
 
-      case prerequisites(command, state) do
-        {:missing, reasons} ->
-          %{
-            result
-            | failure_kind: :startup_error,
-              failure_reason:
-                "dependency acquisition exited successfully but required artifacts are missing: #{inspect(reasons)}"
-          }
+    cond do
+      required? ->
+        dependent = metadata.dependent
+        state = ready_snapshot(dependent, context)
+        verify_materialization(result, prerequisites(dependent.command, state), true)
 
-        {:unknown, reason} ->
-          if Map.get(metadata, :required_preflight?, false) do
-            %{
-              result
-              | failure_kind: :startup_error,
-                failure_reason: "dependency acquisition could not be verified: #{inspect(reason)}"
-            }
-          else
-            result
-          end
+      metadata.decision.classification.kind == :acquisition ->
+        verify_materialization(result, prerequisites(metadata.entry.command, post_state), false)
 
-        {:ok, :present} ->
-          result
-      end
-    else
-      result
+      true ->
+        result
     end
   end
 
   defp verify_prerequisite(result, _metadata, _post_state, _context), do: result
+
+  defp verify_materialization(result, {:missing, reasons}, _required?) do
+    %{
+      result
+      | failure_kind: :startup_error,
+        failure_reason:
+          "dependency acquisition exited successfully but required artifacts are missing: #{inspect(reasons)}"
+    }
+  end
+
+  defp verify_materialization(result, {:unknown, reason}, true) do
+    %{
+      result
+      | failure_kind: :startup_error,
+        failure_reason: "dependency acquisition could not be verified: #{inspect(reason)}"
+    }
+  end
+
+  defp verify_materialization(result, {:unknown, _reason}, false), do: result
+  defp verify_materialization(result, {:ok, :present}, _required?), do: result
 
   defp verify_outputs(%Result{failure_kind: nil} = result, %{outputs: :missing}) do
     %{
@@ -998,7 +997,7 @@ defmodule Blitz.MixWorkspace.Impact do
         {:run, "required outputs are missing or unreadable", :prerequisite}
 
       base.materialization != {:ok, :present} ->
-        {:run, prerequisite_reason(base.materialization), :prerequisite}
+        {:run, materialization_reason(base.materialization), :prerequisite}
 
       covered? ->
         {:skip, "exact passed task state exists", :exact_task_state}
@@ -1010,6 +1009,12 @@ defmodule Blitz.MixWorkspace.Impact do
         {:run, evidence_reason(evidence), :missing_evidence}
     end
   end
+
+  defp materialization_reason({:missing, reasons}),
+    do: "missing dependency materialization: #{inspect(reasons)}"
+
+  defp materialization_reason({:unknown, reason}),
+    do: "bootstrap uncertainty: #{inspect(reason)}"
 
   defp evidence(
          %{

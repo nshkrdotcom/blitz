@@ -333,54 +333,7 @@ defmodule Blitz.Runner do
     }
 
     try do
-      if options.announce? do
-        available = Resources.initial_available_mib(budget)
-
-        IO.puts(
-          "Blitz: #{budget.cpu_millicpus} mCPU, " <>
-            "#{available || "unknown"} MiB available, #{length(items)} commands; admission=advisory"
-        )
-      end
-
-      state =
-        event(state, :run_started, %{
-          nominal_mcpu: budget.cpu_millicpus,
-          detected_mcpu: budget.detected_cpu_millicpus,
-          explicit_cpu_mcpu: budget.explicit_cpu_millicpus,
-          explicit_memory_mib: budget.explicit_memory_mib,
-          physical_memory_mib: budget.physical_memory_mib,
-          usable_physical_memory_mib: budget.usable_physical_memory_mib,
-          scope: budget.initial_sample[:scope],
-          sources: Map.get(budget, :cpu_sources),
-          headroom_status: budget.initial_sample[:status],
-          total: length(items),
-          scheduler: self()
-        })
-
-      state = loop(state)
-
-      state =
-        event(
-          state,
-          :run_finished,
-          Map.merge(state.stats, %{
-            elapsed_ms: now(state) - started,
-            actual_count:
-              Enum.sum(Enum.map(state.results, fn {_index, results} -> length(results) end)),
-            skipped: state.stats.skipped,
-            memory_wait_ms: MemoryWait.charge(state.memory_wait, now(state)).used
-          })
-        )
-
-      outcomes =
-        Map.new(state.outcomes, fn {index, outcome} ->
-          case Map.get(state.prerequisites, index, []) do
-            [] -> {index, outcome}
-            prerequisites -> {index, Map.put(outcome, :prerequisites, prerequisites)}
-          end
-        end)
-
-      {state.results, outcomes}
+      run_schedule(state)
     after
       cancel_workers()
 
@@ -394,6 +347,59 @@ defmodule Blitz.Runner do
       Process.delete(@registry_key)
       Process.delete(@guard_key)
     end
+  end
+
+  defp run_schedule(state) do
+    budget = state.budget
+
+    if state.options.announce? do
+      available = Resources.initial_available_mib(budget)
+
+      IO.puts(
+        "Blitz: #{budget.cpu_millicpus} mCPU, " <>
+          "#{available || "unknown"} MiB available, #{state.total} commands; admission=advisory"
+      )
+    end
+
+    state =
+      event(state, :run_started, %{
+        nominal_mcpu: budget.cpu_millicpus,
+        detected_mcpu: budget.detected_cpu_millicpus,
+        explicit_cpu_mcpu: budget.explicit_cpu_millicpus,
+        explicit_memory_mib: budget.explicit_memory_mib,
+        physical_memory_mib: budget.physical_memory_mib,
+        usable_physical_memory_mib: budget.usable_physical_memory_mib,
+        scope: budget.initial_sample[:scope],
+        sources: Map.get(budget, :cpu_sources),
+        headroom_status: budget.initial_sample[:status],
+        total: state.total,
+        scheduler: self()
+      })
+
+    state = loop(state)
+
+    state =
+      event(
+        state,
+        :run_finished,
+        Map.merge(state.stats, %{
+          elapsed_ms: now(state) - state.started,
+          actual_count:
+            Enum.sum(Enum.map(state.results, fn {_index, results} -> length(results) end)),
+          skipped: state.stats.skipped,
+          memory_wait_ms: MemoryWait.charge(state.memory_wait, now(state)).used
+        })
+      )
+
+    outcomes =
+      Map.new(state.outcomes, fn {index, outcome} ->
+        case Map.get(state.prerequisites, index, []) do
+          [] -> {index, outcome}
+          prerequisites -> {index, Map.put(outcome, :prerequisites, prerequisites)}
+        end
+      end)
+
+    {state.results, outcomes}
   end
 
   defp loop(state) do
@@ -792,19 +798,25 @@ defmodule Blitz.Runner do
     if state.adapter != nil and prepared.waited? and memory_ok? do
       %{state | prepared: Map.delete(state.prepared, item.index)}
     else
-      case Admission.feasibility(demand, state.budget, state.memory) do
-        {:error, reason, message} ->
-          admission_failure(state, item, prepared, reason, message)
+      admit_command(state, item, prepared, cpu, cpu_ok?, memory_ok?)
+    end
+  end
 
-        :ok when cpu_ok? and memory_ok? ->
-          launch_command(state, item, prepared, cpu, :nominal)
+  defp admit_command(state, item, prepared, cpu, cpu_ok?, memory_ok?) do
+    demand = prepared.command.resources.memory_mib
 
-        :ok when cpu_ok? and not memory_ok? ->
-          state |> recycle_idle_inspector() |> wait_for_admission(item, prepared, cpu_ok?)
+    case Admission.feasibility(demand, state.budget, state.memory) do
+      {:error, reason, message} ->
+        admission_failure(state, item, prepared, reason, message)
 
-        :ok ->
-          wait_for_admission(state, item, prepared, cpu_ok?)
-      end
+      :ok when cpu_ok? and memory_ok? ->
+        launch_command(state, item, prepared, cpu, :nominal)
+
+      :ok when cpu_ok? ->
+        state |> recycle_idle_inspector() |> wait_for_admission(item, prepared, true)
+
+      :ok ->
+        wait_for_admission(state, item, prepared, false)
     end
   end
 
@@ -822,7 +834,7 @@ defmodule Blitz.Runner do
   # that commitment to the next preparation/finalization rather than charging
   # it twice; an idle service never prevents an actual command from progressing.
   defp retained_memory(state) do
-    if (state.adapter && function_exported?(state.adapter, :inspector_retained?, 1)) and
+    if not is_nil(state.adapter) and function_exported?(state.adapter, :inspector_retained?, 1) and
          state.adapter.inspector_retained?(state.context) and
          not Enum.any?(state.running, fn {_ref, job} ->
            job.kind in [:prepare, :finish] and job.memory > 0
@@ -939,26 +951,20 @@ defmodule Blitz.Runner do
 
     demand = @probe_memory - retained_memory(state)
     memory_ok? = known? and fits_memory?(state, demand)
-    state = if not memory_ok?, do: recycle_idle_inspector(state), else: state
+    state = if memory_ok?, do: state, else: recycle_idle_inspector(state)
 
-    fallback? = map_size(state.running) == 0 and not memory_ok?
-
-    cond do
-      cpu_ok? and (memory_ok? or fallback?) ->
-        launch_internal(
-          state,
-          kind,
-          entry,
-          cpu,
-          if(fallback?, do: 0, else: @probe_memory),
-          not fallback?
-        )
-
-      cpu_ok? ->
-        %{block(state, entry.item, memory_reason(state)) | memory_blocked?: true}
-
-      true ->
+    case {cpu_ok?, memory_ok?, map_size(state.running) == 0} do
+      {false, _, _} ->
         block(state, entry.item, :cpu)
+
+      {true, true, _} ->
+        launch_internal(state, kind, entry, cpu, @probe_memory, true)
+
+      {true, false, true} ->
+        launch_internal(state, kind, entry, cpu, 0, false)
+
+      {true, false, false} ->
+        %{block(state, entry.item, memory_reason(state)) | memory_blocked?: true}
     end
   end
 

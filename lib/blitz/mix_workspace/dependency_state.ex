@@ -71,21 +71,25 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp with_active_roots(opts, active) do
     declarations =
       Enum.reduce(Keyword.get(opts, :extra_config_inputs, %{}), %{}, fn {id, paths}, acc ->
-        root = Enum.find_value(active, fn {root, public_id} -> if public_id == id, do: root end)
-
-        root =
-          root ||
-            case FileFingerprint.canonical_root(id) do
-              {:ok, canonical} -> canonical
-              _other -> Path.expand(id)
-            end
-
+        root = declaration_root(id, active)
         Map.update(acc, root, paths, &Enum.uniq(&1 ++ paths))
       end)
 
     opts
     |> Keyword.put(:active_roots, Map.keys(active))
     |> Keyword.put(:extra_config_inputs, declarations)
+  end
+
+  defp declaration_root(id, active) do
+    Enum.find_value(active, fn {root, public_id} -> if public_id == id, do: root end) ||
+      canonical_declaration_root(id)
+  end
+
+  defp canonical_declaration_root(id) do
+    case FileFingerprint.canonical_root(id) do
+      {:ok, canonical} -> canonical
+      _other -> Path.expand(id)
+    end
   end
 
   @spec materialization(map(), Command.t() | nil) ::
@@ -619,9 +623,6 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     before.hash != current.hash or before.reasons != current.reasons
   end
-
-  defp declared_configuration_changed?(_basic, _refined, _before_opts, _opts, _context_opts),
-    do: false
 
   defp state(key, public_id, context) do
     node = Map.fetch!(context.nodes, key)

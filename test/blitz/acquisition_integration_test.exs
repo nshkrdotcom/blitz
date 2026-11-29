@@ -2,6 +2,7 @@ defmodule Blitz.AcquisitionIntegrationTest do
   use ExUnit.Case, async: true
 
   alias Blitz.MixWorkspace.Impact
+  alias Blitz.TestState.Store
   import Blitz.TestSupport.AcquisitionFixture
 
   @moduletag timeout: 180_000
@@ -12,7 +13,7 @@ defmodule Blitz.AcquisitionIntegrationTest do
       assert :ok = Blitz.MixWorkspace.run!(config, :test, [], @quiet)
       assert File.regular?(Path.join(root, "mix.lock"))
       assert File.dir?(Path.join(root, "deps/local_dependency/.git"))
-      refute File.exists?(Blitz.TestState.Store.new(root).root)
+      refute File.exists?(Store.new(root).root)
     end)
   end
 

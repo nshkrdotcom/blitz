@@ -41,48 +41,54 @@ defmodule Blitz.MixWorkspace.InspectorSession do
 
     case :global.trans(
            lock,
-           fn ->
-             started = now()
-             deadline = started + Keyword.get(opts, :inspector_timeout, 10_000)
-             env = effective_env(command, opts)
-             identity = {pair.identity, Map.drop(env, @local_env)}
-
-             if :ets.member(table, :inspector_inflight) do
-               increment(opts, :inspector_recycles, 1)
-               close(table)
-             end
-
-             :ets.insert(table, {:inspector_inflight, self()})
-
-             try do
-               result =
-                 with {:ok, session} <-
-                        session(table, identity, root, command, pair, script, opts, deadline),
-                      {:ok, response} <-
-                        exchange(table, session, root, env, request, opts, deadline),
-                      {:ok, decoded} <- validate.(response),
-                      true <- decoded["toolchain"] == session.runtime do
-                   {:ok, decoded}
-                 else
-                   false -> {:unknown, :inspector_runtime_mismatch}
-                   unknown -> unknown
-                 end
-
-               case result do
-                 {:ok, _decoded} -> :ets.delete(table, :inspector_inflight)
-                 _unknown -> increment(opts, :inspector_faults, 1)
-               end
-
-               result
-             after
-               increment(opts, :inspector_request_ms, now() - started)
-               if :ets.member(table, :inspector_inflight), do: close(table)
-             end
-           end,
+           fn -> locked_request(table, command, root, pair, request, script, opts, validate) end,
            [node()]
          ) do
       :aborted -> {:unknown, :inspection_session_lock}
       result -> result
+    end
+  end
+
+  defp locked_request(table, command, root, pair, request, script, opts, validate) do
+    started = now()
+    deadline = started + Keyword.get(opts, :inspector_timeout, 10_000)
+    env = effective_env(command, opts)
+    identity = {pair.identity, Map.drop(env, @local_env)}
+
+    if :ets.member(table, :inspector_inflight) do
+      increment(opts, :inspector_recycles, 1)
+      close(table)
+    end
+
+    :ets.insert(table, {:inspector_inflight, self()})
+
+    try do
+      result =
+        with {:ok, session} <-
+               session(table, identity, root, command, pair, script, opts, deadline) do
+          validated_exchange(table, session, root, env, request, opts, deadline, validate)
+        end
+
+      case result do
+        {:ok, _decoded} -> :ets.delete(table, :inspector_inflight)
+        _unknown -> increment(opts, :inspector_faults, 1)
+      end
+
+      result
+    after
+      increment(opts, :inspector_request_ms, now() - started)
+      if :ets.member(table, :inspector_inflight), do: close(table)
+    end
+  end
+
+  defp validated_exchange(table, session, root, env, request, opts, deadline, validate) do
+    with {:ok, response} <- exchange(table, session, root, env, request, opts, deadline),
+         {:ok, decoded} <- validate.(response),
+         true <- decoded["toolchain"] == session.runtime do
+      {:ok, decoded}
+    else
+      false -> {:unknown, :inspector_runtime_mismatch}
+      unknown -> unknown
     end
   end
 
@@ -293,28 +299,32 @@ defmodule Blitz.MixWorkspace.InspectorSession do
     :ets.delete(table, :inspector_inflight)
 
     case :ets.take(table, :inspector_session) do
-      [{:inspector_session, session}] ->
-        monitor = Process.monitor(session.pid)
-        Process.exit(session.pid, :kill)
-        await_down(monitor, session.pid)
-
-        increment([counters: session.counters], :inspector_process_ms, now() - session.started)
-
-        if :ets.info(session.registry) != :undefined do
-          for {_key, guard, {:guard, owner}} <- :ets.tab2list(session.registry),
-              owner == session.pid do
-            await_down(Process.monitor(guard), guard)
-          end
-
-          :ets.delete(session.registry, session.pid)
-          if session.private_registry?, do: :ets.delete(session.registry)
-        end
-
-      [] ->
-        :ok
+      [{:inspector_session, session}] -> close_session(session)
+      [] -> :ok
     end
 
     :ok
+  end
+
+  defp close_session(session) do
+    monitor = Process.monitor(session.pid)
+    Process.exit(session.pid, :kill)
+    await_down(monitor, session.pid)
+
+    increment([counters: session.counters], :inspector_process_ms, now() - session.started)
+
+    if :ets.info(session.registry) != :undefined do
+      release_session_registry(session)
+    end
+  end
+
+  defp release_session_registry(session) do
+    for {_key, guard, {:guard, owner}} <- :ets.tab2list(session.registry), owner == session.pid do
+      await_down(Process.monitor(guard), guard)
+    end
+
+    :ets.delete(session.registry, session.pid)
+    if session.private_registry?, do: :ets.delete(session.registry)
   end
 
   defp await_down(ref, pid) do

@@ -3,6 +3,7 @@ defmodule Blitz.DependencyStateTest do
 
   import Blitz.TestSupport.DependencyFixture
   alias Blitz.MixWorkspace.DependencyState
+  alias Blitz.MixWorkspace.InspectorSession
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.{Hash, Store}
@@ -17,12 +18,37 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
-  test "one paired session evaluates distinct projects and contexts in either order", %{root: root} do
-    fixture(root, "a", [], module: "Shared", extra: "test_paths: [Atom.to_string(Mix.env())],")
-    fixture(root, "b", [], module: "Shared", extra: "test_paths: [Atom.to_string(Mix.env())],")
-    alias Blitz.MixWorkspace.InspectorSession
+  test "one paired session evaluates distinct projects and contexts in either order", %{
+    root: root
+  } do
+    for project <- ["a", "b"] do
+      fixture(root, project, [],
+        module: "Shared",
+        extra: "test_paths: [BlitzRequestHelper.path(Mix.env())],"
+      )
 
-    for order <- [[{"a", "test"}, {"b", "dev"}], [{"b", "dev"}, {"a", "test"}]] do
+      directory = Path.join(root, project)
+      mixfile = Path.join(directory, "mix.exs")
+
+      File.write!(Path.join(directory, "helper.exs"), """
+      defmodule BlitzRequestHelper do
+        def path(env), do: Atom.to_string(env)
+      end
+      """)
+
+      File.write!(
+        mixfile,
+        """
+        false = :code.is_loaded(Shared.MixProject)
+        false = :code.is_loaded(BlitzRequestHelper)
+        Code.require_file("helper.exs", __DIR__)
+        """ <> File.read!(mixfile)
+      )
+    end
+
+    order = [{"a", "test"}, {"b", "test"}, {"a", "dev"}, {"b", "dev"}]
+
+    for order <- [order, Enum.reverse(order)] do
       table = :ets.new(:session_test, [:set, :public])
       opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
 
@@ -32,10 +58,24 @@ defmodule Blitz.DependencyStateTest do
           assert {:ok, data} = MixInspector.inspect(effective, opts)
           assert data["context"]["env"] == env
           assert data["paths"]["test"] == [Path.join([root, project, env])]
+          assert data["paths"]["mix"] == Path.join([root, project, "mix.exs"])
+
+          assert %{
+                   "type" => "tuple",
+                   "items" => [
+                     %{"type" => "atom", "value" => "app"},
+                     %{"type" => "atom", "value" => project}
+                   ]
+                 } in data["semantic_config"]["common"]
+
+          wrong = put_in(data, ["paths", "mix"], Path.join(root, "wrong/mix.exs"))
+
+          assert {:unknown, :invalid_inspector_schema} =
+                   MixInspector.decode_response(JSON.encode!(wrong), effective.cd)
         end
 
         assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 1
-        assert :ets.lookup_element(table, :inspector_requests, 2) == 2
+        assert :ets.lookup_element(table, :inspector_requests, 2) == length(order)
         assert InspectorSession.retained?(table)
       after
         InspectorSession.close(table)
@@ -48,15 +88,63 @@ defmodule Blitz.DependencyStateTest do
   @tag skip: @inspection_skip
   test "a timed-out retained request closes the session before another evaluation", %{root: root} do
     fixture(root, "a", [])
-    fixture(root, "b", [], extra: ~s(build_path: (Process.sleep(2000); "_build"),))
-    alias Blitz.MixWorkspace.InspectorSession
+    fixture(root, "b", [], extra: ~s|build_path: (Process.sleep(2000); "_build"),|)
     table = :ets.new(:session_timeout, [:set, :public])
     opts = [session_owner: table, counters: table]
 
     try do
       assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
-      assert {:unknown, _} = MixInspector.inspect(command(root, "b"), Keyword.put(opts, :inspector_timeout, 100))
+
+      [{:inspector_session, %{pid: pid, directory: directory}}] =
+        :ets.lookup(table, :inspector_session)
+
+      assert {:unknown, :inspector_session_timeout} =
+               MixInspector.inspect(
+                 command(root, "b"),
+                 Keyword.put(opts, :inspector_timeout, 100)
+               )
+
       refute InspectorSession.retained?(table)
+      refute Process.alive?(pid)
+      refute File.exists?(directory)
+      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
+      assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
+    after
+      InspectorSession.close(table)
+      :ets.delete(table)
+    end
+  end
+
+  @tag skip: @inspection_skip
+  test "an unexpected started application invalidates the retained session", %{root: root} do
+    fixture(root, "a", [])
+    fixture(root, "b", [])
+    mixfile = Path.join(root, "b/mix.exs")
+
+    File.write!(
+      mixfile,
+      """
+      :ok = :application.load({:application, :blitz_fixture_leak,
+        [description: ~c"Fixture", vsn: ~c"1", modules: [], registered: [],
+         applications: [:kernel, :stdlib]]})
+      :ok = Application.start(:blitz_fixture_leak)
+      """ <> File.read!(mixfile)
+    )
+
+    table = :ets.new(:session_application, [:set, :public])
+    opts = [session_owner: table, counters: table]
+
+    try do
+      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
+
+      [{:inspector_session, %{pid: pid, directory: directory}}] =
+        :ets.lookup(table, :inspector_session)
+
+      assert {:unknown, :inspector_session_exit} = MixInspector.inspect(command(root, "b"), opts)
+      refute InspectorSession.retained?(table)
+      refute Process.alive?(pid)
+      refute File.exists?(directory)
+
       assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
       assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
     after
@@ -589,6 +677,7 @@ defmodule Blitz.DependencyState2Test do
   import Blitz.TestSupport.DependencyFixture
   alias Blitz.MixWorkspace.Acquisition
   alias Blitz.MixWorkspace.DependencyState
+  alias Blitz.MixWorkspace.InspectorSession
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.Hash
@@ -643,22 +732,29 @@ defmodule Blitz.DependencyState2Test do
       source_script = Path.expand("../../lib/blitz/mix_workspace/inspector.exs", __DIR__)
       File.cp!(source_script, script)
       File.write!(Path.join(directory, "isolated_inspector.ex"), artifact.source)
-      response = Path.join(directory, "response.json")
-      File.write!(response <> ".beam", artifact.beam)
+      pair = %{pair | inspector_runtime: artifact.runtime, inspector_beam: artifact.beam}
 
       request = %{
         "schema" => "blitz-mix-inspection-v2-config",
-        "args" => command.args,
+        "args" => MixInspector.configuration_args(command),
         "mix_env" => Map.new(command.env)["MIX_ENV"],
         "mix_target" => Map.new(command.env)["MIX_TARGET"],
         "acquisition" => false,
-        "inspector_runtime" => artifact.runtime
+        "only" => nil,
+        "resolution_lockfile" => nil
       }
 
-      File.write!(response <> ".request", JSON.encode!(request))
-      child = %{command | command: pair.elixir, args: [script, "--", response]}
-      assert {:ok, _result} = Probe.execute(child)
-      assert {:ok, decoded} = MixInspector.decode_response(File.read!(response), command.cd)
+      assert {:ok, decoded} =
+               InspectorSession.request(
+                 command,
+                 command.cd,
+                 pair,
+                 request,
+                 script,
+                 [],
+                 &MixInspector.decode_response(JSON.encode!(&1), command.cd)
+               )
+
       decoded
     end)
   end
@@ -706,21 +802,40 @@ defmodule Blitz.DependencyState2Test do
     }
 
     File.write!(Path.join(root, "a/mix.lock"), inspect(lock, limit: :infinity))
+    fixture(root, "b", [])
     command = %{command(root, "a") | args: ["deps.get", "--only=test"]}
-    assert {:ok, test_scope} = MixInspector.inspect(command)
-
-    assert test_scope["materialization"]["status"] == "ok",
-           inspect(test_scope["materialization"])
-
-    assert required_apps(test_scope) == ["test_dep", "transitive"]
-
-    assert {:ok, prod_scope} =
-             MixInspector.inspect(%{command | args: ["deps.get", "--only", "prod"]})
-
-    assert required_apps(prod_scope) == ["prod_dep"]
+    prod = %{command | args: ["deps.get", "--only", "prod"]}
     board = %{command | env: command.env ++ [{"MIX_TARGET", "board"}]} |> Command.new()
-    assert {:ok, board_scope} = MixInspector.inspect(board)
-    assert required_apps(board_scope) == ["board_dep", "test_dep", "transitive"]
+    independent = command(root, "b")
+
+    requests = [
+      {command, ["test_dep", "transitive"]},
+      {independent, []},
+      {prod, ["prod_dep"]},
+      {board, ["board_dep", "test_dep", "transitive"]},
+      {independent, []}
+    ]
+
+    for order <- [requests, Enum.reverse(requests)] do
+      table = :ets.new(:hex_session, [:set, :public])
+      opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
+
+      try do
+        for {effective, expected} <- order do
+          assert {:ok, scope} = MixInspector.inspect(effective, opts)
+          assert scope["paths"]["mix"] == Path.join(effective.cd, "mix.exs")
+          assert scope["materialization"]["status"] == "ok", inspect(scope["materialization"])
+          assert required_apps(scope) == expected
+        end
+
+        assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 1
+        assert :ets.lookup_element(table, :inspector_requests, 2) == length(order)
+        assert InspectorSession.retained?(table)
+      after
+        InspectorSession.close(table)
+        :ets.delete(table)
+      end
+    end
   end
 
   test "materialization cannot reuse a different acquisition restriction", %{root: root} do
@@ -1101,7 +1216,7 @@ defmodule Blitz.DependencyState4Test do
     fixture(root, "a", [])
     File.write!(Path.join(root, "a/mix.exs"), "receive do\n  :never -> :ok\nend\n")
 
-    assert {:unknown, {:probe_exit, :timeout, nil}} =
+    assert {:unknown, :inspector_session_timeout} =
              MixInspector.inspect(command(root, "a"), inspector_timeout: 150)
 
     assert {:unknown, {:probe_exit, :timeout, nil}} =

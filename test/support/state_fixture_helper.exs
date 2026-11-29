@@ -3,7 +3,7 @@ defmodule Blitz.TestSupport.StateFixture do
 
   import ExUnit.Assertions
   alias Blitz.Command
-  alias Blitz.MixWorkspace.Impact
+  alias Blitz.MixWorkspace.{Impact, MixInspector}
   alias Blitz.TestState.Store
   alias Blitz.TestSupport.{Fixture, ObservationFixture}
 
@@ -57,7 +57,7 @@ defmodule Blitz.TestSupport.StateFixture do
   # advisory plans intentionally never start an inspector.
   defp plan(config, task, opts, []) do
     inspector = fn command, options ->
-      Blitz.MixWorkspace.MixInspector.inspect(command, Keyword.delete(options, :cached_only?))
+      MixInspector.inspect(command, Keyword.delete(options, :cached_only?))
     end
 
     Impact.plan_internal!(config, task, [], opts, inspector: inspector)

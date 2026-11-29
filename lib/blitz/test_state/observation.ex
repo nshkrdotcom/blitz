@@ -27,30 +27,31 @@ defmodule Blitz.TestState.Observation do
 
   def immutable(opts, identity, fun) do
     case opts[:memo] do
-      nil ->
-        fun.()
+      nil -> fun.()
+      table -> immutable_read(table, {:invocation_fact, identity}, fun)
+    end
+  end
 
-      table ->
-        key = {:invocation_fact, identity}
+  defp immutable_read(table, key, fun) do
+    case :global.trans(
+           {{__MODULE__, table, key}, self()},
+           fn -> immutable_fact(table, key, fun) end,
+           [node()]
+         ) do
+      :aborted -> fun.()
+      value -> value
+    end
+  end
 
-        case :global.trans(
-               {{__MODULE__, table, key}, self()},
-               fn ->
-                 case :ets.lookup(table, key) do
-                   [{^key, value}] ->
-                     value
+  defp immutable_fact(table, key, fun) do
+    case :ets.lookup(table, key) do
+      [{^key, value}] ->
+        value
 
-                   [] ->
-                     value = fun.()
-                     :ets.insert(table, {key, value})
-                     value
-                 end
-               end,
-               [node()]
-             ) do
-          :aborted -> fun.()
-          value -> value
-        end
+      [] ->
+        value = fun.()
+        :ets.insert(table, {key, value})
+        value
     end
   end
 
@@ -60,28 +61,30 @@ defmodule Blitz.TestState.Observation do
 
     case :global.trans(
            {{__MODULE__, table, key}, self()},
-           fn ->
-             generation = counter(table, :mutation_generation)
-
-             case :ets.lookup(table, key) do
-               [{^key, ^generation, start, value}] when start >= minimum ->
-                 {value, :cached}
-
-               _other ->
-                 start = max(minimum, counter(table, :read_boundary))
-                 value = fun.(Keyword.put(opts, :observation_minimum, start))
-
-                 if generation == counter(table, :mutation_generation) do
-                   :ets.insert(table, {key, generation, start, value})
-                 end
-
-                 {value, :read}
-             end
-           end,
+           fn -> input_fact(table, key, minimum, opts, fun) end,
            [node()]
          ) do
       :aborted -> {fun.(opts), :read}
       result -> result
+    end
+  end
+
+  defp input_fact(table, key, minimum, opts, fun) do
+    generation = counter(table, :mutation_generation)
+
+    case :ets.lookup(table, key) do
+      [{^key, ^generation, start, value}] when start >= minimum ->
+        {value, :cached}
+
+      _other ->
+        start = max(minimum, counter(table, :read_boundary))
+        value = fun.(Keyword.put(opts, :observation_minimum, start))
+
+        if generation == counter(table, :mutation_generation) do
+          :ets.insert(table, {key, generation, start, value})
+        end
+
+        {value, :read}
     end
   end
 

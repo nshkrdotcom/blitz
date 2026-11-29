@@ -654,8 +654,8 @@ defmodule Blitz.TestState.FileFingerprint do
   defp finish_file(_path, _before, {:unknown, reason}, counters, _opts),
     do: {%{status: :unknown, kind: :file, reason: reason}, counters}
 
-  defp build_snapshot(root, project_path, entries, counters, reasons, opts, files_hash \\ nil) do
-    hashes = snapshot_hashes(entries, root, opts, files_hash)
+  defp build_snapshot(root, project_path, entries, counters, reasons, opts) do
+    hashes = snapshot_hashes(entries, root, opts)
 
     lockfile = relative_key(root, Path.expand(Keyword.get(opts, :lockfile, "mix.lock"), root))
     reasons = Enum.uniq(reasons)
@@ -681,21 +681,18 @@ defmodule Blitz.TestState.FileFingerprint do
     })
   end
 
-  defp snapshot_hashes(entries, root, opts, files_hash),
-    do: full_snapshot_hashes(encoded_entries(entries), root, opts, files_hash)
+  defp snapshot_hashes(entries, root, opts) do
+    encoded = encoded_entries(entries)
 
-  defp full_snapshot_hashes(encoded, root, opts, files_hash) do
     Map.new(@categories, fn category ->
-      {hash_key(category), snapshot_category_hash(category, encoded, root, opts, files_hash)}
+      {hash_key(category), snapshot_category_hash(category, encoded, root, opts)}
     end)
   end
 
-  defp snapshot_category_hash(:files, _entries, _root, _opts, hash) when is_binary(hash), do: hash
-
-  defp snapshot_category_hash(:files, encoded, _root, _opts, _hash),
+  defp snapshot_category_hash(:files, encoded, _root, _opts),
     do: encoded_category_hash(encoded, "files")
 
-  defp snapshot_category_hash(category, encoded, root, opts, _hash) do
+  defp snapshot_category_hash(category, encoded, root, opts) do
     selected =
       Enum.filter(encoded, fn {path, _entry} -> category?(category, path, root, opts) end)
 

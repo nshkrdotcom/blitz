@@ -342,8 +342,9 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp valid_project?(data, root) do
     is_binary(data["context"]["env"]) and is_binary(data["context"]["target"]) and
       Enum.all?(data["aliases"], &is_binary/1) and Enum.all?(data["opaque_tasks"], &is_binary/1) and
-      data["paths"]["root"] == root and valid_paths?(data["paths"], root) and
-      valid_toolchain?(data["toolchain"]) and valid_configuration?(data["semantic_config"])
+      data["paths"]["root"] == root and data["paths"]["mix"] == Path.join(root, "mix.exs") and
+      valid_paths?(data["paths"], root) and valid_toolchain?(data["toolchain"]) and
+      valid_configuration?(data["semantic_config"])
   end
 
   defp valid_dependency_data?(data) do
