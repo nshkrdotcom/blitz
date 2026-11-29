@@ -270,11 +270,20 @@ defmodule Blitz.MixWorkspace.MixInspector do
   end
 
   defp read_inspection(child, response, root, pair, opts) do
-    with {:ok, _result} <-
-           Probe.execute(child, timeout: Keyword.get(opts, :inspector_timeout, 10_000)),
+    with {:ok, _result} <- execute_inspector(child, opts),
          {:ok, bytes} <- Probe.read(response, @maximum_response),
          {:ok, decoded} <- decode_response(bytes, root) do
       {:ok, Map.put(decoded, "toolchain_identity", pair.identity)}
+    end
+  end
+
+  defp execute_inspector(child, opts) do
+    started = System.monotonic_time(:millisecond)
+
+    try do
+      Probe.execute(child, timeout: Keyword.get(opts, :inspector_timeout, 10_000))
+    after
+      increment(opts, :inspector_process_ms, System.monotonic_time(:millisecond) - started)
     end
   end
 
@@ -792,7 +801,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       do: {input.hash, nil}
   end
 
-  defp increment(opts, key) do
-    if table = Keyword.get(opts, :counters), do: :ets.update_counter(table, key, 1, {key, 0})
+  defp increment(opts, key, amount \\ 1) do
+    if table = Keyword.get(opts, :counters), do: :ets.update_counter(table, key, amount, {key, 0})
   end
 end

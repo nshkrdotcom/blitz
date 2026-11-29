@@ -183,6 +183,12 @@ selected path root and includes the selected graph in the closure identity.
 This changes closure keys: older v2 evidence remains audit history but will not
 match the new identities.
 
+The resolved path closure is already flat: the parent computes each selected
+path identity as a leaf of the consumer identity, without recursive graph
+traversal or a second dependency-context memo. Conflicting contexts for one
+canonical root still fail closed. The identity domain and digest structure
+are unchanged by this simplification.
+
 The isolated inspector resolves the graph in the same consumer project stack
 entry used to read its metadata. A validated temporary lockfile is applied to
 that entry without a second evaluation of the consumer project.
@@ -208,7 +214,10 @@ Only the configuration observation and guard digest are stored; the file
 entries are local to one preparation or verification worker. A narrower
 explicit configuration guard does not substitute for the full validation
 fingerprint. The `project_observations` counter measures actual project file
-observation attempts, including retries and refinements.
+observation attempts, including retries and refinements. The
+`inspector_process_ms` counter sums elapsed bounded child execution times,
+including process startup and supervision. Concurrent executions can overlap;
+this sum is not an additional wall-time component.
 
 By default, inspection reuse is keyed by the full current observed input surface,
 exact argv/env, toolchain and dependency context. For conventional projects that
@@ -230,6 +239,9 @@ outside the lease. Owner tokens and worker capabilities guard publication;
 canceled/dead workers cannot publish late evidence. Read-only plans never acquire
 or create a lease; coverage while leased is unknown and always provisional.
 This protects evidence integrity, not host scheduling or network filesystems.
+An inventory scan under that lease enumerates every index path, reuses already
+validated cached records, and reads unobserved records. Duplicate sequences
+are checked across the entire inventory before retention or scope revocation.
 
 A crash can leave a stale lease. **Never force-unlock automatically.** Inspect
 its owner marker and verify that no process uses that exact v2 store. Only after

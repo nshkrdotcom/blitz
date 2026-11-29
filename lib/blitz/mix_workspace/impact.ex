@@ -160,6 +160,7 @@ defmodule Blitz.MixWorkspace.Impact do
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,
+      :inspector_process_ms,
       :planning_ms
     ]
 

@@ -950,6 +950,25 @@ defmodule Blitz.DependencyState4Test do
     assert state.transitive_local_dependencies == ["b", "c", "d"]
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
     assert :ets.lookup_element(counters, :file_opens, 2) == 8
+    assert :ets.lookup_element(counters, :inspector_process_ms, 2) > 0
+
+    states =
+      ProjectState.snapshot_all(workspace(root, ["a", "b", "c", "d"]),
+        commands: %{"a" => command(root, "a"), "c" => command(root, "c")}
+      )
+
+    for key <- [
+          :dependency_hash,
+          :dependency_declaration_hash,
+          :declaration_stability_hash,
+          :project_state_hash,
+          :dependency_roots
+        ] do
+      assert states["a"][key] == state[key]
+    end
+
+    assert states["c"].dependency_roots == [states["c"].root]
+    assert states["c"].status == :ok
   end
 
   @tag skip: @inspection_skip

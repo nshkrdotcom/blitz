@@ -883,6 +883,7 @@ defmodule Blitz.Bench do
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,
+      :inspector_process_ms,
       :planning_ms,
       :index_reads,
       :index_writes,

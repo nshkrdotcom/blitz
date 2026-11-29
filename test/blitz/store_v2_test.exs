@@ -412,6 +412,24 @@ defmodule Blitz.TestState.StoreV2Test do
     refute Store.covered?(store, identity(2))
   end
 
+  test "a scan detects duplicate sequences across cached and unread records", %{root: root} do
+    store = Store.new(root, retention: :audit)
+    seed(store, passed(1))
+    seed(store, passed(2))
+    rewrite_index(store, identity(1), &Map.put(&1, "publication_sequence", 7))
+    rewrite_index(store, identity(2), &Map.put(&1, "publication_sequence", 7))
+
+    Store.with_lease(store, fn leased ->
+      assert Store.covered?(leased, identity(1))
+      assert Store.metrics(leased).index_reads == 1
+      Store.revoke_scope!(leased, %{project_path: "unrelated"})
+      assert {:error, :duplicate_sequence} = Store.lookup(leased, identity(1))
+      assert {:error, :duplicate_sequence} = Store.lookup(leased, identity(2))
+      assert Store.metrics(leased).index_reads == 2
+      assert Store.pending!(leased, identity(3)).publication_sequence == 8
+    end)
+  end
+
   test "direct lookups memoize each key and scope enumeration scans at most once", %{root: root} do
     store = Store.new(root, retention: :audit)
     Store.with_lease(store, fn leased -> Enum.each(1..20, &Store.record!(leased, passed(&1))) end)
@@ -425,6 +443,7 @@ defmodule Blitz.TestState.StoreV2Test do
       Store.revoke_scope!(leased, %{project_path: "apps/demo", task: :test})
       assert Store.metrics(leased).index_scans == 1
       reads = Store.metrics(leased).index_reads
+      assert reads == 21
       Enum.each(1..20, &refute(Store.covered?(leased, identity(&1))))
       assert Store.metrics(leased).index_reads == reads
     end)

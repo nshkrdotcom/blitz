@@ -39,13 +39,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         {Map.put(keys, id, key), context}
       end)
 
-    {states, _memo} =
-      Enum.map_reduce(keys, %{}, fn {id, key}, memo ->
-        {state, memo} = state_with_closures(key, id, context, memo)
-        {{id, state}, memo}
-      end)
-
-    Map.new(states)
+    Map.new(keys, fn {id, key} -> {id, state(key, id, context)} end)
   end
 
   @spec snapshot(map(), Command.t(), keyword()) :: map()
@@ -336,7 +330,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp inspect_node(key, public_id, inspection_command, context) do
     {node, context} = observe_locked_node(key, public_id, inspection_command, context)
-    {edges, context, reasons} = enumerate_edges(node, inspection_command, context, key)
+    {edges, reasons} = enumerate_edges(node, inspection_command, context)
 
     node = %{
       node
@@ -462,33 +456,34 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # The child returns the converged path closure in the consumer's context.
   # A dependency node is a current file observation plus that metadata, not a
   # second independent Mix project/graph evaluation. Every selected path is
-  # represented once under the consumer key, including transitive paths.
-  defp enumerate_edges(%{inspection: nil}, _command, context, _key), do: {[], context, []}
+  # represented once in the consumer's flat resolved closure, including
+  # transitive paths.
+  defp enumerate_edges(%{inspection: nil}, _command, _context), do: {[], []}
 
-  defp enumerate_edges(node, command, context, key) do
+  defp enumerate_edges(node, command, context) do
     case node.inspection["materialization"] do
       %{"status" => "ok", "path_projects" => %{"status" => "ok", "projects" => projects}} = graph ->
         declarations = Map.new(graph["path_dependencies"], &{&1["app"], &1})
         path_opts = MixInspector.path_project_opts(node.inspection, context.opts)
 
-        {edges, context} =
-          Enum.map_reduce(projects, context, fn project, context ->
+        edges =
+          Enum.map(projects, fn project ->
             declaration = Map.fetch!(declarations, project["app"])
-            observe_dependency(node, command, context, key, project, declaration, path_opts)
+            observe_dependency(node, command, context, project, declaration, path_opts)
           end)
 
-        {edges, context, []}
+        {edges, []}
 
       %{"status" => "ok", "path_projects" => %{"status" => "unknown", "reason" => reason}} ->
-        {[], context, [{:path_project_inspection, reason}]}
+        {[], [{:path_project_inspection, reason}]}
 
       _unknown ->
         # An unresolved path graph cannot establish declaration stability for
         # acquisition either. Remote-only acquisition retains its separate
         # post-lock contract when no path closure is known.
         if applicable_path_dependency?(node, command),
-          do: {[], context, [:unknown_path_dependency_graph]},
-          else: {[], context, []}
+          do: {[], [:unknown_path_dependency_graph]},
+          else: {[], []}
     end
   end
 
@@ -499,11 +494,10 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end)
   end
 
-  defp observe_dependency(node, command, context, consumer_key, project, declaration, path_opts) do
+  defp observe_dependency(node, command, context, project, declaration, path_opts) do
     path = declaration["path"]
     root = project["paths"]["root"]
     id = active_id(root, context.active)
-    key = {root, consumer_key, project["app"]}
 
     child =
       cond do
@@ -517,8 +511,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
           dependency_node(node, command, project, declaration, path_opts, id)
       end
 
-    edge = %{identity: declaration, key: key, root: root, direct?: project["direct"]}
-    {edge, %{context | nodes: Map.put(context.nodes, key, child)}}
+    %{identity: declaration, node: child, root: root, direct?: project["direct"]}
   end
 
   defp dependency_node(node, command, project, declaration, path_opts, id) do
@@ -676,16 +669,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp state(key, public_id, context) do
-    {state, _memo} = state_with_closures(key, public_id, context, %{})
-    state
-  end
-
-  defp state_with_closures(key, public_id, context, memo) do
     node = Map.fetch!(context.nodes, key)
-    {source, memo} = closure(key, :source, context.nodes, memo, %{})
-    {declaration, memo} = closure(key, :declaration, context.nodes, memo, %{})
-    {stability, memo} = closure(key, :stability, context.nodes, memo, %{})
-    roots = reachable_roots(key, context.nodes, MapSet.new()) |> MapSet.to_list() |> Enum.sort()
+    conflict? = conflicting_contexts?(node)
+    source = closure(node, :source, conflict?)
+    declaration = closure(node, :declaration, conflict?)
+    stability = closure(node, :stability, conflict?)
+    roots = [node.root | Enum.map(node.edges, & &1.root)] |> Enum.uniq() |> Enum.sort()
 
     dependencies = local_ids(roots, context.active) -- [public_id]
     direct_roots = for %{direct?: true, root: root} <- node.edges, do: root
@@ -736,11 +725,11 @@ defmodule Blitz.MixWorkspace.DependencyState do
         :effective_context
       ])
 
-    {Map.put(
-       state,
-       :project_state_hash,
-       if(state.status == :ok, do: Hash.hash("project-state", semantic), else: nil)
-     ), memo}
+    Map.put(
+      state,
+      :project_state_hash,
+      if(state.status == :ok, do: Hash.hash("project-state", semantic), else: nil)
+    )
   end
 
   defp local_ids(roots, active) do
@@ -751,48 +740,39 @@ defmodule Blitz.MixWorkspace.DependencyState do
     |> Enum.sort()
   end
 
-  defp closure(key, mode, nodes, memo, visiting) do
-    cache_key = {key, mode}
+  # Mix already supplies the complete selected path closure. Its path nodes
+  # are leaves in the consumer's identity, not independently resolved graphs.
+  # Keep the existing domain, own identity and sorted child digests unchanged.
+  defp closure(node, mode, conflict?) do
+    reasons = reasons_for(node, mode)
 
-    cond do
-      Map.has_key?(memo, cache_key) -> {Map.fetch!(memo, cache_key), memo}
-      Map.has_key?(visiting, key) -> {{:unknown, [{:dependency_cycle, elem(key, 0)}]}, memo}
-      true -> calculate_closure(key, mode, nodes, memo, Map.put(visiting, key, true))
+    {children, reasons} =
+      Enum.reduce(node.edges, {[], reasons}, fn edge, acc ->
+        append_dependency_digest(edge, mode, acc)
+      end)
+
+    reasons = if conflict?, do: [:conflicting_dependency_contexts | reasons], else: reasons
+    closure_digest(node, mode, children, reasons)
+  end
+
+  defp append_dependency_digest(edge, mode, {children, reasons}) do
+    case closure_digest(edge.node, mode, [], reasons_for(edge.node, mode)) do
+      {:ok, digest} -> {[{edge_identity(edge.identity, mode), digest} | children], reasons}
+      {:unknown, errors} -> {children, List.wrap(errors) ++ reasons}
     end
   end
 
-  defp calculate_closure(key, mode, nodes, memo, visiting) do
-    node = Map.fetch!(nodes, key)
-    reasons = if mode == :stability, do: node.stability_reasons, else: node.reasons
-
-    {children, reasons, memo} =
-      Enum.reduce(node.edges, {[], reasons, memo}, fn edge, {children, reasons, memo} ->
-        {result, memo} = closure(edge.key, mode, nodes, memo, visiting)
-
-        case result do
-          {:ok, digest} ->
-            {[{edge_identity(edge.identity, mode), digest} | children], reasons, memo}
-
-          {:unknown, errors} ->
-            {children, List.wrap(errors) ++ reasons, memo}
-        end
-      end)
-
-    contexts = reachable_contexts(key, nodes, %{}, %{})
-    conflicts = Enum.filter(contexts, fn {_root, values} -> MapSet.size(values) > 1 end)
-    reasons = if conflicts == [], do: reasons, else: [:conflicting_dependency_contexts | reasons]
-
-    result =
-      if reasons == [],
-        do:
-          Hash.safe_hash("resolved-dependency-closure:" <> Atom.to_string(mode), %{
-            own: own_identity(node, mode),
-            children: Enum.sort(children)
-          }),
-        else: {:unknown, Enum.uniq(reasons)}
-
-    {result, Map.put(memo, {key, mode}, result)}
+  defp closure_digest(node, mode, children, []) do
+    Hash.safe_hash("resolved-dependency-closure:" <> Atom.to_string(mode), %{
+      own: own_identity(node, mode),
+      children: Enum.sort(children)
+    })
   end
+
+  defp closure_digest(_node, _mode, _children, reasons), do: {:unknown, Enum.uniq(reasons)}
+
+  defp reasons_for(node, :stability), do: node.stability_reasons
+  defp reasons_for(node, _mode), do: node.reasons
 
   defp own_identity(node, mode) do
     basic = node.basic
@@ -830,36 +810,10 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp edge_identity(identity, :stability), do: Map.delete(identity, "lock")
   defp edge_identity(identity, _mode), do: identity
 
-  defp reachable_roots(key, nodes, seen) do
-    if MapSet.member?(seen, elem(key, 0)) do
-      seen
-    else
-      node = Map.fetch!(nodes, key)
-
-      Enum.reduce(node.edges, MapSet.put(seen, node.root), fn edge, acc ->
-        reachable_roots(edge.key, nodes, acc)
-      end)
-    end
-  end
-
-  defp reachable_contexts(key, nodes, visited, contexts) do
-    if Map.has_key?(visited, key) do
-      contexts
-    else
-      node = Map.fetch!(nodes, key)
-
-      contexts =
-        Map.update(
-          contexts,
-          node.root,
-          MapSet.new([node.context_hash]),
-          &MapSet.put(&1, node.context_hash)
-        )
-
-      Enum.reduce(node.edges, contexts, fn edge, acc ->
-        reachable_contexts(edge.key, nodes, Map.put(visited, key, true), acc)
-      end)
-    end
+  defp conflicting_contexts?(node) do
+    [node | Enum.map(node.edges, & &1.node)]
+    |> Enum.group_by(& &1.root, & &1.context_hash)
+    |> Enum.any?(fn {_root, contexts} -> length(Enum.uniq(contexts)) > 1 end)
   end
 
   defp active_roots!(workspace) do

@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Construct validation closure identities directly from the flat resolved path
+  graph, retaining the existing evidence hashes; reuse validated index records
+  during lease-owned inventory scans instead of rereading them.
+- Report cumulative bounded inspector process time separately from the number
+  of launches and total preparation time.
 - Avoid unused validation category hashes during default materialization
   checks; guarded declared-input hits need only configuration files, while
   cache misses retain complete pre-inspection observations.

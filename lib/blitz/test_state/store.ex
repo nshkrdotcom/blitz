@@ -714,19 +714,16 @@ defmodule Blitz.TestState.Store do
   defp scan_indexes!(state) do
     paths = index_files!(state.store)
 
-    entries =
-      Enum.map(paths, fn path ->
-        case read_json(path, @index_limit) do
-          {:ok, value} ->
-            {path, validate_file_index(value, path, state.store)}
+    # The exclusive lease already protects validated lookups and publications.
+    # Reuse only successful cached reads, while scanning every on-disk index
+    # path to recover the sequence and detect conflicts across all records.
+    cached =
+      Map.new(
+        for {hash, {:ok, record}} <- state.cache, do: {index_path(state.store, hash), record}
+      )
 
-          {:error, {:file, reason}} when reason != :enoent ->
-            raise File.Error, reason: reason, action: "recover evidence sequence", path: path
-
-          error ->
-            {path, error}
-        end
-      end)
+    {entries, reads} =
+      Enum.map_reduce(paths, 0, &scan_entry(&1, &2, cached, state.store))
 
     valid = for {_path, {:ok, record}} <- entries, do: record
     maximum = Enum.reduce(valid, state.sequence, &max(&1.publication_sequence, &2))
@@ -753,8 +750,28 @@ defmodule Blitz.TestState.Store do
         sequence: maximum
     }
 
-    state = update_in(state.metrics.index_reads, &(&1 + length(entries)))
+    state = update_in(state.metrics.index_reads, &(&1 + reads))
     {bump(state, :index_scans), maximum}
+  end
+
+  defp scan_entry(path, reads, cached, store) do
+    case Map.fetch(cached, path) do
+      {:ok, record} -> {{path, {:ok, record}}, reads}
+      :error -> {{path, scan_index(path, store)}, reads + 1}
+    end
+  end
+
+  defp scan_index(path, store) do
+    case read_json(path, @index_limit) do
+      {:ok, value} ->
+        validate_file_index(value, path, store)
+
+      {:error, {:file, reason}} when reason != :enoent ->
+        raise File.Error, reason: reason, action: "recover evidence sequence", path: path
+
+      error ->
+        error
+    end
   end
 
   defp validate_file_index(value, path, store) do
