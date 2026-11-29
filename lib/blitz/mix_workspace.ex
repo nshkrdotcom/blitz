@@ -12,6 +12,8 @@ defmodule Blitz.MixWorkspace do
   `run!/4` forwards the same options as `Blitz.run/2`, defaults `fail_fast?` to
   true, and returns `:ok`. `plan/3` creates normal stage plans, with a standard
   acquisition preflight only for positively missing applicable dependencies.
+  Ordinary preflight observations require known memory headroom for their
+  reservation. With less headroom, the requested task runs without preflight.
   `Blitz.MixWorkspace.Impact` adds exact validation evidence and resolves its
   conditional preflight slots again at execution readiness.
 
@@ -253,14 +255,7 @@ defmodule Blitz.MixWorkspace do
     unless is_list(Map.get(config, :args)),
       do: Mix.raise("tasks.#{name}.args must be a list")
 
-    outputs = Map.get(config, :required_outputs, [])
-
-    unless is_list(outputs) and
-             Enum.all?(outputs, fn path ->
-               is_binary(path) and path != "" and Path.type(path) == :relative and
-                 not Enum.any?(Path.split(path), &(&1 in ["..", ".", ".git", ".blitz"]))
-             end),
-           do: Mix.raise("tasks.#{name}.required_outputs must be project-relative file paths")
+    outputs = required_outputs!(config, name)
 
     %{
       args: Enum.map(Map.fetch!(config, :args), &to_string/1),
@@ -272,8 +267,21 @@ defmodule Blitz.MixWorkspace do
       cache?: boolean!(config, :cache?, true),
       cache_key: key,
       read_only?: boolean!(config, :read_only?, false),
-      required_outputs: Enum.sort(Enum.uniq(outputs))
+      required_outputs: outputs
     }
+  end
+
+  defp required_outputs!(config, name) do
+    outputs = Map.get(config, :required_outputs, [])
+
+    unless is_list(outputs) and
+             Enum.all?(outputs, fn path ->
+               is_binary(path) and path != "" and Path.type(path) == :relative and
+                 not Enum.any?(Path.split(path), &(&1 in ["..", ".", ".git", ".blitz"]))
+             end),
+           do: Mix.raise("tasks.#{name}.required_outputs must be project-relative file paths")
+
+    Enum.sort(Enum.uniq(outputs))
   end
 
   defp normalize_isolation!(config) do
@@ -364,13 +372,20 @@ defmodule Blitz.MixWorkspace do
 
   defp preflight(workspace, commands, ceilings) do
     capacity = Blitz.Resources.detect(ceilings)
-    cpu = max(1, div(capacity.cpu_millicpus, 1000))
-    memory = if capacity.memory_mib, do: max(1, div(capacity.memory_mib, 384)), else: 1
+    memory = capacity.memory_mib
 
+    if capacity.telemetry_status == :ok and is_integer(memory) and memory >= 384 do
+      observe_preflight(workspace, commands, min(capacity.cpu, div(memory, 384)))
+    else
+      []
+    end
+  end
+
+  defp observe_preflight(workspace, commands, concurrency) do
     commands
     |> Task.async_stream(
       fn command -> {command, Acquisition.needed?(workspace, command)} end,
-      max_concurrency: min(cpu, memory),
+      max_concurrency: concurrency,
       timeout: :infinity
     )
     |> Enum.flat_map(fn

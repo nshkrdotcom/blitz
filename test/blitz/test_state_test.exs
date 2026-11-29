@@ -772,6 +772,7 @@ defmodule Blitz.TestState4Test do
 
   import Blitz.TestSupport.StateFixture
   alias Blitz.MixWorkspace.Impact
+  alias Blitz.TestState.Store
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @quiet [announce?: false, emit_output?: false]
@@ -846,12 +847,16 @@ defmodule Blitz.TestState4Test do
         )
 
       artifact = Path.join(root, "_build/materialized")
+      marker = Path.join(root, "_build/remove_output")
 
       mapper = fn command ->
         %{
           command
           | command: "sh",
-            args: ["-c", "mkdir -p _build; printf output > _build/materialized"]
+            args: [
+              "-c",
+              "mkdir -p _build; if test -e _build/remove_output; then rm -f _build/materialized; else printf output > _build/materialized; fi"
+            ]
         }
       end
 
@@ -870,6 +875,19 @@ defmodule Blitz.TestState4Test do
       File.rm!(artifact)
       assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
       assert File.read!(artifact) == "output"
+
+      File.write!(marker, "")
+
+      error =
+        assert_raise Blitz.Error, ~r/required outputs are missing/, fn ->
+          Impact.run!(config, :compile, [], Keyword.put(opts, :force, true))
+        end
+
+      assert [%{exit_code: 0}] = error.failures
+      File.rm!(marker)
+      File.write!(artifact, "output")
+      assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
+      assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
     end)
   end
 
@@ -889,6 +907,21 @@ defmodule Blitz.TestState4Test do
       assert cold > 0
       assert [%{selected: 0, skipped: 1}] = run.()
       assert_receive {:observed, %{inspector_subprocesses: 0}}
+
+      inspection_dir = Path.join(Store.new(root).root, "inspection")
+      [record] = Path.wildcard(Path.join(inspection_dir, "*.json"))
+      assert Bitwise.band(File.stat!(record).mode, 0o777) == 0o600
+
+      File.rm!(record)
+      assert [%{selected: 0, skipped: 1}] = run.()
+      assert_receive {:observed, %{inspector_subprocesses: after_removal}}
+      assert after_removal > 0
+
+      File.write!(record, "{malformed")
+      assert [%{selected: 0, skipped: 1}] = run.()
+      assert_receive {:observed, %{inspector_subprocesses: after_corruption}}
+      assert after_corruption > 0
+
       File.write!(Path.join(root, "lib/sample.ex"), "defmodule Sample do\nend\n# edited\n")
       assert [%{selected: 1}] = run.()
       assert_receive {:observed, %{inspector_subprocesses: 0}}

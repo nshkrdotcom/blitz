@@ -202,14 +202,7 @@ defmodule Blitz.MixWorkspace.Impact do
           Enum.map(entries, &initial_entry(&1, context))
         end
 
-      conditional =
-        if config.preflight? do
-          if mode == :live,
-            do: Enum.map(entries, &live_preflight(&1, context)),
-            else: Enum.map(entries, &initial_preflight(&1, context))
-        else
-          []
-        end
+      conditional = preflight_entries(entries, context, mode, config.preflight?)
 
       stages =
         [{:deps_get, conditional}, {task, entries}]
@@ -236,6 +229,14 @@ defmodule Blitz.MixWorkspace.Impact do
       }
     end)
   end
+
+  defp preflight_entries(_entries, _context, _mode, false), do: []
+
+  defp preflight_entries(entries, context, :live, true),
+    do: Enum.map(entries, &live_preflight(&1, context))
+
+  defp preflight_entries(entries, context, _mode, true),
+    do: Enum.map(entries, &initial_preflight(&1, context))
 
   defp initial_command(context, spec_index, project, task, args, opts, mode) do
     original =
@@ -591,12 +592,27 @@ defmodule Blitz.MixWorkspace.Impact do
     result = verify_outputs(result, post)
     {reusable?, key, reason} = reuse_outcome(result, metadata, post, post_state)
 
-    if key && key != pre.task_state_hash && pre.task_state_hash do
-      Store.revoke_scope!(context.store, expected_identity(pre), :unverified)
-    end
+    revoke_replaced_key(context.store, pre, key)
 
-    record = %{
-      workspace_id: context.store.workspace_id,
+    record = result_record(context.store, result, metadata, post_state, reusable?, key, reason)
+    git = result_git_metadata(context)
+    record = Store.record!(context.store, Map.merge(record, git))
+    metadata = Map.put(metadata, :record, record)
+    if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
+  end
+
+  defp revoke_replaced_key(store, pre, key) do
+    if key && key != pre.task_state_hash && pre.task_state_hash do
+      Store.revoke_scope!(store, expected_identity(pre), :unverified)
+    end
+  end
+
+  defp result_record(store, result, metadata, post_state, reusable?, key, reason) do
+    entry = metadata.entry
+    pre = metadata.decision
+
+    %{
+      workspace_id: store.workspace_id,
       project_path: entry.project,
       task: Atom.to_string(entry.task),
       stage: Atom.to_string(entry.task),
@@ -627,7 +643,9 @@ defmodule Blitz.MixWorkspace.Impact do
       repo_tree: nil,
       dirty: nil
     }
+  end
 
+  defp result_git_metadata(context) do
     # A new Git observation is audit metadata only; no clean-tree authority.
     git =
       if context.inspection_available? and
@@ -639,16 +657,11 @@ defmodule Blitz.MixWorkspace.Impact do
            ),
          else: %{}
 
-    record =
-      Map.merge(record, %{
-        repo_commit: Map.get(git, :commit),
-        repo_tree: Map.get(git, :tree),
-        dirty: Map.get(git, :dirty?)
-      })
-
-    record = Store.record!(context.store, record)
-    metadata = Map.put(metadata, :record, record)
-    if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
+    %{
+      repo_commit: Map.get(git, :commit),
+      repo_tree: Map.get(git, :tree),
+      dirty: Map.get(git, :dirty?)
+    }
   end
 
   defp verify_prerequisite(%Result{failure_kind: nil} = result, metadata, post_state, context) do
@@ -704,19 +717,21 @@ defmodule Blitz.MixWorkspace.Impact do
       pre.classification.kind == :acquisition ->
         acquisition_reuse(metadata, pre, post, post_state)
 
-      pre.known? and post.known? and is_binary(post.task_state_hash) and
-          pre.input_state_hash == post.input_state_hash ->
-        reason =
-          if post.outputs == :none,
-            do: "stable validation inputs",
-            else: "stable validation inputs and required outputs"
-
-        {true, post.task_state_hash, reason}
+      stable_validation?(pre, post) ->
+        {true, post.task_state_hash, validation_reuse_reason(post.outputs)}
 
       true ->
         {false, pre.task_state_hash, "inputs changed or became unknown during execution"}
     end
   end
+
+  defp stable_validation?(pre, post),
+    do:
+      pre.known? and post.known? and is_binary(post.task_state_hash) and
+        pre.input_state_hash == post.input_state_hash
+
+  defp validation_reuse_reason(:none), do: "stable validation inputs"
+  defp validation_reuse_reason(_outputs), do: "stable validation inputs and required outputs"
 
   defp acquisition_reuse(metadata, pre, post, post_state) do
     stable_declarations? =
@@ -842,13 +857,7 @@ defmodule Blitz.MixWorkspace.Impact do
     config = MixWorkspace.task_config!(context.workspace, entry.task)
     outputs = required_outputs(entry.command, config.required_outputs)
 
-    exact_hash =
-      case outputs do
-        :none -> task_hash
-        :missing -> nil
-        digest when is_binary(task_hash) -> Hash.hash("materialized-task", {task_hash, digest})
-        _ -> nil
-      end
+    exact_hash = output_task_hash(task_hash, outputs)
 
     %{
       command: entry.command,
@@ -867,33 +876,42 @@ defmodule Blitz.MixWorkspace.Impact do
     }
   end
 
+  defp output_task_hash(task_hash, :none), do: task_hash
+  defp output_task_hash(_task_hash, :missing), do: nil
+
+  defp output_task_hash(task_hash, digest) when is_binary(task_hash),
+    do: Hash.hash("materialized-task", {task_hash, digest})
+
+  defp output_task_hash(_task_hash, _digest), do: nil
+
   defp required_outputs(_command, []), do: :none
 
   defp required_outputs(command, paths) do
     root = command.cd || File.cwd!()
 
-    if Enum.all?(paths, fn path ->
-         case File.lstat(Path.expand(path, root)) do
-           {:ok, %{type: :regular}} ->
-             case FileFingerprint.canonical_path(Path.expand(path, root)) do
-               {:ok, canonical} -> String.starts_with?(canonical, root <> "/")
-               _unknown -> false
-             end
+    if Enum.all?(paths, &regular_output?(root, &1)),
+      do: output_fingerprint(FileFingerprint.inputs(root, paths)),
+      else: :missing
+  end
 
-           _ ->
-             false
-         end
-       end) do
-      observation = FileFingerprint.inputs(root, paths)
+  defp regular_output?(root, path) do
+    expanded = Path.expand(path, root)
 
-      if observation.reasons == [] and is_binary(observation.hash) and
-           Enum.all?(observation.entries, fn {_path, entry} -> entry.status == :present end),
-         do: observation.hash,
-         else: :missing
+    with {:ok, %{type: :regular}} <- File.lstat(expanded),
+         {:ok, canonical} <- FileFingerprint.canonical_path(expanded) do
+      String.starts_with?(canonical, root <> "/")
     else
-      :missing
+      _ -> false
     end
   end
+
+  defp output_fingerprint(%{reasons: [], hash: hash, entries: entries}) when is_binary(hash) do
+    if Enum.all?(entries, fn {_path, entry} -> entry.status == :present end),
+      do: hash,
+      else: :missing
+  end
+
+  defp output_fingerprint(_observation), do: :missing
 
   defp project_task_identity(state, task) do
     project_hash = ProjectState.task_hash(state, task)
@@ -909,11 +927,7 @@ defmodule Blitz.MixWorkspace.Impact do
     covered? = match?({:ok, %{status: "passed", reusable: true}}, evidence)
 
     {impacted?, impact_reason} =
-      if coverage? and context.inspection_available? and entry.opts[:force] != true and
-           base.known? and base.classification.reusable? and not covered? and
-           base.materialization == {:ok, :present} and
-           (entry.opts[:explain] == true or is_nil(context.store.lease) or
-              Keyword.has_key?(entry.opts, :changed_files)) do
+      if coverage? and not covered? and explain_impact?(base, entry, context) do
         impact_reason(entry, state, context)
       else
         {false, nil}
@@ -939,22 +953,28 @@ defmodule Blitz.MixWorkspace.Impact do
     })
   end
 
+  defp explain_impact?(base, entry, context) do
+    context.inspection_available? and entry.opts[:force] != true and
+      base.known? and base.classification.reusable? and base.materialization == {:ok, :present} and
+      (entry.opts[:explain] == true or is_nil(context.store.lease) or
+         Keyword.has_key?(entry.opts, :changed_files))
+  end
+
+  defp describe_decision(_base, true, _unknown, _covered, _impact, _evidence),
+    do: {:force_run, "force requested", :force}
+
+  defp describe_decision(%{known?: false}, _force, unknown, _covered, _impact, _evidence),
+    do: {:run, "unknown inputs: #{inspect(unknown || :git_or_command_identity)}", :unknown_inputs}
+
   defp describe_decision(
          base,
-         force?,
-         unknown_reason,
+         _force,
+         _unknown,
          covered?,
          {impacted?, impact_reason},
          evidence
        ) do
     cond do
-      force? ->
-        {:force_run, "force requested", :force}
-
-      not base.known? ->
-        {:run, "unknown inputs: #{inspect(unknown_reason || :git_or_command_identity)}",
-         :unknown_inputs}
-
       not base.classification.reusable? ->
         {:run, base.classification.reason, :uncacheable}
 

@@ -61,7 +61,8 @@ output path, retention and store location are not semantic inputs. Changing only
 these advisory settings does not invalidate an exact passing task.
 
 Tracked and nonignored untracked files are inspected from each project's own
-Git worktree with NUL-delimited names. Nonrepositories use a pruned traversal.
+Git worktree with NUL-delimited names. Trees without a `.git` marker in the
+project or its ancestors use a pruned filesystem traversal.
 Nested project roots own their own files. Generated `.git`, `.blitz`, `_build`,
 `deps` and `doc` trees and the configured store are excluded before traversal;
 source `docs/` and `guides/` are retained. Explicit project/config/lock/invalidator

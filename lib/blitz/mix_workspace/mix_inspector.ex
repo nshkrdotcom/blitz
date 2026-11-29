@@ -25,14 +25,8 @@ defmodule Blitz.MixWorkspace.MixInspector do
           {:ok, observation}
 
         :miss ->
-          result = run_inspector(command, root, pair, restriction, opts)
-
-          with {:ok, observation} <- result,
-               false <- Keyword.get(opts, :defer_cache, false) do
-            cache_observation(command, observation, Keyword.get(opts, :input_hash), opts)
-          end
-
-          result
+          run_inspector(command, root, pair, restriction, opts)
+          |> maybe_cache(command, opts)
       end
     end
   rescue
@@ -40,6 +34,16 @@ defmodule Blitz.MixWorkspace.MixInspector do
   catch
     :exit, _reason -> {:unknown, :inspector_exit}
   end
+
+  defp maybe_cache({:ok, observation} = result, command, opts) do
+    unless Keyword.get(opts, :defer_cache, false) do
+      cache_observation(command, observation, Keyword.get(opts, :input_hash), opts)
+    end
+
+    result
+  end
+
+  defp maybe_cache(result, _command, _opts), do: result
 
   defp explicit_context(command) do
     case Map.get(Map.new(command.env), "MIX_ENV") do
@@ -99,8 +103,8 @@ defmodule Blitz.MixWorkspace.MixInspector do
          {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
          pair = %{identity: observation["toolchain_identity"]},
          key when is_binary(key) <-
-           cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash)),
-         slot = cache_slot(command, root, restriction, opts) do
+           cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash)) do
+      slot = cache_slot(command, root, restriction, opts)
       guard = dependency_guard(observation, opts)
 
       record = %{
@@ -110,19 +114,23 @@ defmodule Blitz.MixWorkspace.MixInspector do
         "digest" => Hash.hash("inspection-observation", observation)
       }
 
-      case observation_hit(slot, opts) do
-        {:ok, previous} ->
-          if previous == record, do: :ok, else: :changed
-
-        :miss ->
-          if is_binary(guard) and cached_record(slot, opts) != {:ok, record} do
-            remember(slot, record, opts)
-          end
-
-          :ok
-      end
+      compare_or_remember(slot, record, opts)
     else
       _other -> :ok
+    end
+  end
+
+  defp compare_or_remember(slot, record, opts) do
+    case observation_hit(slot, opts) do
+      {:ok, previous} ->
+        if previous == record, do: :ok, else: :changed
+
+      :miss ->
+        if is_binary(record["guard"]) and cached_record(slot, opts) != {:ok, record} do
+          remember(slot, record, opts)
+        end
+
+        :ok
     end
   end
 
@@ -608,33 +616,40 @@ defmodule Blitz.MixWorkspace.MixInspector do
     required
     |> Enum.sort_by(& &1["path"])
     |> Enum.reduce_while([], fn entry, acc ->
-      root = entry["path"]
-      declared = Keyword.get(opts, :inspection_inputs)
-
-      digest =
-        with {:ok, canonical} <- FileFingerprint.canonical_root(root) do
-          options = Keyword.put(file_opts, :declared_roots, roots)
-
-          if entry["kind"] == "path" and is_nil(declared) do
-            FileFingerprint.path_tree(canonical, options)
-          else
-            paths =
-              ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"] ++
-                List.wrap(declared)
-
-            input = FileFingerprint.inputs(canonical, paths, options)
-            if input.reasons == [], do: input.hash
-          end
-        else
-          _other -> nil
-        end
-
-      if is_binary(digest), do: {:cont, [{root, digest} | acc]}, else: {:halt, nil}
+      case dependency_digest(entry, roots, file_opts, opts[:inspection_inputs]) do
+        digest when is_binary(digest) -> {:cont, [{entry["path"], digest} | acc]}
+        _unknown -> {:halt, nil}
+      end
     end)
     |> case do
       nil -> nil
       values -> Hash.hash("mix-inspection-dependencies", values)
     end
+  end
+
+  defp dependency_digest(entry, roots, opts, declared) do
+    case FileFingerprint.canonical_root(entry["path"]) do
+      {:ok, canonical} ->
+        dependency_files(
+          entry["kind"],
+          canonical,
+          Keyword.put(opts, :declared_roots, roots),
+          declared
+        )
+
+      _other ->
+        nil
+    end
+  end
+
+  defp dependency_files("path", root, opts, nil), do: FileFingerprint.path_tree(root, opts)
+
+  defp dependency_files(_kind, root, opts, declared) do
+    paths =
+      ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"] ++ List.wrap(declared)
+
+    input = FileFingerprint.inputs(root, paths, opts)
+    if input.reasons == [], do: input.hash
   end
 
   defp increment(opts, key) do

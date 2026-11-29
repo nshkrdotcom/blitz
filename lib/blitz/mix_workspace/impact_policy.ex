@@ -157,12 +157,14 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
     {opaque_env?, opaque_mapper?, consumer_key?} = callback_scope(config, opts)
 
+    read_only? = Map.get(config, :read_only?, false)
+
     kind =
       task_kind(task, {
-        (opaque_env? or opaque_mapper?) and not Map.get(config, :read_only?, false),
+        (opaque_env? or opaque_mapper?) and not read_only?,
         mutable_format?,
         owned_targets?,
-        consumer_key? or Map.get(config, :read_only?, false)
+        consumer_key? or read_only?
       })
 
     reason =
@@ -171,10 +173,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
         {config.cache?, opaque_env?, opaque_mapper?, mutable_format?, known_targets?}
       )
 
-    reason =
-      if is_nil(task) and not consumer_key? and is_nil(reason),
-        do: "custom or aliased task requires a stable validation cache_key",
-        else: reason
+    reason = validation_restriction(reason, task, consumer_key?)
 
     %{
       kind: kind,
@@ -184,6 +183,11 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
       unknown_read_scope?: not owned_targets?
     }
   end
+
+  defp validation_restriction(nil, nil, false),
+    do: "custom or aliased task requires a stable validation cache_key"
+
+  defp validation_restriction(reason, _task, _consumer_key?), do: reason
 
   defp inspected_task(task, [name | _], state) when not is_nil(task) do
     if is_map(state[:inspection]) and is_map(state[:toolchain]) and

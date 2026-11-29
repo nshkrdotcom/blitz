@@ -506,22 +506,26 @@ defmodule Blitz.Runner do
   defp prepare_ready?(item, state) do
     predecessor? = is_nil(item.predecessor) or MapSet.member?(state.success, item.predecessor)
 
-    deferred? = MapSet.member?(state.deferred_preparation, item.index)
+    predecessor? and observation_ready?(item, state)
+  end
+
+  defp observation_ready?(item, state) do
     inspection_safe? = Map.get(state.scopes[item.index], :prepare_read_only?, true)
 
     if split_preparation?(state) do
-      predecessor? and not preparing?(item, state) and
-        not active_writer?(state) and
+      not preparing?(item, state) and not active_writer?(state) and
         earlier_observations_allow?(item, state) and
-        (inspection_safe? or
-           (ready?(item, state) and map_size(state.running) == 0 and
-              state.finalizing == []))
+        (inspection_safe? or exclusive_preparation?(item, state))
     else
-      predecessor? and earlier_writers_resolved?(item, state) and
-        (not deferred? or ready?(item, state)) and
-        (inspection_safe? or ready?(item, state))
+      deferred? = MapSet.member?(state.deferred_preparation, item.index)
+
+      earlier_writers_resolved?(item, state) and
+        ((not deferred? and inspection_safe?) or ready?(item, state))
     end
   end
+
+  defp exclusive_preparation?(item, state),
+    do: ready?(item, state) and map_size(state.running) == 0 and state.finalizing == []
 
   defp preparing?(item, state),
     do:
@@ -734,15 +738,18 @@ defmodule Blitz.Runner do
           consider_command(acc, item, %{command: item.command, metadata: %{}, waited?: false})
 
         prepared = acc.prepared[item.index] ->
-          if Map.get(prepared, :skip?, false),
-            do: skip_prepared(acc, item, prepared.metadata),
-            else: consider_command(acc, item, prepared)
+          admit_prepared(acc, item, prepared)
 
         true ->
           acc
       end
     end)
   end
+
+  defp admit_prepared(state, item, %{skip?: true, metadata: metadata}),
+    do: skip_prepared(state, item, metadata)
+
+  defp admit_prepared(state, item, prepared), do: consider_command(state, item, prepared)
 
   defp consider_command(state, item, prepared) do
     command = prepared.command
@@ -816,18 +823,7 @@ defmodule Blitz.Runner do
         # Resolve an earlier unknown scope only when it is blocking a prepared
         # later occurrence. Do not authorize its evidence before its own
         # predecessor completes.
-        speculative =
-          Enum.find(state.pending, fn candidate ->
-            not is_nil(candidate.predecessor) and
-              not MapSet.member?(state.success, candidate.predecessor) and
-              MapSet.member?(state.current_scopes, candidate.predecessor) and
-              not writer?(state.scopes[candidate.predecessor]) and
-              not MapSet.member?(state.current_scopes, candidate.index) and
-              not preparing?(candidate, state) and not active_writer?(state) and
-              Map.get(state.scopes[candidate.index], :prepare_read_only?, true) and
-              earlier_observations_allow?(candidate, state) and
-              Enum.any?(state.prepared, fn {index, _} -> index > candidate.index end)
-          end)
+        speculative = Enum.find(state.pending, &discover_scope?(&1, state))
 
         if speculative,
           do: launch_internal_batch(state, :prepare, %{item: speculative, speculative?: true}),
@@ -836,6 +832,22 @@ defmodule Blitz.Runner do
       true ->
         state
     end
+  end
+
+  defp discover_scope?(candidate, state) do
+    unresolved_read_predecessor?(candidate.predecessor, state) and
+      not MapSet.member?(state.current_scopes, candidate.index) and
+      not preparing?(candidate, state) and not active_writer?(state) and
+      Map.get(state.scopes[candidate.index], :prepare_read_only?, true) and
+      earlier_observations_allow?(candidate, state) and
+      Enum.any?(state.prepared, fn {index, _} -> index > candidate.index end)
+  end
+
+  defp unresolved_read_predecessor?(nil, _state), do: false
+
+  defp unresolved_read_predecessor?(predecessor, state) do
+    not MapSet.member?(state.success, predecessor) and
+      MapSet.member?(state.current_scopes, predecessor) and not writer?(state.scopes[predecessor])
   end
 
   defp launch_internal_batch(state, kind, entry) do
@@ -1341,15 +1353,19 @@ defmodule Blitz.Runner do
           %{state | prepared: Map.put(state.prepared, item.index, prepared)}
 
         :skip ->
-          if split_preparation?(state) do
-            prepared = %{command: item.command, metadata: metadata, waited?: false, skip?: true}
-            %{state | prepared: Map.put(state.prepared, item.index, prepared)}
-          else
-            skip_prepared(state, item, metadata)
-          end
+          retain_skip(state, item, metadata)
       end
     else
       %{state | deferred_preparation: MapSet.put(state.deferred_preparation, item.index)}
+    end
+  end
+
+  defp retain_skip(state, item, metadata) do
+    if split_preparation?(state) do
+      prepared = %{command: item.command, metadata: metadata, waited?: false, skip?: true}
+      %{state | prepared: Map.put(state.prepared, item.index, prepared)}
+    else
+      skip_prepared(state, item, metadata)
     end
   end
 
@@ -1370,30 +1386,28 @@ defmodule Blitz.Runner do
 
   # One changed scope affects only edges incident to that item.
   defp refresh_conflicts(state, changed) do
-    scope = state.scopes[changed]
-
     items =
       Map.new(state.items, fn {index, item} ->
-        conflicts =
-          cond do
-            index == changed ->
-              for {before, prior} <- state.scopes,
-                  before < index and conflicting?(prior, scope),
-                  do: before
-
-            index > changed ->
-              prior = List.delete(item.conflicts, changed)
-              if conflicting?(scope, state.scopes[index]), do: [changed | prior], else: prior
-
-            true ->
-              item.conflicts
-          end
-
+        conflicts = updated_conflicts(item, changed, state.scopes)
         {index, %{item | conflicts: Enum.sort(conflicts), scope: state.scopes[index]}}
       end)
 
     %{state | items: items, pending: Enum.map(state.pending, &items[&1.index])}
   end
+
+  defp updated_conflicts(%{index: changed}, changed, scopes) do
+    for {before, prior} <- scopes,
+        before < changed and conflicting?(prior, scopes[changed]),
+        do: before
+  end
+
+  defp updated_conflicts(%{index: index, conflicts: conflicts}, changed, scopes)
+       when index > changed do
+    prior = List.delete(conflicts, changed)
+    if conflicting?(scopes[changed], scopes[index]), do: [changed | prior], else: prior
+  end
+
+  defp updated_conflicts(item, _changed, _scopes), do: item.conflicts
 
   defp invalidate_after_writer(state, item) do
     if state.adapter && writer?(state.scopes[item.index]) do
@@ -1412,14 +1426,18 @@ defmodule Blitz.Runner do
           deferred_preparation: MapSet.difference(state.deferred_preparation, pending)
       }
 
-      if split_preparation?(state) do
-        Enum.reduce(pending, next, fn index, acc ->
-          acc = %{acc | scopes: Map.put(acc.scopes, index, acc.initial_scopes[index])}
-          refresh_conflicts(acc, index)
-        end)
-      else
-        next
-      end
+      reset_discovered_scopes(next, pending)
+    else
+      state
+    end
+  end
+
+  defp reset_discovered_scopes(state, pending) do
+    if split_preparation?(state) do
+      Enum.reduce(pending, state, fn index, acc ->
+        acc = %{acc | scopes: Map.put(acc.scopes, index, acc.initial_scopes[index])}
+        refresh_conflicts(acc, index)
+      end)
     else
       state
     end

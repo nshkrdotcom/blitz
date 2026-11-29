@@ -266,8 +266,7 @@ defmodule Blitz.TestState.Store do
 
   defp dispatch({:inspection, slot, value}, state, access) do
     path = inspection_path(state.store, slot)
-    atomic_write!(path, value, state, access)
-    File.chmod!(path, 0o600)
+    atomic_write!(path, value, state, access, 0o600)
     {:ok, state}
   end
 
@@ -866,13 +865,24 @@ defmodule Blitz.TestState.Store do
     end)
   end
 
-  defp atomic_write!(path, value, state, {token, capability, caller}) do
+  defp atomic_write!(path, value, state, {token, capability, caller}, mode \\ nil) do
     File.mkdir_p!(Path.dirname(path))
     suffix = :crypto.strong_rand_bytes(12) |> Base.encode16(case: :lower)
     temporary = path <> ".tmp." <> suffix
 
     try do
-      File.write!(temporary, Json.encode!(value) <> "\n", [:exclusive])
+      bytes = Json.encode!(value) <> "\n"
+
+      if mode do
+        {:ok, :ok} =
+          File.open(temporary, [:write, :binary, :exclusive], fn file ->
+            File.chmod!(temporary, mode)
+            :ok = IO.binwrite(file, bytes)
+          end)
+      else
+        File.write!(temporary, bytes, [:exclusive])
+      end
+
       guard!(state, token, capability, caller)
       File.rename!(temporary, path)
     after

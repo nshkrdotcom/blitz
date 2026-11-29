@@ -111,16 +111,19 @@ defmodule Blitz.TestState.Git do
   defp discover(root, opts) do
     with {:ok, %{type: :directory}} <- File.stat(root),
          {:ok, expected?} <- repository_marker?(root) do
-      case run(root, ["rev-parse", "--show-toplevel"], opts) do
-        {:ok, path} when byte_size(path) > 1 -> validate_repository_root(path, root)
-        {:unknown, _reason} = unknown when expected? -> unknown
-        {:unknown, _reason} -> {:ok, :nonrepo}
-        _other -> {:unknown, :malformed_repository_root}
-      end
+      if expected?, do: discover_repository(root, opts), else: {:ok, :nonrepo}
     else
       {:error, reason} -> {:unknown, {:repository_root, reason}}
       {:ok, _stat} -> {:unknown, :repository_root_not_directory}
       {:unknown, _reason} = unknown -> unknown
+    end
+  end
+
+  defp discover_repository(root, opts) do
+    case run(root, ["rev-parse", "--show-toplevel"], opts) do
+      {:ok, path} when byte_size(path) > 1 -> validate_repository_root(path, root)
+      {:unknown, _reason} = unknown -> unknown
+      _other -> {:unknown, :malformed_repository_root}
     end
   end
 

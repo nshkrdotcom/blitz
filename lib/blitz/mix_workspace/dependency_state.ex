@@ -309,27 +309,26 @@ defmodule Blitz.MixWorkspace.DependencyState do
     {build_node(root, public_id, basic, extra, observation, inspection_command, context), context}
   end
 
-  defp inspection_input_hash(basic, extra, opts) do
-    if basic.status == :ok and is_binary(extra.hash) do
-      case Keyword.get(opts, :inspection_inputs) do
-        nil ->
-          Hash.hash("inspection-inputs", {basic.files_hash, extra.hash})
-
-        paths ->
-          inputs = FileFingerprint.inputs(basic.root, paths, opts)
-
-          if inputs.reasons == [] do
-            Hash.hash("inspection-config-inputs", {
-              basic.mix_exs_hash,
-              basic.mix_lock_hash,
-              basic.config_hash,
-              inputs.hash,
-              extra.hash
-            })
-          end
-      end
+  defp inspection_input_hash(%{status: :ok} = basic, %{hash: hash}, opts) when is_binary(hash) do
+    case Keyword.get(opts, :inspection_inputs) do
+      nil -> Hash.hash("inspection-inputs", {basic.files_hash, hash})
+      paths -> config_input_hash(basic, hash, FileFingerprint.inputs(basic.root, paths, opts))
     end
   end
+
+  defp inspection_input_hash(_basic, _extra, _opts), do: nil
+
+  defp config_input_hash(basic, hash, %{reasons: [], hash: inputs_hash}) do
+    Hash.hash("inspection-config-inputs", {
+      basic.mix_exs_hash,
+      basic.mix_lock_hash,
+      basic.config_hash,
+      inputs_hash,
+      hash
+    })
+  end
+
+  defp config_input_hash(_basic, _hash, _inputs), do: nil
 
   defp enumerate_edges(%{inspection: nil}, _command, context, _visiting), do: {[], context}
 

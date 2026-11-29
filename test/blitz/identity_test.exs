@@ -143,6 +143,15 @@ defmodule Blitz.IdentityTest do
     assert Git.metadata(root, runner: fn _, _ -> {:unknown, :unavailable} end).repo? == nil
   end
 
+  test "a tree without a repository marker needs no Git probe, and a new marker is observed",
+       %{root: root} do
+    runner = fn _, _ -> flunk("Git discovery launched without a repository marker") end
+    assert {:ok, :nonrepo} = Git.discovery(root, runner: runner)
+
+    git!(root, ["init"])
+    assert {:ok, {:repo, _}} = Git.discovery(root)
+  end
+
   test "malformed NUL output fails closed" do
     assert {:unknown, _} = Git.parse_paths("missing terminator")
     assert {:ok, ["a\nb", "quoted\"name"]} = Git.parse_paths("a\nb\0quoted\"name\0")

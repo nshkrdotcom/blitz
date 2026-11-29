@@ -178,6 +178,36 @@ defmodule Blitz.MixWorkspaceTest do
     assert error.message =~ "build_path, deps_path, hex_home, unset_env"
   end
 
+  test "ordinary preflight does not inspect when its memory reservation cannot fit" do
+    with_tmp_workspace(fn root ->
+      File.write!(Path.join(root, "mix.exs"), """
+      defmodule BoundedPreflight.MixProject do
+        use Mix.Project
+        def project do
+          [app: :bounded_preflight, version: "0.1.0", deps: [{:missing, "~> 1.0"}]]
+        end
+      end
+      """)
+
+      workspace =
+        workspace_config(root,
+          projects: ["."],
+          tasks: [help: [args: ["help"], mix_env: :dev, resources: [cpu: 1, memory_mib: 128]]]
+        )
+
+      assert_raise Mix.Error, ~r/dependency prerequisites are missing/, fn ->
+        MixWorkspace.plan(workspace, :help)
+      end
+
+      assert :ok =
+               MixWorkspace.run!(workspace, :help, [],
+                 budget: [memory_mib: 128],
+                 announce?: false,
+                 emit_output?: false
+               )
+    end)
+  end
+
   test "unknown task config keys are rejected" do
     workspace =
       workspace_config("/tmp/workspace",
@@ -192,7 +222,9 @@ defmodule Blitz.MixWorkspaceTest do
       end
 
     assert error.message =~ "unknown tasks.test config key :argz"
-    assert error.message =~ "args, cache?, cache_key, color, env, mix_env, preflight?, resources"
+
+    assert error.message =~
+             "args, cache?, cache_key, color, env, mix_env, preflight?, read_only?, required_outputs, resources"
   end
 
   test "unknown top-level workspace config keys are rejected" do
