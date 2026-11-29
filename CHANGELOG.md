@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reuse canonical file-entry encoding across validation categories and validate
+  normalized advisory inspection records when admitting them to the invocation
+  memo. Retain exact v2 category identities and fresh input guards.
 - Observe declared configuration inputs directly without a Git validation
   inventory for cached materialization; bind resolved configuration selections
   and verify declared ignored inputs across fresh inspection. Additional

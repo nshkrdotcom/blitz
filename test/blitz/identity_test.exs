@@ -24,6 +24,19 @@ defmodule Blitz.IdentityTest do
     assert Hash.short(nil) == "unknown"
   end
 
+  test "preencoded category lists retain the exact typed v2 hash" do
+    entries = [
+      {"a.ex", %{status: :present, content_digest: Hash.bytes("a")}},
+      {"b.ex", %{status: :missing, kind: :file}}
+    ]
+
+    assert Hash.hash_encoded_list("files:source", Enum.map(entries, &Hash.canonical/1)) ==
+             Hash.hash("files:source", entries)
+
+    assert Hash.hash_encoded_list("files:extra", []) == Hash.hash("files:extra", [])
+    assert is_nil(Hash.hash_encoded_list("files:source", [{:unknown, :unknown_file}]))
+  end
+
   test "typed map encoding preserves struct identity without Enumerable coercion" do
     uri = %URI{scheme: "https", host: "example.invalid"}
     assert {:ok, digest} = Hash.safe_hash("struct", uri)
@@ -42,9 +55,18 @@ defmodule Blitz.IdentityTest do
     assert snapshot.counters.file_opens == 2
     assert snapshot.counters.file_bytes == byte_size(bytes) + byte_size("# owned project\n")
     assert snapshot.entries["lib/large.ex"].content_digest == Hash.bytes(bytes)
-    assert snapshot.source_hash
-    assert snapshot.format_hash
-    assert snapshot.credo_hash
+
+    semantic =
+      snapshot.entries
+      |> Enum.map(fn {path, entry} -> {path, Map.drop(entry, [:identity, :target_identity])} end)
+      |> Enum.sort_by(&elem(&1, 0))
+
+    assert snapshot.files_hash == Hash.hash("files:files", semantic)
+
+    source = Enum.reject(semantic, fn {path, _entry} -> path == "mix.lock" end)
+    assert snapshot.source_hash == Hash.hash("files:source", source)
+    assert snapshot.format_hash == Hash.hash("files:format", source)
+    assert snapshot.credo_hash == Hash.hash("files:credo", source)
   end
 
   test "a guard shares regular file reads only within the current observation", %{root: root} do

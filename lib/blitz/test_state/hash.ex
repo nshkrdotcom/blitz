@@ -23,11 +23,26 @@ defmodule Blitz.TestState.Hash do
   @spec safe_hash(String.t() | atom(), term()) :: observation(String.t())
   def safe_hash(domain, value) when is_binary(domain) or is_atom(domain) do
     with {:ok, encoded} <- canonical(value) do
-      {:ok, bytes([frame("schema", @schema), frame("domain", to_string(domain)), encoded])}
+      {:ok, hash_canonical(domain, encoded)}
     end
   end
 
   def safe_hash(_domain, _value), do: {:unknown, :unsupported_hash_domain}
+
+  # A category can project entries already encoded by canonical/1 without
+  # serializing the same file metadata again. Retain the exact list framing
+  # and reject an unknown member just as safe_hash/2 does.
+  @doc false
+  @spec hash_encoded_list(String.t(), [observation(iodata())]) :: String.t() | nil
+  def hash_encoded_list(domain, items) when is_binary(domain) and is_list(items) do
+    if Enum.all?(items, &match?({:ok, _encoded}, &1)) do
+      encoded = Enum.map(items, &elem(&1, 1))
+      hash_canonical(domain, ["l", Integer.to_string(length(items)), ":", encoded])
+    end
+  end
+
+  defp hash_canonical(domain, encoded),
+    do: bytes([frame("schema", @schema), frame("domain", to_string(domain)), encoded])
 
   @spec bytes(iodata()) :: String.t()
   def bytes(bytes), do: "sha256:" <> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)

@@ -69,7 +69,9 @@ source `docs/` and `guides/` are retained. Explicit project/config/lock/invalida
 inputs are included even if ignored. Failed inspection is unknown, never empty.
 Symlinks outside declared inputs and undeclared submodules cannot silently hide
 inputs. File hashing streams bytes once into a shared category table per
-snapshot, with best-effort before/after identity checks and one retry.
+snapshot, with best-effort before/after identity checks and one retry. Category
+hashes project the same sorted, canonically encoded file entries without
+repeating entry serialization or changing the v2 hash representation.
 
 Dependency declarations are evaluated in a disposable paired Elixir VM through
 supported direct Mix project APIs, in effective env/target. Task aliases,
@@ -156,10 +158,12 @@ or bootstrap/force when outputs are not explicitly declared.
 Live runs create a lightweight schedule and inspect configurations under the
 same resource budget as other work. An invocation-local memo and local
 `inspection/` records in the v2 store reuse normalized, guarded observations.
-The records are replaceable and disposable; deleting them causes reinspection,
-not loss of passing evidence. They contain normalized Mix metadata and should
-not be uploaded as audit records. Unknown or malformed observations miss the
-cache. Actual task inputs, dependencies, materialization and latest evidence
+Structural validation of a normalized record is performed on admission to the
+invocation-local memo; its current configuration and dependency guards are
+checked again at every use. The records are replaceable and disposable;
+deleting them causes reinspection, not loss of passing evidence. They contain
+normalized Mix metadata and should not be uploaded as audit records. Unknown
+or malformed observations miss the cache. Actual task inputs, dependencies, materialization and latest evidence
 are still checked at readiness; actual execution is verified afterward.
 
 Repository inventory is shared only within a dependency observation. A single

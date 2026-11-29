@@ -121,16 +121,41 @@ defmodule Blitz.MixWorkspace.MixInspector do
     end
   end
 
+  # Only the structural validation of the immutable record is memoized.
+  # The slot binds the root; the current input key and dependency guard are
+  # still checked by cached/4 on every observation.
   defp validated_record(slot, root, opts) do
+    case opts[:memo] do
+      nil -> read_validated_record(slot, root, opts)
+      table -> memoized_record(table, slot, root, opts)
+    end
+  end
+
+  defp memoized_record(table, slot, root, opts) do
+    case :ets.lookup(table, {:mix_inspection, slot}) do
+      [{{:mix_inspection, ^slot}, record}] ->
+        record
+
+      [] ->
+        record = read_validated_record(slot, root, opts)
+        :ets.insert(table, {{:mix_inspection, slot}, record})
+        record
+    end
+  end
+
+  defp read_validated_record(slot, root, opts) do
     with {:ok, %{"observation" => observation, "digest" => digest} = record} <-
-           cached_record(slot, opts),
-         true <- digest == Hash.hash("inspection-observation", observation),
+           disk_record(slot, opts),
+         true <-
+           Hash.valid?(digest) and digest == Hash.hash("inspection-observation", observation),
          :ok <- validate_response(observation, root),
          true <- reusable_observation?(observation) do
       {:ok, record}
     else
       _other -> :miss
     end
+  rescue
+    _error -> :miss
   end
 
   @spec cache_observation(
@@ -149,13 +174,13 @@ defmodule Blitz.MixWorkspace.MixInspector do
          slot = cache_slot(command, root, restriction, opts),
          key when is_binary(key) <-
            cache_key(slot, pair, Keyword.put(opts, :input_hash, input_hash)) do
-      remember_observation(slot, key, observation, opts, origin)
+      remember_observation(slot, key, root, observation, opts, origin)
     else
       _other -> {:ok, %{}}
     end
   end
 
-  defp remember_observation(slot, key, observation, opts, origin) do
+  defp remember_observation(slot, key, root, observation, opts, origin) do
     {guard, views} = dependency_guard(observation, opts)
 
     record = %{
@@ -165,17 +190,18 @@ defmodule Blitz.MixWorkspace.MixInspector do
       "digest" => Hash.hash("inspection-observation", observation)
     }
 
-    case compare_or_remember(slot, record, opts, origin) do
+    case compare_or_remember(slot, root, record, opts, origin) do
       :ok -> {:ok, views}
       :changed -> :changed
     end
   end
 
-  defp compare_or_remember(_slot, record, _opts, {:cached, previous, _views}),
+  defp compare_or_remember(_slot, _root, record, _opts, {:cached, previous, _views}),
     do: if(previous == record, do: :ok, else: :changed)
 
-  defp compare_or_remember(slot, record, opts, :fresh) do
-    if is_binary(record["guard"]) and cached_record(slot, opts) != {:ok, record} do
+  defp compare_or_remember(slot, root, record, opts, :fresh) do
+    if is_binary(record["guard"]) and validated_record(slot, root, opts) != {:ok, record} and
+         Hash.valid?(record["digest"]) and validate_response(record["observation"], root) == :ok do
       remember(slot, record, opts)
     end
 
@@ -649,24 +675,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   defp cache_enabled?(opts),
     do: not is_nil(opts[:memo]) or not is_nil(opts[:inspection_store])
-
-  defp cached_record(slot, opts) do
-    case Keyword.get(opts, :memo) do
-      nil ->
-        disk_record(slot, opts)
-
-      table ->
-        case :ets.lookup(table, {:mix_inspection, slot}) do
-          [{{:mix_inspection, ^slot}, record}] ->
-            record
-
-          [] ->
-            record = disk_record(slot, opts)
-            :ets.insert(table, {{:mix_inspection, slot}, record})
-            record
-        end
-    end
-  end
 
   defp disk_record(slot, opts) do
     case Keyword.get(opts, :inspection_store) do

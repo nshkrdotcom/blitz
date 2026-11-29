@@ -5,7 +5,8 @@ defmodule Blitz.DependencyStateTest do
   alias Blitz.MixWorkspace.DependencyState
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
-  alias Blitz.TestSupport.Fixture
+  alias Blitz.TestState.{Hash, Store}
+  alias Blitz.TestSupport.{Fixture, ObservationFixture}
 
   @inspection_skip if Blitz.ProcessExecution.supported?(),
                      do: false,
@@ -44,6 +45,39 @@ defmodule Blitz.DependencyStateTest do
 
     refute ProjectState.task_hash(lock_changed, :test) ==
              ProjectState.task_hash(ProjectState.snapshot(workspace, effective, options), :test)
+  end
+
+  test "only structurally valid inspection records enter a new invocation memo", %{root: root} do
+    fixture(root, "a", [])
+    effective = command(root, "a")
+    inspector = ObservationFixture.inspector(root, %{"a" => []})
+    {:ok, observation} = inspector.(effective, [])
+    memo = :ets.new(:inspection_record_memo, [:set, :public])
+    store = Store.new(root)
+    {slot, record} = persist_inspection(store, memo, effective, observation)
+
+    opts = [memo: memo, inspection_store: store]
+    assert {:ok, ^record} = MixInspector.known_observation(effective, opts)
+
+    disk_opts = Keyword.put(opts, :memo, :ets.new(:disk_inspection_memo, [:set, :public]))
+    assert {:ok, ^record} = MixInspector.known_observation(effective, disk_opts)
+
+    invalid = Map.put(record["observation"], "aliases", [123])
+
+    corrupt = %{
+      record
+      | "observation" => invalid,
+        "digest" => Hash.hash("inspection-observation", invalid)
+    }
+
+    Store.with_lease(store, fn leased ->
+      Store.put_inspection!(leased, slot, corrupt)
+    end)
+
+    fresh_opts = Keyword.put(opts, :memo, :ets.new(:new_inspection_memo, [:set, :public]))
+    assert :miss = MixInspector.known_observation(effective, fresh_opts)
+    assert :miss = MixInspector.known_observation(effective, fresh_opts)
+    assert {:ok, ^record} = MixInspector.known_observation(effective, opts)
   end
 
   @tag skip: @inspection_skip
@@ -470,6 +504,25 @@ defmodule Blitz.DependencyStateTest do
     assert {:missing, [_]} = DependencyState.materialization(state)
     unknown = put_in(state.inspection["materialization"]["status"], "unknown")
     assert {:unknown, _} = DependencyState.materialization(unknown)
+  end
+
+  defp persist_inspection(store, memo, command, observation) do
+    input = Hash.hash("test-inspection-input", :fixture)
+
+    Store.with_lease(store, fn leased ->
+      Store.with_worker(leased, fn worker ->
+        opts = [memo: memo, inspection_store: worker]
+
+        assert {:ok, %{}} =
+                 MixInspector.cache_observation(command, observation, input, opts, :fresh)
+
+        [{{:mix_inspection, slot}, {:ok, record}}] =
+          :ets.match_object(memo, {{:mix_inspection, :_}, :_})
+
+        assert {:ok, ^record} = Store.inspection(store, slot)
+        {slot, record}
+      end)
+    end)
   end
 end
 

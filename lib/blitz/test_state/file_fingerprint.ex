@@ -661,10 +661,7 @@ defmodule Blitz.TestState.FileFingerprint do
     do: {%{status: :unknown, kind: :file, reason: reason}, counters}
 
   defp build_snapshot(root, project_path, entries, counters, reasons, opts, files_hash \\ nil) do
-    hashes =
-      Map.new(observation_categories(opts), fn category ->
-        {hash_key(category), snapshot_category_hash(category, entries, root, opts, files_hash)}
-      end)
+    hashes = snapshot_hashes(entries, root, opts, files_hash)
 
     lockfile = relative_key(root, Path.expand(Keyword.get(opts, :lockfile, "mix.lock"), root))
     reasons = Enum.uniq(reasons)
@@ -690,23 +687,29 @@ defmodule Blitz.TestState.FileFingerprint do
     })
   end
 
-  defp observation_categories(opts) do
+  defp snapshot_hashes(entries, root, opts, files_hash) do
     case opts[:inspection_projection] do
-      :all_files -> [:files]
-      _other -> @categories
+      :all_files -> %{files_hash: files_hash || category_hash(entries, "files")}
+      _other -> full_snapshot_hashes(encoded_entries(entries), root, opts, files_hash)
     end
+  end
+
+  defp full_snapshot_hashes(encoded, root, opts, files_hash) do
+    Map.new(@categories, fn category ->
+      {hash_key(category), snapshot_category_hash(category, encoded, root, opts, files_hash)}
+    end)
   end
 
   defp snapshot_category_hash(:files, _entries, _root, _opts, hash) when is_binary(hash), do: hash
 
-  defp snapshot_category_hash(:files, entries, _root, _opts, _hash),
-    do: category_hash(entries, "files")
+  defp snapshot_category_hash(:files, encoded, _root, _opts, _hash),
+    do: encoded_category_hash(encoded, "files")
 
-  defp snapshot_category_hash(category, entries, root, opts, _hash) do
+  defp snapshot_category_hash(category, encoded, root, opts, _hash) do
     selected =
-      Enum.filter(entries, fn {path, _entry} -> category?(category, path, root, opts) end)
+      Enum.filter(encoded, fn {path, _entry} -> category?(category, path, root, opts) end)
 
-    category_hash(selected, Atom.to_string(category))
+    encoded_category_hash(selected, Atom.to_string(category))
   end
 
   defp category_hash(entries, label) do
@@ -721,6 +724,25 @@ defmodule Blitz.TestState.FileFingerprint do
       Hash.hash("files:" <> label, Enum.sort_by(semantic, &elem(&1, 0)))
     end
   end
+
+  defp encoded_entries(entries) do
+    entries
+    |> Enum.map(fn
+      {path, %{status: :unknown}} -> {path, {:unknown, :unknown_file}}
+      {path, entry} -> {path, encode_file_entry(path, entry)}
+    end)
+    |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  defp encode_file_entry(path, entry) do
+    case Hash.canonical({path, Map.drop(entry, [:identity, :target_identity])}) do
+      {:ok, encoded} -> {:ok, IO.iodata_to_binary(encoded)}
+      {:unknown, _reason} = unknown -> unknown
+    end
+  end
+
+  defp encoded_category_hash(entries, label),
+    do: Hash.hash_encoded_list("files:" <> label, Enum.map(entries, &elem(&1, 1)))
 
   defp category?(:source, path, root, opts), do: source?(path, root, opts)
 
