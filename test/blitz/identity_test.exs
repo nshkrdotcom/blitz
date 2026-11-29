@@ -138,6 +138,56 @@ defmodule Blitz.IdentityTest do
     end
   end
 
+  @tag skip:
+         if(Blitz.ProcessExecution.supported?(),
+           do: false,
+           else: "bounded Git cleanup is unavailable"
+         )
+  test "one tagged inventory preserves index checks and caller-specific scope", %{root: root} do
+    Fixture.init_git!(root)
+    git!(root, ["update-index", "--skip-worktree", "mix.exs"])
+    commit = String.trim(git!(root, ["rev-parse", "HEAD"]))
+    git!(root, ["update-index", "--add", "--cacheinfo", "160000,#{commit},vendor"])
+    name = "H 100644 #{commit} 0\twith\nnewline.ex"
+    File.write!(Path.join(root, name), "untracked")
+
+    cache = :ets.new(:inventory, [:set, :public])
+    counters = :ets.new(:counts, [:set, :public])
+    opts = [observation_cache: cache, counters: counters]
+
+    assert {:unknown, :undeclared_gitlink} = Git.files(root, opts)
+    declared = Keyword.put(opts, :declared_roots, [Path.join(root, "vendor")])
+    assert {:ok, files} = Git.files(root, declared)
+    assert Enum.sort(files) == Enum.sort(["mix.exs", "vendor", name])
+    assert {:unknown, :undeclared_gitlink} = Git.files(root, opts)
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
+
+    File.write!(Path.join(root, "new.ex"), "new inventory entry")
+    Git.reset_observation(opts)
+    assert {:ok, files} = Git.files(root, declared)
+    assert "new.ex" in files
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
+  end
+
+  test "combined inventory rejects conflicts and malformed records", %{root: root} do
+    File.mkdir_p!(Path.join(root, ".git"))
+    object = String.duplicate("a", 40)
+
+    for {bytes, reason} <- [
+          {"M 100644 #{object} 1\tconflict\0", :unmerged_git_index},
+          {"H invalid\0", :malformed_git_index},
+          {"? ../escape\0", :malformed_git_path},
+          {"? unterminated", :unterminated_git_index}
+        ] do
+      runner = fn
+        _root, ["rev-parse", "--show-toplevel"] -> {:ok, root <> "\n"}
+        _root, ["ls-files" | _args] -> {:ok, bytes}
+      end
+
+      assert {:unknown, ^reason} = Git.files(root, runner: runner)
+    end
+  end
+
   test "failed Git inspection never becomes known nonrepo", %{root: root} do
     File.mkdir_p!(Path.join(root, ".git"))
     assert {:unknown, _} = Git.discovery(root, runner: fn _, _ -> {:unknown, :unavailable} end)

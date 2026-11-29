@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stream/share file hashes, prune irrelevant trees, bound planning work,
   avoid redundant inspection/index scans and retain crash-safe output tails
   with less per-line term copying.
+- Share one tagged Git inventory per root within a dependency observation,
+  refreshing it after project-code evaluation and at independent readiness or
+  verification boundaries. Bound raw protocol capture in memory under the
+  existing process guardian rather than writing intermediate logs.
 - Preserve exact executable and argv; use explicit color flags instead of
   implicit Mix-to-Elixir invocation rewriting.
 

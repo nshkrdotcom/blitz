@@ -71,14 +71,9 @@ defmodule Blitz.TestState.Git do
   def files(root, opts \\ []) do
     case discovery(root, opts) do
       {:ok, {:repo, _repository}} ->
-        with {:ok, entries} <-
-               paths(
-                 root,
-                 ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
-                 opts
-               ),
-             :ok <- reject_gitlinks(root, opts) do
-          {:ok, reject_excluded(entries, root, opts)}
+        with {:ok, entries} <- inventory(root, opts),
+             :ok <- validate_gitlinks(entries, root, opts) do
+          {:ok, reject_excluded(Enum.map(entries, &elem(&1, 0)), root, opts)}
         end
 
       other ->
@@ -91,21 +86,59 @@ defmodule Blitz.TestState.Git do
   def discovery(root, opts \\ []) do
     root = Path.expand(root)
 
-    case Keyword.get(opts, :observation_cache) do
+    observed(opts, :git_discovery, root, fn -> discover(root, opts) end)
+  end
+
+  # A cache belongs to one dependency observation, never to the run memo.
+  # Invalidate it after evaluating arbitrary project code, even on failure.
+  @doc false
+  def reset_observation(opts) do
+    if table = opts[:observation_cache] do
+      :ets.match_delete(table, {{:git_discovery, :_, :_}, :_})
+      :ets.match_delete(table, {{:git_inventory, :_, :_}, :_})
+    end
+
+    :ok
+  end
+
+  defp observed(opts, kind, root, fun) do
+    case opts[:observation_cache] do
       nil ->
-        discover(root, opts)
+        fun.()
 
       table ->
-        case :ets.lookup(table, {:git_discovery, root}) do
-          [{{:git_discovery, ^root}, value}] ->
+        key = {kind, Path.expand(root), opts[:runner]}
+
+        case :ets.lookup(table, key) do
+          [{^key, value}] ->
             value
 
           [] ->
-            value = discover(root, opts)
-            :ets.insert(table, {{:git_discovery, root}, value})
+            value = fun.()
+            :ets.insert(table, {key, value})
             value
         end
     end
+  end
+
+  defp inventory(root, opts) do
+    observed(opts, :git_inventory, root, fn ->
+      # Tags distinguish untracked names from staged index records, even
+      # when a filename contains tabs or looks like an index record.
+      args = [
+        "ls-files",
+        "-t",
+        "--stage",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        "."
+      ]
+
+      with {:ok, bytes} <- run(root, args, opts), do: parse_inventory(bytes)
+    end)
   end
 
   defp discover(root, opts) do
@@ -213,52 +246,56 @@ defmodule Blitz.TestState.Git do
     with {:ok, bytes} <- run(root, args, opts), do: parse_paths(bytes)
   end
 
-  defp reject_gitlinks(root, opts) do
-    with {:ok, bytes} <- run(root, ["ls-files", "--stage", "-z", "--", "."], opts),
-         :ok <- terminated_index(bytes) do
-      validate_index_records(bytes, root, opts)
+  defp parse_inventory(""), do: {:ok, []}
+
+  defp parse_inventory(bytes) do
+    if :binary.last(bytes) == 0 do
+      bytes
+      |> :binary.split(<<0>>, [:global])
+      |> Enum.drop(-1)
+      |> Enum.reduce_while({:ok, []}, &inventory_entry/2)
+    else
+      {:unknown, :unterminated_git_index}
     end
   end
 
-  defp validate_index_records(bytes, root, opts) do
-    bytes
-    |> :binary.split(<<0>>, [:global])
-    |> Enum.reduce_while(:ok, fn record, :ok ->
-      case validate_gitlink(record, root, opts) do
-        :ok -> {:cont, :ok}
-        {:unknown, _reason} = unknown -> {:halt, unknown}
-      end
-    end)
+  defp inventory_entry(record, {:ok, entries}) do
+    case parse_inventory_entry(record) do
+      {:ok, entry} -> {:cont, {:ok, [entry | entries]}}
+      {:unknown, _reason} = unknown -> {:halt, unknown}
+    end
   end
 
-  defp validate_gitlink("", _root, _opts), do: :ok
+  defp parse_inventory_entry("? " <> path) do
+    if safe_relative?(path),
+      do: {:ok, {path, :untracked}},
+      else: {:unknown, :malformed_git_path}
+  end
 
-  defp validate_gitlink(record, root, opts) do
+  defp parse_inventory_entry(<<tag, 32, record::binary>>) when tag in ~c"HSM" do
     with [header, path] <- :binary.split(record, <<9>>),
          [mode, object, stage] <- String.split(header, " "),
          true <- mode in ["100644", "100755", "120000", "160000"],
          true <- stage in ["0", "1", "2", "3"],
          true <- Regex.match?(~r/\A[0-9a-f]{40}(?:[0-9a-f]{24})?\z/, object),
          true <- safe_relative?(path) do
-      validate_gitlink_mode(mode, stage, root, path, opts)
+      if stage == "0" and tag != ?M,
+        do: {:ok, {path, mode}},
+        else: {:unknown, :unmerged_git_index}
     else
       _other -> {:unknown, :malformed_git_index}
     end
   end
 
-  defp validate_gitlink_mode(_mode, stage, _root, _path, _opts) when stage != "0",
-    do: {:unknown, :unmerged_git_index}
+  defp parse_inventory_entry(_record), do: {:unknown, :malformed_git_index}
 
-  defp validate_gitlink_mode("160000", "0", root, path, opts) do
-    if declared_gitlink?(root, path, opts), do: :ok, else: {:unknown, :undeclared_gitlink}
+  defp validate_gitlinks(entries, root, opts) do
+    if Enum.any?(entries, fn {path, mode} ->
+         mode == "160000" and not declared_gitlink?(root, path, opts)
+       end),
+       do: {:unknown, :undeclared_gitlink},
+       else: :ok
   end
-
-  defp validate_gitlink_mode(_mode, "0", _root, _path, _opts), do: :ok
-
-  defp terminated_index(""), do: :ok
-
-  defp terminated_index(bytes),
-    do: if(:binary.last(bytes) == 0, do: :ok, else: {:unknown, :unterminated_git_index})
 
   defp declared_gitlink?(root, path, opts) do
     absolute = Path.expand(path, root)

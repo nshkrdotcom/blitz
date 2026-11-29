@@ -43,6 +43,50 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
+  test "warm dependency observations share inventories without carrying them across snapshots", %{
+    root: root
+  } do
+    fixture(root, "a", [{:b, path: "../b"}])
+    fixture(root, "b", [])
+    Fixture.init_git!(root)
+    workspace = workspace(root, ["a", "b"])
+    command = command(root, "a")
+    memo = :ets.new(:inspection, [:set, :public])
+    counters = :ets.new(:counts, [:set, :public])
+    opts = [memo: memo, counters: counters]
+
+    initial = ProjectState.snapshot(workspace, command, opts)
+    assert initial.status == :ok
+    :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}])
+    warm = ProjectState.snapshot(workspace, command, opts)
+    assert warm.status == :ok
+    assert ProjectState.task_hash(warm, :test) == ProjectState.task_hash(initial, :test)
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 4
+
+    File.write!(Path.join(root, "b/lib/new.ex"), "# untracked dependency input")
+    changed = ProjectState.snapshot(workspace, command, opts)
+    assert changed.status == :ok
+    refute ProjectState.task_hash(changed, :test) == ProjectState.task_hash(warm, :test)
+  end
+
+  @tag skip: @inspection_skip
+  test "real inspection cannot hide a newly created project input behind an inventory", %{
+    root: root
+  } do
+    fixture(root, "a", [],
+      extra: "build_path: (File.write!(\"lib/new.ex\", \"# created by inspection\"); \"_build\"),"
+    )
+
+    Fixture.init_git!(root)
+    state = ProjectState.snapshot(workspace(root, ["a"]), command(root, "a"))
+    assert File.regular?(Path.join(root, "a/lib/new.ex"))
+    assert state.status == :unknown
+    assert :inspection_mutated_inputs in state.unknown_reasons
+    assert is_nil(ProjectState.task_hash(state, :test))
+  end
+
+  @tag skip: @inspection_skip
   test "external path roots are recursively inspected outside selected workspace", %{root: root} do
     fixture(root, "workspace/a", [{:b, path: "../../external/b"}])
     fixture(root, "external/b", [{:c, path: "../c"}])
@@ -600,6 +644,26 @@ defmodule Blitz.DependencyState4Test do
 
   setup do
     %{root: Fixture.temporary!("dependencies")}
+  end
+
+  @tag skip: @inspection_skip
+  test "bounded protocol capture preserves bytes, rejects overflow and distinguishes exits", %{
+    root: root
+  } do
+    args = ["-c", "printf 'a\\000b\\n'"]
+    assert {:ok, <<97, 0, 98, 10>>} = Probe.capture("sh", args, root, limit: 4)
+
+    assert {:unknown, :probe_response_too_large} =
+             Probe.capture("sh", ["-c", "printf abcd; sleep 30"], root,
+               limit: 3,
+               timeout: 2_000
+             )
+
+    assert {:unknown, {:probe_exit, :exit, 124}} =
+             Probe.capture("sh", ["-c", "exit 124"], root)
+
+    assert {:unknown, {:probe_exit, :timeout, nil}} =
+             Probe.capture("sh", ["-c", "sleep 30"], root, timeout: 100)
   end
 
   @tag skip: @inspection_skip

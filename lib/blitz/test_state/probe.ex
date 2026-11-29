@@ -61,24 +61,21 @@ defmodule Blitz.TestState.Probe do
   @spec capture(String.t(), [String.t()], String.t(), keyword()) ::
           {:ok, binary()} | {:unknown, term()}
   def capture(executable, args, cwd, opts \\ []) do
-    with_temp(fn directory ->
-      output = Path.join(directory, "stdout")
+    command =
+      Command.new(%{
+        id: "blitz-observation",
+        command: executable,
+        args: args,
+        cd: cwd,
+        env: Keyword.get(opts, :env, []),
+        resources: %{cpu: 1, memory_mib: 128}
+      })
 
-      command =
-        Command.new(%{
-          id: "blitz-observation",
-          command: executable,
-          args: args,
-          cd: cwd,
-          env: Keyword.get(opts, :env, []),
-          output_path: output,
-          resources: %{cpu: 1, memory_mib: 128}
-        })
-
-      with {:ok, _result} <- execute(command, opts) do
-        read(output, Keyword.get(opts, :limit, @limit))
-      end
-    end)
+    ProcessExecution.capture(
+      command,
+      Keyword.get(opts, :timeout, 10_000),
+      Keyword.get(opts, :limit, @limit)
+    )
   end
 
   @spec read(String.t(), pos_integer()) :: {:ok, binary()} | {:unknown, term()}

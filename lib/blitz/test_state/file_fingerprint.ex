@@ -95,6 +95,7 @@ defmodule Blitz.TestState.FileFingerprint do
       changed? = Enum.any?(reasons, &match?({:changed_during_snapshot, _}, &1))
 
       if changed? and retries > 0 do
+        Git.reset_observation(opts)
         snapshot(root, project_path, Keyword.delete(opts, :seed), retries - 1)
       else
         build_snapshot(

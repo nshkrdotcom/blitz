@@ -4,7 +4,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   import Kernel, except: [inspect: 1, inspect: 2]
 
   alias Blitz.Command
-  alias Blitz.TestState.{FileFingerprint, Hash, Probe, Store}
+  alias Blitz.TestState.{FileFingerprint, Git, Hash, Probe, Store}
 
   @schema "blitz-mix-inspection-v2"
   @script Path.join(__DIR__, "inspector.exs")
@@ -25,14 +25,24 @@ defmodule Blitz.MixWorkspace.MixInspector do
           {:ok, observation}
 
         :miss ->
-          run_inspector(command, root, pair, restriction, opts)
-          |> maybe_cache(command, opts)
+          observe_fresh(command, root, pair, restriction, opts)
       end
     end
   rescue
     error -> {:unknown, {:inspector_error, error.__struct__}}
   catch
     :exit, _reason -> {:unknown, :inspector_exit}
+  end
+
+  defp observe_fresh(command, root, pair, restriction, opts) do
+    result =
+      try do
+        run_inspector(command, root, pair, restriction, opts)
+      after
+        Git.reset_observation(opts)
+      end
+
+    maybe_cache(result, command, opts)
   end
 
   defp maybe_cache({:ok, observation} = result, command, opts) do

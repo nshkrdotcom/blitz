@@ -160,6 +160,13 @@ not be uploaded as audit records. Unknown or malformed observations miss the
 cache. Actual task inputs, dependencies, materialization and latest evidence
 are still checked at readiness; actual execution is verified afterward.
 
+Repository inventory is shared only within a dependency observation. A single
+NUL-delimited Git query supplies tracked modes, index stages and untracked
+paths; caller-specific ownership, exclusions and gitlink checks still apply.
+Evaluating project code discards that inventory, and task readiness and
+post-execution verification each construct a fresh observation. File contents
+and configuration guards are not replaced by a clean-Git shortcut.
+
 By default, inspection reuse is keyed by the full current observed input surface,
 exact argv/env, toolchain and dependency context. For conventional projects that
 do not inspect arbitrary source/test files in `project/0` or config helpers,

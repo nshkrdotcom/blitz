@@ -3,7 +3,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   alias Blitz.{Command, MixWorkspace, Resources}
   alias Blitz.MixWorkspace.MixInspector
-  alias Blitz.TestState.{FileFingerprint, Hash}
+  alias Blitz.TestState.{FileFingerprint, Git, Hash}
 
   @spec snapshot_all(map(), map(), keyword()) :: map()
   def snapshot_all(workspace, commands, opts \\ []) do
@@ -297,16 +297,29 @@ defmodule Blitz.MixWorkspace.DependencyState do
     input_hash = inspection_input_hash(basic, extra, context.opts)
 
     inspect_opts = Keyword.merge(context.opts, input_hash: input_hash, defer_cache: true)
-    inspector = Keyword.get(context.opts, :inspector, &MixInspector.inspect/2)
 
     observation =
       if inspection_capacity?(context.opts) do
-        inspector.(%{inspection_command | cd: root}, inspect_opts)
+        inspect_project(%{inspection_command | cd: root}, inspect_opts)
       else
         {:unknown, :inspection_capacity_unavailable}
       end
 
     {build_node(root, public_id, basic, extra, observation, inspection_command, context), context}
+  end
+
+  defp inspect_project(command, opts) do
+    case Keyword.fetch(opts, :inspector) do
+      :error ->
+        MixInspector.inspect(command, opts)
+
+      {:ok, inspector} ->
+        try do
+          inspector.(command, opts)
+        after
+          Git.reset_observation(opts)
+        end
+    end
   end
 
   defp inspection_input_hash(%{status: :ok} = basic, %{hash: hash}, opts) when is_binary(hash) do

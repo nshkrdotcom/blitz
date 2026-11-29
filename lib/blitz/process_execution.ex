@@ -79,6 +79,40 @@ defmodule Blitz.ProcessExecution do
     execute(command, index, options, store)
   end
 
+  # Protocol consumers need exact bytes, not line tails or an intermediate
+  # log file. Use the same registered guardian and deadline as normal commands.
+  @doc false
+  def capture(command, timeout, limit)
+      when is_integer(timeout) and timeout > 0 and is_integer(limit) and limit > 0 do
+    case group_tools() do
+      nil ->
+        {:unknown, :bounded_process_cleanup_unavailable}
+
+      group ->
+        options = %{
+          group: group,
+          timeout: timeout,
+          cleanup_context: Process.get({__MODULE__, :cleanup_context})
+        }
+
+        command
+        |> Command.new()
+        |> collect_command(options, {:capture, [], limit})
+        |> capture_result()
+    end
+  rescue
+    _error -> {:unknown, {:probe_exit, :startup_error, nil}}
+  catch
+    :exit, _reason -> {:unknown, :probe_worker_exit}
+  end
+
+  defp capture_result({0, {:capture, chunks, _remaining}}),
+    do: {:ok, chunks |> Enum.reverse() |> IO.iodata_to_binary()}
+
+  defp capture_result({:overflow, _buffer}), do: {:unknown, :probe_response_too_large}
+  defp capture_result({:timeout, _buffer}), do: {:unknown, {:probe_exit, :timeout, nil}}
+  defp capture_result({code, _buffer}), do: {:unknown, {:probe_exit, :exit, code}}
+
   defp execute(command, index, options, store) do
     if options.announce?,
       do: IO.puts("==> #{command.id}: #{Enum.join([command.command | command.args], " ")}")
@@ -205,9 +239,14 @@ defmodule Blitz.ProcessExecution do
   defp collect(port, buffer, guard, monitor) do
     receive do
       {^port, {:data, data}, ^guard, acknowledgement} ->
-        buffer = OutputBuffer.emit(buffer, data)
-        send(guard, {:output_consumed, acknowledgement})
-        collect(port, buffer, guard, monitor)
+        case consume_chunk(buffer, data) do
+          {:ok, next} ->
+            send(guard, {:output_consumed, acknowledgement})
+            collect(port, next, guard, monitor)
+
+          :overflow ->
+            {:overflow, buffer}
+        end
 
       {^port, {:exit_status, code}} ->
         {code, buffer}
@@ -222,6 +261,16 @@ defmodule Blitz.ProcessExecution do
         exit({:process_guard_crash, reason})
     end
   end
+
+  defp consume_chunk({:capture, chunks, remaining}, data) do
+    size = byte_size(data)
+
+    if size <= remaining,
+      do: {:ok, {:capture, [data | chunks], remaining - size}},
+      else: :overflow
+  end
+
+  defp consume_chunk(%OutputBuffer{} = buffer, data), do: {:ok, OutputBuffer.emit(buffer, data)}
 
   defp watchdog_seconds(:infinity), do: "0"
   defp watchdog_seconds(milliseconds), do: "#{div(milliseconds + 999, 1000) + 2}s"
