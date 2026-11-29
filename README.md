@@ -11,6 +11,12 @@ resource-aware scheduler. It can reuse passing evidence for the exact current
 semantic inputs of a task. It is not an artifact cache, sandbox, distributed
 scheduler or release qualification engine.
 
+> **Breaking changes in 0.6.0 for Impact users.** The v2 evidence store starts
+> cold. Baseline and manifest skips are removed, some plan and summary fields
+> have changed, and environment callbacks and command mappers need explicit
+> keys for evidence reuse. See [Migrating to 0.6.0](guides/migration_0_6.md)
+> before upgrading.
+
 ## Install
 
 ```elixir
