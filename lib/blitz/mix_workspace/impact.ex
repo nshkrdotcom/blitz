@@ -241,11 +241,13 @@ defmodule Blitz.MixWorkspace.Impact do
   defp advance_item(state, _item), do: state
 
   defp enqueue_preparation(state, %{resolved?: true} = item) do
-    enqueue_local(state, item, :prepare, fn -> prepare_task(item.entry, item, state.context) end)
+    context = state.context
+    enqueue_local(state, item, :prepare, fn -> prepare_task(item.entry, item, context) end)
   end
 
   defp enqueue_preparation(state, item) do
-    enqueue_local(state, item, :resolve, fn -> refresh_command(item.entry, state.context) end)
+    context = state.context
+    enqueue_local(state, item, :resolve, fn -> refresh_command(item.entry, context) end)
   end
 
   defp predecessor_done?(_state, %{predecessor: nil}), do: true
@@ -443,7 +445,8 @@ defmodule Blitz.MixWorkspace.Impact do
 
     if needs_verification?(result, metadata, state.context) and
          not (state.failed? and state.fail_fast?) do
-      enqueue_local(state, item, :verify, fn -> verify_result(result, metadata, state.context) end)
+      context = state.context
+      enqueue_local(state, item, :verify, fn -> verify_result(result, metadata, context) end)
     else
       reason =
         if Result.failed?(result),
