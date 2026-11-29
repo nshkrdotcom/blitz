@@ -200,3 +200,55 @@ without the sampler. The driver runs as your regular user.
 
 For a quick current-tree run of the existing work-count scenarios, use
 `bash bench/lean-ab.sh --local-smoke`.
+
+### Bounded cold development comparison
+
+```bash
+bash bench/lean-ab.sh --cold-only --max-cpu 4
+bash bench/lean-ab.sh --cold-only --max-cpu 4 --diagnostics
+bash bench/lean-ab.sh --cold-only --max-cpu 4 --pairs 3 --released
+```
+
+The focused mode defaults to 10 projects and one candidate/retained pair, with
+an explicit numeric CPU ceiling (default: the existing bounded host-derived
+ceiling). Use a ceiling within the actual host/cgroup budget; `all` is not
+allowed. `--pairs 3` alternates arm order. `--released` adds the pinned 0.5
+revision, **instrumented** in its disposable archive with
+`bench/released-cpu.patch` to forward runner options and report the actual
+scheduler budget. Its revision and patch SHA-256 are recorded in
+`revisions.tsv`; no production historical APIs are changed. Fresh is excluded.
+The historical refs must exist locally; a source-only ZIP is not sufficient.
+Use `--retained-ref be87537` to compare against the pre-fix v3 candidate instead
+of the default v2 retained revision. Other refs are not guaranteed compatible.
+
+The driver provisions the same representative fixture once (including the
+existing locked dependencies and PLTs to preserve fixture parity), hashes the
+provisioned tree, and restores it at the same absolute path for each sample.
+`plan.tsv` fixes the required arms, order, pair IDs, scenario, count and CPU
+ceiling; `status.tsv` records actual exit status. Each focused report requires
+exact child receipts, actual successful results, stable inputs, matching
+fixture/scenario and effective CPU budget, and candidate current v3 evidence.
+The v1/v2 comparators do not establish v3 safety. Any missing or rejected
+required sample fails the command. CPU discovery must agree with actual
+scheduler startup; rediscovery invalidates the focused run. Fractional detected
+CPU differences between versions may also invalidate a pair. Lower the numeric
+ceiling to a common attainable budget and repeat rather than masking a mismatch.
+
+`--diagnostics` runs two additional cold samples after the timing pairs, one per
+candidate/retained arm. Trace serialization is outside the invocation timer.
+The report shows observed reservation/queue intervals, overlap (union time and
+peak concurrent intervals), first/last offsets and cumulative work separately;
+these are event-observation intervals, not kernel timings or a computed DAG
+critical path. Candidate-specific preparation, inspection handoff/cleanup,
+verification, snapshot, publication and synchronous memory probe events are
+opt-in. Retained lacks some interval endpoints; unavailable metrics are named
+rather than treated as zero. Trace samples never contribute to timing medians.
+The command prints the exact log directory and `tail -f` command. Inspect
+`comparison.txt`, `plan.tsv`, `status.tsv`, `revisions.tsv`, `host.txt`, sample
+JSON and `*.events.ndjson`. A failed pair is not a performance result.
+
+Python-only report regressions:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench -p 'test_lean_report.py' -v
+```

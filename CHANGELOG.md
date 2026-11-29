@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove audit/retention/prune and retained session machinery. Adapt maintained
   harness interfaces; full runtime quality and performance qualification pending.
 
+- Add a bounded cold comparison with explicit planned pairs, matched CPU
+  receipts, an opt-in instrumented 0.5 comparator and separate overlap traces.
+- Reuse readiness order and same-boundary materialization checks without
+  weakening post-command verification. Runtime qualification remains pending.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

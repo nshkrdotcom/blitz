@@ -1,0 +1,29 @@
+--- a/lib/blitz/mix_workspace/impact.ex
++++ b/lib/blitz/mix_workspace/impact.ex
+@@ -157,7 +157,7 @@
+-      run_selected_plans!(plans)
+-    end
+-  end
+-
+-  defp run_selected_plans!([]), do: []
+-
+-  defp run_selected_plans!(plans) do
++      run_selected_plans!(plans, opts)
++    end
++  end
++
++  defp run_selected_plans!([], _opts), do: []
++
++  defp run_selected_plans!(plans, opts) do
+@@ -170 +170,3 @@
+-      case Blitz.run(stage_inputs, fail_fast?: true) do
++      runner_opts = Keyword.get(opts, :runner_opts, []) |> Keyword.put_new(:fail_fast?, true)
++
++      case Blitz.run(stage_inputs, runner_opts) do
+--- a/lib/blitz/runner.ex
++++ b/lib/blitz/runner.ex
+@@ -14,0 +15,4 @@
++
++    # Benchmark-only receipt from the actual scheduler budget, not the request.
++    send(owner, {:blitz_bench_cpu, %{explicit_cpu_mcpu: options.budget[:cpu] * 1000,
++                                    nominal_mcpu: budget.cpu * 1000}})

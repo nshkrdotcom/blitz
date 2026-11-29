@@ -46,6 +46,45 @@ defmodule Blitz.AcquisitionIntegrationTest do
     end)
   end
 
+  test "materialized readiness shares one probe and verification starts a new read" do
+    fixture(fn root, config ->
+      assert %{selected: 1} = Impact.run!(config, :deps_get, [], runner_opts: @quiet)
+      parent = self()
+
+      sink = fn
+        :materialization_probe, %{task: :compile} = fields ->
+          send(parent, {:materialization_probe, fields.fresh?, fields.status})
+
+        _event, _fields ->
+          :ok
+      end
+
+      run = fn ->
+        Impact.run_many_internal!(config, [:compile], [runner_opts: @quiet],
+          event_sink: sink,
+          profile?: true
+        )
+      end
+
+      assert [%{selected: 1, skipped: 0}] = run.()
+      assert_received {:materialization_probe, false, :ok}
+      assert_received {:materialization_probe, true, :ok}
+      refute_received {:materialization_probe, _, _}
+
+      assert [%{selected: 0, skipped: 1}] = run.()
+      assert_received {:materialization_probe, false, :ok}
+      refute_received {:materialization_probe, _, _}
+
+      File.rm_rf!(Path.join(root, "deps/local_dependency"))
+      assert [%{selected: 2, skipped: 0} = recovered] = run.()
+      assert tasks(recovered) == ["deps_get", "compile"]
+      assert_received {:materialization_probe, false, :missing}
+      assert_received {:materialization_probe, false, :ok}
+      assert_received {:materialization_probe, true, :ok}
+      refute_received {:materialization_probe, _, _}
+    end)
+  end
+
   test "missing checkout recovery preserves unrelated project evidence" do
     fixture(fn consumer, config ->
       workspace = Path.dirname(consumer)

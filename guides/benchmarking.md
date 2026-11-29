@@ -293,3 +293,16 @@ prints its output directory and records work-equivalence failures separately
 from paired timing results. It prints an exact command to follow progress.
 Separate Cold development runs report sampled process-tree PSS from Linux
 `/proc` as a userspace memory estimate.
+
+For bounded developer-cold investigation, use
+`bash bench/lean-ab.sh --cold-only --max-cpu 4 --diagnostics` (10 projects,
+one timing pair plus separate candidate and retained traces). Use a numeric
+ceiling that both versions can attain. `--pairs 3` alternates the timing order;
+`--released` explicitly adds the benchmark-instrumented 0.5 comparator.
+`--retained-ref be87537` selects the pre-fix candidate for before/after
+comparison. The focused command fails for absent historical refs, missing or
+rejected planned samples, unlike receipts/fixture, or unequal effective CPU
+budgets. Traces report observed interval coverage and overlap, not additive
+wall time. See the bounded cold comparison section of `bench/README.md` for artifacts and
+interpretation. One pair is smoke only; three matched pairs
+are evidence, not release qualification.

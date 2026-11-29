@@ -170,6 +170,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     state = %{
       items: Map.new(items),
+      item_order: Enum.map(items, &elem(&1, 0)),
       jobs: %{},
       inspections: %{},
       outcomes: %{},
@@ -199,29 +200,32 @@ defmodule Blitz.MixWorkspace.Impact do
         true -> raise("workspace readiness stalled")
       end
     else
-      receive do
-        {:started, pid, _ref} when pid == state.scheduler.pid ->
-          ready_loop(state)
+      await_ready(state, state.items != previous_items)
+    end
+  end
 
-        {:completed, pid, ref, outcome} when pid == state.scheduler.pid ->
-          {job, jobs} = Map.pop!(state.jobs, ref)
-          state = settle(%{state | jobs: jobs}, job, outcome)
-          Scheduler.acknowledge(state.scheduler, ref)
-          ready_loop(state)
+  defp await_ready(state, changed?) do
+    receive do
+      {:started, pid, _ref} when pid == state.scheduler.pid ->
+        # Admission does not change semantic state. Preserve a follow-up sweep
+        # when the previous sweep changed items (including earlier indexes).
+        if changed?, do: ready_loop(state), else: await_ready(state, false)
 
-        {:DOWN, monitor, :process, pid, reason} = message
-        when monitor == state.scheduler.monitor and pid == state.scheduler.pid ->
-          send(self(), message)
-          exit({:scheduler_crash, reason})
-      end
+      {:completed, pid, ref, outcome} when pid == state.scheduler.pid ->
+        {job, jobs} = Map.pop!(state.jobs, ref)
+        state = settle(%{state | jobs: jobs}, job, outcome)
+        Scheduler.acknowledge(state.scheduler, ref)
+        ready_loop(state)
+
+      {:DOWN, monitor, :process, pid, reason} = message
+      when monitor == state.scheduler.monitor and pid == state.scheduler.pid ->
+        send(self(), message)
+        exit({:scheduler_crash, reason})
     end
   end
 
   defp advance_ready(state) do
-    state.items
-    |> Map.keys()
-    |> Enum.sort()
-    |> Enum.reduce(state, fn index, acc -> advance_item(acc, acc.items[index]) end)
+    Enum.reduce(state.item_order, state, fn index, acc -> advance_item(acc, acc.items[index]) end)
   end
 
   defp advance_item(state, %{phase: phase}) when phase in [:done, :blocked], do: state
@@ -342,6 +346,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp enqueue_local(state, item, phase, work, resumed \\ %{}) do
     ref = make_ref()
     job = %{kind: phase, index: item.index, work: work, resumed: resumed}
+    profile_job(state.context, item, phase, ref)
 
     :ok =
       Scheduler.submit(state.scheduler, ref, %{
@@ -373,7 +378,12 @@ defmodule Blitz.MixWorkspace.Impact do
     if metadata.decision.decision == :skip do
       finish_occurrence(state, item, %{status: :skipped, metadata: metadata}, nil)
     else
-      unless state.context.ordinary?, do: revoke_before_attempt!(metadata, state.context)
+      unless state.context.ordinary? do
+        profile_span(state.context, :pending_publication, profile_item(item), fn ->
+          revoke_before_attempt!(metadata, state.context)
+        end)
+      end
+
       state = invalidate_scope(state, item)
       ref = make_ref()
 
@@ -381,6 +391,8 @@ defmodule Blitz.MixWorkspace.Impact do
         Environment.execution_command(metadata.entry.command,
           inherited_env: state.context.inherited_env
         )
+
+      profile_job(state.context, item, :command, ref)
 
       :ok =
         Scheduler.submit(state.scheduler, ref, %{
@@ -439,6 +451,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     Enum.reduce(waiters, state, fn job, acc ->
       item = acc.items[job.index]
+      profile_event(acc.context, :inspection_resumed, profile_phase(item, job.kind))
       resumed = Map.put(job.resumed, slot, true)
 
       if acc.failed? and acc.fail_fast?,
@@ -480,6 +493,8 @@ defmodule Blitz.MixWorkspace.Impact do
     if state.failed? and state.fail_fast? do
       put_item(state, %{item | phase: :blocked})
     else
+      profile_event(state.context, :inspection_wait, profile_phase(item, job.kind))
+
       state =
         put_item(state, %{item | phase: :awaiting_inspection} |> Map.put(:resume_phase, job.kind))
 
@@ -489,6 +504,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
         :error ->
           ref = make_ref()
+          profile_job(state.context, item, :inspection, ref, job.kind)
 
           :ok =
             Scheduler.submit(state.scheduler, ref, %{
@@ -581,9 +597,13 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp publish_inspections(state, records) do
     if not state.context.ordinary? and not (state.failed? and state.fail_fast?) do
-      Enum.each(records, fn {slot, record} ->
-        Store.put_inspection!(state.context.store, slot, record)
-      end)
+      unless records == [] do
+        profile_span(state.context, :inspection_publication, %{count: length(records)}, fn ->
+          Enum.each(records, fn {slot, record} ->
+            Store.put_inspection!(state.context.store, slot, record)
+          end)
+        end)
+      end
     end
 
     state
@@ -597,7 +617,9 @@ defmodule Blitz.MixWorkspace.Impact do
 
     if not state.context.ordinary? and is_binary(record.command_hash) and
          metadata.decision.classification.kind != :opaque_writer do
-      Store.record!(state.context.store, record)
+      profile_span(state.context, :result_publication, profile_item(item), fn ->
+        Store.record!(state.context.store, record)
+      end)
     end
 
     metadata = Map.put(metadata, :record, record)
@@ -688,6 +710,51 @@ defmodule Blitz.MixWorkspace.Impact do
       fun.(context)
     after
       emit_metrics(context, started)
+    end
+  end
+
+  defp profile_item(item) do
+    profile_phase(item, :command) |> Map.delete(:phase)
+  end
+
+  defp profile_phase(item, phase) do
+    entry =
+      if phase in [:command, :verify] and item[:metadata],
+        do: item.metadata.entry,
+        else: item.entry
+
+    %{occurrence: item.index, project: entry.project, task: entry.task, phase: phase}
+  end
+
+  defp profile_job(context, item, phase, ref, origin \\ nil) do
+    if context.internal_opts[:profile?] do
+      fields = profile_phase(item, origin || phase)
+      profile_event(context, :impact_job_submitted, Map.merge(fields, %{phase: phase, item: ref}))
+    end
+  end
+
+  defp profile_event(context, event, fields) do
+    if context.internal_opts[:profile?] do
+      case context.internal_opts[:event_sink] do
+        fun when is_function(fun, 2) -> fun.(event, fields)
+        pid when is_pid(pid) -> send(pid, {:blitz_event, event, fields})
+        _ -> :ok
+      end
+    end
+  end
+
+  defp profile_span(context, event, fields, fun) do
+    if context.internal_opts[:profile?] do
+      started = System.monotonic_time(:microsecond)
+
+      try do
+        fun.()
+      after
+        elapsed = System.monotonic_time(:microsecond) - started
+        profile_event(context, event, Map.put(fields, :duration_us, elapsed))
+      end
+    else
+      fun.()
     end
   end
 
@@ -947,14 +1014,18 @@ defmodule Blitz.MixWorkspace.Impact do
         %{status: :unknown, reason: :no_metadata_required, dependency_roots: []}
       end
 
-    if config.preflight? and match?({:missing, _}, prerequisites(entry.command, state)) do
+    # This is one ready-boundary read of the same command and snapshot. The
+    # decision must use the same materialization result as the preflight gate.
+    materialization = if config.preflight?, do: decision_materialization(entry, state, context)
+
+    if match?({:missing, _}, materialization) do
       if Map.get(item, :prerequisite_done?, false) do
         Mix.raise("dependency materialization remains missing after acquisition")
       end
 
       prepare_acquisition(entry, state, context, item)
     else
-      decision = decide(entry, state, context)
+      decision = decide(entry, state, context, true, materialization)
       metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
       explain(decision, entry.opts)
 
@@ -1216,7 +1287,7 @@ defmodule Blitz.MixWorkspace.Impact do
     :ok
   end
 
-  defp decide(entry, state, context, coverage? \\ true) do
+  defp decide(entry, state, context, coverage? \\ true, materialization \\ nil) do
     config = MixWorkspace.task_config!(context.workspace, entry.task)
 
     opts =
@@ -1241,18 +1312,18 @@ defmodule Blitz.MixWorkspace.Impact do
           env_hash: nil,
           project_task_hash: nil,
           workspace_state_hash: nil,
-          materialization: prerequisites(entry.command, state),
+          materialization: materialization || decision_materialization(entry, state, context),
           outputs: required_outputs(entry.command, config.required_outputs),
           occurrence?: true
         }
       else
-        decision_inputs(entry, state, classification, context)
+        decision_inputs(entry, state, classification, context, materialization)
       end
 
     decision_from_evidence(base, entry, state, context, coverage?)
   end
 
-  defp decision_inputs(entry, state, classification, context) do
+  defp decision_inputs(entry, state, classification, context, materialization) do
     project_hash = project_task_identity(state, classification.task)
 
     semantic = ImpactPolicy.semantic_workspace(context.workspace, entry.task, entry.opts)
@@ -1283,7 +1354,7 @@ defmodule Blitz.MixWorkspace.Impact do
       state.status == :ok and git_known? and is_binary(project_hash) and
         is_binary(workspace_hash) and is_binary(command_hash)
 
-    materialization = prerequisites(entry.command, state)
+    materialization = materialization || decision_materialization(entry, state, context)
 
     task_hash =
       if known? do
@@ -1593,8 +1664,12 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp fresh_snapshot(entry, context, extra_opts) do
     opts = observation_opts(entry, context, extra_opts)
-    state = ProjectState.snapshot(context.workspace, entry.command, opts)
-    if opts[:metadata_only?], do: state, else: add_aggregate_docs(state, entry, context, opts)
+    fields = %{project: entry.project, task: entry.task, fresh?: opts[:fresh_observation?]}
+
+    profile_span(context, :snapshot, fields, fn ->
+      state = ProjectState.snapshot(context.workspace, entry.command, opts)
+      if opts[:metadata_only?], do: state, else: add_aggregate_docs(state, entry, context, opts)
+    end)
   end
 
   defp observation_opts(entry, context, extra_opts) do
@@ -1672,6 +1747,21 @@ defmodule Blitz.MixWorkspace.Impact do
     else
       state
     end
+  end
+
+  defp decision_materialization(entry, state, context) do
+    result = prerequisites(entry.command, state)
+
+    if context.internal_opts[:profile?] do
+      profile_event(context, :materialization_probe, %{
+        project: entry.project,
+        task: entry.task,
+        fresh?: Map.get(context, :fresh_observation?, false),
+        status: elem(result, 0)
+      })
+    end
+
+    result
   end
 
   defp prerequisites(command, state) do

@@ -14,6 +14,22 @@ defmodule Blitz.Bench.Representative do
   end
 
   def run([phase, fixture, result, count, scenario, mode, pipeline, max_cpu_arg]) do
+    run([phase, fixture, result, count, scenario, mode, pipeline, max_cpu_arg, nil, nil, nil])
+  end
+
+  def run([
+        phase,
+        fixture,
+        result,
+        count,
+        scenario,
+        mode,
+        pipeline,
+        max_cpu_arg,
+        arm,
+        pair,
+        fixture_id
+      ]) do
     count = String.to_integer(count)
 
     max_cpu =
@@ -42,7 +58,25 @@ defmodule Blitz.Bench.Representative do
 
       "sample" ->
         tasks = if pipeline == "heavy", do: @dev_tasks ++ [:dialyzer, :docs], else: @dev_tasks
-        sample(fixture, root, projects, config, count, scenario, mode, result, tasks, max_cpu)
+
+        identity = %{
+          arm: arm,
+          pair: pair && String.to_integer(pair),
+          pipeline: pipeline,
+          fixture_id: fixture_id,
+          requested_cpu: max_cpu
+        }
+
+        if arm do
+          unless arm in ~w(candidate retained released) and scenario == "cold" and
+                   pipeline == "dev" and mode in ~w(default trace) and is_integer(max_cpu) and
+                   identity.pair in 1..3 and
+                   File.read!(Path.join(fixture, ".blitz-benchmark-fixture-id")) ==
+                     fixture_id <> "\n",
+                 do: raise("invalid focused sample identity or fixture")
+        end
+
+        sample(fixture, root, projects, config, count, scenario, mode, result, tasks, identity)
 
       _ ->
         raise("expected setup or sample")
@@ -234,7 +268,9 @@ defmodule Blitz.Bench.Representative do
     """
   end
 
-  defp sample(fixture, root, projects, config, count, scenario, mode, output, tasks, max_cpu) do
+  defp sample(fixture, root, projects, config, count, scenario, mode, output, tasks, identity) do
+    max_cpu = identity.requested_cpu
+
     unless File.read!(Path.join(fixture, ".blitz-benchmark-owned")) == "representative-v1\n",
       do: raise("not a generated representative fixture")
 
@@ -296,16 +332,14 @@ defmodule Blitz.Bench.Representative do
 
     events = Path.join(Path.dirname(output), Path.basename(output) <> ".events.ndjson")
 
+    owner = self()
+
+    # Keep diagnostic file writes and JSON encoding out of the measured interval.
+    # Timing samples collect just the scheduler's actual startup budget.
     sink = fn event, fields ->
-      File.write!(
-        events,
-        JSON.encode!(%{
-          event: event,
-          at: System.monotonic_time(:microsecond),
-          fields: trace_fields(fields)
-        }) <> "\n",
-        [:append]
-      )
+      if mode == "trace" or event == :run_started do
+        send(owner, {:blitz_bench_event, event, System.monotonic_time(:microsecond), fields})
+      end
     end
 
     Measurement.start()
@@ -314,9 +348,23 @@ defmodule Blitz.Bench.Representative do
     {summaries, error} =
       try do
         result =
-          if mode == "trace",
-            do: apply(Impact, :run_many_internal!, [config, tasks, opts, [event_sink: sink]]),
-            else: Impact.run_many!(config, tasks, opts)
+          if mode == "trace" or identity.arm in ["candidate", "retained"] do
+            internal = [event_sink: sink]
+
+            internal =
+              if identity.arm in ["candidate", "retained"],
+                do: Keyword.put(internal, :provider, observed_provider(owner)),
+                else: internal
+
+            internal =
+              if mode == "trace" and identity.arm != "retained",
+                do: Keyword.put(internal, :profile?, true),
+                else: internal
+
+            apply(Impact, :run_many_internal!, [config, tasks, opts, internal])
+          else
+            Impact.run_many!(config, tasks, opts)
+          end
 
         {result, nil}
       rescue
@@ -325,6 +373,41 @@ defmodule Blitz.Bench.Representative do
 
     elapsed = System.monotonic_time(:microsecond) - before
     Measurement.stop()
+
+    {observed, released_budgets, detections} = collect_events([], [], [])
+
+    started_budgets =
+      for %{event: :run_started, fields: fields} <- observed do
+        Map.take(fields, [:explicit_cpu_mcpu, :nominal_mcpu])
+      end
+
+    budgets = released_budgets ++ started_budgets
+
+    budget_ok =
+      is_nil(identity.arm) or
+        case budgets do
+          [%{explicit_cpu_mcpu: explicit, nominal_mcpu: nominal}] ->
+            explicit == max_cpu * 1000 and is_integer(nominal) and nominal > 0 and
+              nominal <= explicit
+
+          _ ->
+            false
+        end
+
+    budget_ok =
+      budget_ok and (identity.arm not in ["candidate", "retained"] or detections == budgets)
+
+    if mode == "trace" do
+      rows =
+        observed
+        |> Enum.sort_by(& &1.at)
+        |> Enum.map(fn event ->
+          JSON.encode!(%{event | at: event.at - before, fields: trace_fields(event.fields)}) <>
+            "\n"
+        end)
+
+      File.write!(events, rows)
+    end
 
     receipts =
       Path.wildcard(Path.join(fixture, "proof/*.json"))
@@ -369,10 +452,14 @@ defmodule Blitz.Bench.Representative do
 
     stable = inputs(root, projects, fixture) == input
     evidence = if is_nil(error), do: current_evidence(config, tasks), else: nil
-    results_ok = result_keys == expected or (is_nil(evidence) and executed == [])
+
+    results_ok =
+      (result_keys == expected and Enum.all?(executed, &(&1.exit_code == 0))) or
+        (is_nil(identity.arm) and is_nil(evidence) and executed == [])
 
     proof = %{
       expected: expected,
+      cpu_budget_ok: budget_ok,
       actual: actual,
       receipts_ok: receipts_ok,
       results_ok: results_ok,
@@ -385,7 +472,7 @@ defmodule Blitz.Bench.Representative do
     }
 
     valid =
-      is_nil(error) and expected == actual and selected == length(expected) and
+      is_nil(error) and budget_ok and expected == actual and selected == length(expected) and
         skipped ==
           length(projects) * length(tasks) - Enum.count(expected, &(List.last(&1) != "deps.get")) and
         output_ok and materialized and receipts_ok and stable and results_ok and evidence != false
@@ -394,6 +481,9 @@ defmodule Blitz.Bench.Representative do
       schema: "blitz-representative-v1",
       scenario: scenario,
       mode: mode,
+      sample: identity,
+      cpu_budgets: budgets,
+      cpu_detections: detections,
       projects: projects,
       count: count,
       graph:
@@ -422,6 +512,44 @@ defmodule Blitz.Bench.Representative do
 
     File.write!(output, JSON.encode!(report) <> "\n")
     unless valid, do: raise("representative work proof failed; inspect #{output}")
+  end
+
+  # Use the real provider, recording every discovery including a scope change.
+  # The historical v2 and current v3 runners accept this same internal provider.
+  defp observed_provider(owner) do
+    %{
+      detect: fn ceilings ->
+        budget = apply(Blitz.Resources, :detect, [ceilings])
+
+        send(
+          owner,
+          {:blitz_bench_detection,
+           %{
+             explicit_cpu_mcpu: budget.explicit_cpu_millicpus,
+             nominal_mcpu: budget.cpu_millicpus
+           }}
+        )
+
+        budget
+      end,
+      sample: fn budget, opts -> apply(Blitz.Resources, :sample, [budget, opts]) end,
+      elastic_sample: fn budget -> apply(Blitz.Resources, :elastic_sample, [budget]) end
+    }
+  end
+
+  defp collect_events(events, budgets, detections) do
+    receive do
+      {:blitz_bench_event, event, at, fields} ->
+        collect_events([%{event: event, at: at, fields: fields} | events], budgets, detections)
+
+      {:blitz_bench_cpu, fields} ->
+        collect_events(events, [fields | budgets], detections)
+
+      {:blitz_bench_detection, fields} ->
+        collect_events(events, budgets, [fields | detections])
+    after
+      0 -> {Enum.reverse(events), Enum.reverse(budgets), Enum.reverse(detections)}
+    end
   end
 
   defp task_name(task) when task in [:deps_get, "deps_get"], do: "deps.get"

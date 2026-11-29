@@ -26,6 +26,7 @@ defmodule Blitz.Scheduler do
         provider: Resources,
         clock: fn -> System.monotonic_time(:millisecond) end,
         event_sink: nil,
+        profile?: false,
         memory_policy: :dynamic,
         executor: &ProcessExecution.run/2
       )
@@ -348,8 +349,19 @@ defmodule Blitz.Scheduler do
         start_memory_sample(state, pressure?, time)
 
       true ->
+        probe_started = if state.internal.profile?, do: System.monotonic_time(:microsecond)
+
         sample =
           provider_call(state.internal.provider, :sample, [state.budget, [pressure?: pressure?]])
+
+        state =
+          if state.internal.profile? do
+            profile_event(state, :synchronous_memory_sample, %{
+              duration_us: System.monotonic_time(:microsecond) - probe_started
+            })
+          else
+            state
+          end
 
         apply_memory_sample(state, sample, max(0, now(state) - started), true, pressure?, time)
     end
@@ -710,9 +722,12 @@ defmodule Blitz.Scheduler do
     job = Map.fetch!(state.running, ref)
     reply = if job[:canceled?], do: :canceled, else: reply
 
-    if worker_has_guards?(job.pid),
-      do: %{state | cleanup_replies: Map.put(state.cleanup_replies, ref, reply)},
-      else: finish_worker(state, ref, reply)
+    if worker_has_guards?(job.pid) do
+      state = profile_worker(state, :worker_cleanup_wait, job)
+      %{state | cleanup_replies: Map.put(state.cleanup_replies, ref, reply)}
+    else
+      finish_worker(state, ref, reply)
+    end
   end
 
   defp finish_worker(state, ref, reply) do
@@ -728,6 +743,7 @@ defmodule Blitz.Scheduler do
         sample_cache: if(map_size(running) == 0, do: nil, else: state.sample_cache)
     }
 
+    state = profile_worker(state, :worker_released, job)
     handle_worker_reply(state, job, reply)
   end
 
@@ -1153,6 +1169,16 @@ defmodule Blitz.Scheduler do
       policy: if(Admission.strict?(state.memory), do: :strict, else: :dynamic),
       sample_age_ms: if(state.memory.sample_at, do: max(0, now(state) - state.memory.sample_at))
     }
+
+  defp profile_worker(state, name, %{item: item}) do
+    profile_event(state, name, %{item: item.index, id: item.id, kind: item.kind})
+  end
+
+  defp profile_worker(state, _name, _job), do: state
+
+  defp profile_event(state, name, fields) do
+    if state.internal.profile?, do: event(state, name, fields), else: state
+  end
 
   defp event(state, name, fields) do
     case state.internal.event_sink do
