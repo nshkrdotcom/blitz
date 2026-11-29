@@ -183,6 +183,10 @@ selected path root and includes the selected graph in the closure identity.
 This changes closure keys: older v2 evidence remains audit history but will not
 match the new identities.
 
+The isolated inspector resolves the graph in the same consumer project stack
+entry used to read its metadata. A validated temporary lockfile is applied to
+that entry without a second evaluation of the consumer project.
+
 A standard live prerequisite checks the guarded resolved materialization graph
 and current required paths, without constructing validation identities.
 It cannot authorize a validation skip. Task readiness and verification still

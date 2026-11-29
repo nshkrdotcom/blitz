@@ -6,6 +6,7 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
 
   alias Mix.Dep
   alias Mix.Dep.{Converger, Loader}
+  alias Mix.ProjectStack
 
   @schema "blitz-mix-inspection-v2"
   @limit 8 * 1024 * 1024
@@ -32,14 +33,11 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
         Mix.start()
         set_context(request)
 
-        {data, lock} =
-          Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
-            project(Mix.Project.config(), request)
-          end)
-
-        request = Map.put(request, "declarations", data["declarations"])
-        materialization = materialization(data["declarations"], lock, data["paths"], request)
-        Map.put(data, "materialization", materialization)
+        Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
+          {data, lock} = project(Mix.Project.config(), request)
+          materialization = materialization(data["declarations"], lock, data["paths"], request)
+          Map.put(data, "materialization", materialization)
+        end)
       rescue
         error -> unknown("inspection_failed:" <> Atom.to_string(error.__struct__))
       catch
@@ -704,7 +702,7 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     # Mix supplies the actual applicable dependency graph when its checkouts are
     # available. The literal Hex closure below also retains missing fetchable
     # nodes; unrelated lock keys never enter the required set.
-    {loaded, path_projects} = load_dependencies(env, target, lock, paths, request)
+    {loaded, path_projects} = load_dependencies(env, target, lock, request)
     loaded_by_app = Map.new(loaded, &{Atom.to_string(Map.fetch!(&1, :app)), &1})
     roots = Map.new(applicable, &{&1["app"], &1})
 
@@ -752,7 +750,7 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     declarations([{dependency.app, dependency.requirement, options}], root, lock) |> hd()
   end
 
-  defp load_dependencies(env, target, lock, paths, request) do
+  defp load_dependencies(env, target, lock, request) do
     opts = [env: if(env, do: String.to_atom(env), else: nil), target: String.to_atom(target)]
 
     # Mix's own loader may evaluate its lockfile. Supply a new file containing
@@ -762,24 +760,16 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     atom_lock = Map.new(lock, fn {name, entry} -> {String.to_atom(name), entry} end)
     File.write!(safe_lock, atom_lock |> Macro.escape() |> Macro.to_string(), [:exclusive])
 
-    Mix.Project.in_project(
-      :blitz_isolated_inspector,
-      paths["root"],
-      [lockfile: safe_lock],
-      fn _module ->
-        config = Mix.Project.config()
-        unless config[:lockfile] == safe_lock, do: fail("safe_resolution_lock_unavailable")
-        current_declarations = declarations(Keyword.get(config, :deps, []), paths["root"], lock)
+    # Keep the already evaluated consumer on the project stack. Re-entering
+    # the project would execute project/0 again and resolve a different config
+    # from the one used to construct the observation above. Only override the
+    # current stack entry's lockfile, after recording the original lock metadata.
+    ProjectStack.merge_config(lockfile: safe_lock)
 
-        if current_declarations != request["declarations"],
-          do: fail("unstable_dynamic_declarations")
+    unless Mix.Project.config()[:lockfile] == safe_lock,
+      do: fail("safe_resolution_lock_unavailable")
 
-        # Capture metadata in the same project stack, argv and scoped system
-        # environment used by Mix's dependency loader. Do not launch a synthetic
-        # standalone Mix command for each dependency or converge its graph again.
-        converge_with_projects(opts, lock, request)
-      end
-    )
+    converge_with_projects(opts, lock, request)
   end
 
   defp converge_with_projects(opts, lock, request) do

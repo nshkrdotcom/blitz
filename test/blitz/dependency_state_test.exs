@@ -231,6 +231,33 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
+  test "metadata and dependency resolution share one consumer project evaluation", %{root: root} do
+    fixture(root, "a", [{:b, path: "../b"}])
+    fixture(root, "b", [])
+    receipt = Path.join(root, "project-evaluations")
+    lockfile = Path.join(root, "a/custom.lock")
+    File.write!(lockfile, "%{}\n")
+
+    File.write!(Path.join(root, "a/mix.exs"), """
+    defmodule A.MixProject do
+      use Mix.Project
+      def project do
+        File.write!(#{inspect(receipt)}, "evaluated\\n", [:append])
+        [app: :a, version: "1.0.0", lockfile: "custom.lock", deps: [{:b, path: "../b"}]]
+      end
+    end
+    """)
+
+    assert {:ok, inspected} = MixInspector.inspect(command(root, "a"))
+    assert required_apps(inspected) == ["b"]
+    assert inspected["materialization"]["path_projects"]["status"] == "ok"
+    assert inspected["paths"]["lock"] == lockfile
+    assert inspected["lock"]["status"] == "ok"
+    assert File.read!(receipt) == "evaluated\n"
+    assert File.read!(lockfile) == "%{}\n"
+  end
+
+  @tag skip: @inspection_skip
   test "same project module names and dynamic env remain isolated from parent", %{root: root} do
     fixture(root, "a", [],
       module: "SameName",
