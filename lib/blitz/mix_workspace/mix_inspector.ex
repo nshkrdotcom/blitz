@@ -716,6 +716,17 @@ defmodule Blitz.MixWorkspace.MixInspector do
       [declared_roots: Enum.sort(Enum.uniq(List.wrap(opts[:active_roots]) ++ roots))]
   end
 
+  # The caller resolves scoped workspace project IDs to canonical roots.
+  # An unlisted path dependency (including an external project) has no
+  # declaration, even when its consumer has opted into a narrower guard.
+  @doc false
+  def inspection_inputs_for(root, opts) do
+    case opts[:inspection_inputs] do
+      projects when is_map(projects) -> Map.get(projects, root)
+      paths -> paths
+    end
+  end
+
   # The declared config-input contract can narrow this guard, but only the
   # full guard can supply the complete file observation to validation.
   defp dependency_guard(observation, opts) do
@@ -729,12 +740,12 @@ defmodule Blitz.MixWorkspace.MixInspector do
         [declared_roots: Enum.uniq(roots)]
 
     path_opts = path_project_opts(observation, opts)
-    declared = opts[:inspection_inputs]
     views = if opts[:materialization_only?], do: nil, else: %{}
 
     required
     |> Enum.reduce_while({[], views}, fn entry, acc ->
       project = projects[entry["app"]]
+      declared = inspection_inputs_for(get_in(project, ["paths", "root"]), opts)
       file_opts = if project && is_nil(declared), do: path_opts, else: remote_opts
       guard_dependency(entry, project, file_opts, declared, acc)
     end)

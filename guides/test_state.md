@@ -226,9 +226,26 @@ do not inspect arbitrary source/test files in `project/0` or config helpers,
 contract. Mix files, locks, config and discovered formatter/Credo configuration
 remain inputs, including the resolved path projects' configured input paths; list additional files or directories read by configuration,
 relative to each inspected project. Workspace invalidators still apply. This
-contract only narrows configuration inspection, never task fingerprints. Do not
-opt in for dynamic configuration that reads undeclared inputs. Keep dependency
-checkout contents consistent with their locks and explicit env contracts.
+contract only narrows configuration inspection, never task fingerprints. The
+list form applies to the entire inspected closure; only use it when the
+contract is valid for all selected path projects, including external projects.
+Prefer per-project declarations in mixed workspaces:
+
+```elixir
+impact_policy: [inspection_inputs: %{
+  "apps/api" => [],
+  "apps/worker" => ["priv/config_selection.exs"]
+}]
+```
+
+Map keys are exact configured workspace project paths; values are additional
+inputs relative to those projects. An empty list asserts that only the normal
+configuration inputs are needed. Unlisted projects retain the default complete
+input guard, including unlisted transitive and external path dependencies.
+Project IDs resolve through the canonical workspace ownership map. Unknown
+project IDs and invalid values are rejected before taking a store lease.
+Do not opt in for dynamic configuration that reads undeclared inputs. Keep
+external checkout contents consistent with their locks and explicit env contracts.
 
 ## Leases, ordering and retention
 

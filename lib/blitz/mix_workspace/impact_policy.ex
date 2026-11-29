@@ -91,16 +91,45 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
         inspection_inputs: nil
       )
 
-    Enum.each(policy, fn {key, paths} ->
-      unless (key == :inspection_inputs and is_nil(paths)) or
-               (is_list(paths) and Enum.all?(paths, &is_binary/1)),
-             do: raise(ArgumentError, "impact_policy #{key} must be a list of paths")
-    end)
-
+    Enum.each(policy, &validate_policy_input!/1)
     policy
   end
 
+  defp validate_policy_input!({:inspection_inputs, nil}), do: :ok
+
+  defp validate_policy_input!({:inspection_inputs, projects})
+       when is_map(projects) and not is_struct(projects) do
+    Enum.each(projects, fn {id, paths} ->
+      unless is_binary(id) and id != "" and path_list?(paths),
+        do: raise(ArgumentError, "inspection_inputs must map project paths to lists of paths")
+    end)
+  end
+
+  defp validate_policy_input!({key, paths}) do
+    unless path_list?(paths),
+      do: raise(ArgumentError, "impact_policy #{key} must be a list of paths")
+  end
+
+  defp path_list?(paths), do: is_list(paths) and Enum.all?(paths, &is_binary/1)
+
+  defp validate_inspection_projects!(workspace, opts) do
+    policy = policy!(Keyword.get(opts, :impact_policy, []))
+
+    if is_map(policy[:inspection_inputs]) do
+      unknown = Map.keys(policy[:inspection_inputs]) -- MixWorkspace.project_paths(workspace)
+
+      if unknown != [],
+        do:
+          raise(
+            ArgumentError,
+            "unknown inspection_inputs projects: #{inspect(Enum.sort(unknown))}"
+          )
+    end
+  end
+
   def specs!(workspace, specs, opts) when is_list(specs) do
+    validate_inspection_projects!(workspace, opts)
+
     Enum.map(specs, fn spec ->
       {task, args, overrides} = normalize_spec!(spec)
       options!(overrides, :task)

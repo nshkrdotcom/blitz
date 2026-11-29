@@ -22,7 +22,7 @@ defmodule Blitz.DependencyStateTest do
     fixture(root, "c", [])
     workspace = workspace(root, ["a", "b", "c"])
     memo = :ets.new(:two_hop_inspections, [:set, :public])
-    options = [memo: memo, counters: memo, inspection_inputs: []]
+    options = [memo: memo, counters: memo, inspection_inputs: %{"b" => [], "c" => []}]
     effective = command(root, "a")
     original = ProjectState.snapshot(workspace, effective, options)
     assert original.status == :ok
@@ -165,7 +165,7 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
-  test "materialization observes a dynamic transitive graph without constructing task identity",
+  test "scoped inspection keeps the default guard for unlisted dynamic dependencies",
        %{
          root: root
        } do
@@ -188,11 +188,27 @@ defmodule Blitz.DependencyStateTest do
     workspace = workspace(root, ["a", "b", "c"])
     command = command(root, "a")
     counters = :ets.new(:materialization_counts, [:set, :public])
-    opts = [memo: :ets.new(:materialization_memo, [:set, :public]), counters: counters]
+
+    opts = [
+      memo: :ets.new(:materialization_memo, [:set, :public]),
+      counters: counters,
+      inspection_inputs: %{"a" => []}
+    ]
 
     initial = DependencyState.materialization_snapshot(workspace, command, opts)
     assert initial.status == :ok
     assert required_apps(initial.inspection) == ["b"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+
+    before_edit = ProjectState.snapshot(workspace, command, opts)
+    assert before_edit.status == :ok
+    File.write!(Path.join(root, "a/lib/value.ex"), "# ordinary source edit\n", [:append])
+    source_edit = ProjectState.snapshot(workspace, command, opts)
+    assert source_edit.status == :ok
+
+    refute ProjectState.task_hash(source_edit, :test) ==
+             ProjectState.task_hash(before_edit, :test)
+
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
     File.write!(Path.join(root, "b/lib/value.ex"), "# include c\n", [:append])
@@ -232,12 +248,20 @@ defmodule Blitz.DependencyStateTest do
     fixture(root, "external/c", [])
     workspace = workspace(Path.join(root, "workspace"), ["a"])
     command = command(Path.join(root, "workspace"), "a")
-    options = [memo: :ets.new(:external_inspections, [:set, :public]), inspection_inputs: []]
+    counters = :ets.new(:external_inspection_counts, [:set, :public])
+
+    options = [
+      memo: :ets.new(:external_inspections, [:set, :public]),
+      counters: counters,
+      inspection_inputs: %{"a" => []}
+    ]
+
     initial = ProjectState.snapshot(workspace, command, options)
     assert initial.status == :ok, inspect(initial.unknown_reasons)
     File.write!(Path.join(root, "external/c/lib/value.ex"), "# external change")
     later = ProjectState.snapshot(workspace, command, options)
     refute ProjectState.task_hash(initial, :compile) == ProjectState.task_hash(later, :compile)
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
   end
 
   @tag skip: @inspection_skip

@@ -21,7 +21,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         end
       end)
 
-    opts = Keyword.put(opts, :active_roots, Map.keys(active))
+    opts = with_active_roots(opts, active)
     seeds = initial_snapshots(Map.take(active, selected_roots), active, opts)
 
     context = %{
@@ -129,10 +129,31 @@ defmodule Blitz.MixWorkspace.DependencyState do
       nodes: %{},
       active: active,
       workspace: workspace,
-      opts: Keyword.put(opts, :active_roots, Map.keys(active)),
+      opts: with_active_roots(opts, active),
       seeds: %{},
       extra: nil
     }
+  end
+
+  # Project-scoped declarations use workspace IDs, not path guesses. Resolve
+  # them against the same canonical root map used for dependency ownership.
+  # A missing or undeclared root retains the conservative default guard.
+  defp with_active_roots(opts, active) do
+    opts = Keyword.put(opts, :active_roots, Map.keys(active))
+
+    case opts[:inspection_inputs] do
+      projects when is_map(projects) ->
+        declarations =
+          for {root, id} <- active,
+              Map.has_key?(projects, id),
+              into: %{},
+              do: {root, projects[id]}
+
+        Keyword.put(opts, :inspection_inputs, declarations)
+
+      _other ->
+        opts
+    end
   end
 
   @doc false
@@ -373,7 +394,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # validation files, but only when no project code executes. On a miss use
   # the complete pre-inspection snapshot, preserving the mutation checks.
   defp prepare_observation(root, command, context, candidate) do
-    if projected_materialization?(context.opts, candidate) do
+    if projected_materialization?(root, context.opts, candidate) do
       projected = %{context | opts: Keyword.put(context.opts, :projected_materialization?, true)}
 
       case observe_inputs(root, command, projected, candidate) do
@@ -385,12 +406,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end
   end
 
-  defp projected_materialization?(opts, {:ok, _record}) do
-    opts[:materialization_only?] == true and is_list(opts[:inspection_inputs]) and
-      is_nil(opts[:inspector])
+  defp projected_materialization?(root, opts, {:ok, _record}) do
+    opts[:materialization_only?] == true and
+      is_list(MixInspector.inspection_inputs_for(root, opts)) and is_nil(opts[:inspector])
   end
 
-  defp projected_materialization?(_opts, _candidate), do: false
+  defp projected_materialization?(_root, _opts, _candidate), do: false
 
   defp observe_inputs(root, command, context, candidate) do
     {basic, file_opts} = prepare_basic(root, command, context, candidate)
@@ -433,7 +454,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp inspection_input_hash(%{status: :ok} = basic, %{hash: hash}, opts) when is_binary(hash) do
-    case Keyword.get(opts, :inspection_inputs) do
+    case MixInspector.inspection_inputs_for(basic.root, opts) do
       nil -> Hash.hash("inspection-inputs", {basic.files_hash, hash})
       paths -> config_input_hash(basic, hash, FileFingerprint.inputs(basic.root, paths, opts))
     end
@@ -955,12 +976,14 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp configured_file_opts(context, root, paths),
     do: file_opts(context, root) ++ FileFingerprint.configured_opts(root, paths)
 
-  defp file_opts(context, _root) do
+  defp file_opts(context, root) do
     opts =
       Keyword.take(context.opts, [:store_dir, :counters, :git_options, :observation_cache]) ++
         [declared_roots: Map.keys(context.active)]
 
-    case {context.opts[:materialization_only?], context.opts[:inspection_inputs],
+    declared = MixInspector.inspection_inputs_for(root, context.opts)
+
+    case {context.opts[:materialization_only?], declared,
           context.opts[:projected_materialization?]} do
       {true, nil, _} -> Keyword.put(opts, :inspection_projection, :all_files)
       {true, _, true} -> Keyword.put(opts, :inspection_projection, :configuration)

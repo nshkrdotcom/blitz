@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add bounded output chunk/byte/line and processing/IO measurements, planning
   and storage counters, and explicit unavailable-metric reasons in benchmarks.
 
+- Allow project-scoped inspection-input declarations so known conventional
+  workspace projects can reuse configuration without narrowing the guards of
+  undeclared transitive or external path projects.
+
 ### Changed
 
 - Construct validation closure identities directly from the flat resolved path

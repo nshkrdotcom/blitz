@@ -563,6 +563,14 @@ defmodule Blitz.TestState3Test do
         Impact.plan(config, :test, [], impact_policy: [deps_get_lockfile_self_invalidation: true])
       end
 
+      assert_raise ArgumentError, ~r/unknown inspection_inputs projects/, fn ->
+        Impact.run!(config, :test, [], impact_policy: [inspection_inputs: %{"missing" => []}])
+      end
+
+      assert_raise ArgumentError, ~r/inspection_inputs must map/, fn ->
+        Impact.run!(config, :test, [], impact_policy: [inspection_inputs: %{"." => :all}])
+      end
+
       refute File.exists?(Store.new(root).root)
     end)
   end
@@ -720,7 +728,7 @@ defmodule Blitz.TestState4Test do
         _name, _fields -> :ok
       end
 
-      opts = [impact_policy: [inspection_inputs: []], runner_opts: @quiet]
+      opts = [impact_policy: [inspection_inputs: %{"." => []}], runner_opts: @quiet]
       run = fn -> Impact.run_many_internal!(config, [:test], opts, event_sink: sink) end
       assert [%{selected: 1}] = run.()
       assert_received {:observed, %{inspector_subprocesses: cold}}
