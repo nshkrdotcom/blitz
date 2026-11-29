@@ -1,6 +1,7 @@
 # Test suite architecture
 
-Run `mix test --warnings-as-errors --slowest 10` from the repository root.
+Run `mix test --warnings-as-errors --max-cases 6` from the repository root.
+Use `--slowest 10` only for isolated profiling because it serializes cases.
 The helper defaults to at most six concurrent ExUnit cases; `--max-cases`
 may be supplied explicitly. This controls the test runner, not Blitz.
 
@@ -23,7 +24,7 @@ may be supplied explicitly. This controls the test runner, not Blitz.
   output. When a test requires child output or a PID, first observe readiness;
   do not require a child to start within the deadline under test. Long-running
   child commands are intentional cancellation fixtures, not test-side waits.
-- Use `test/support/fixture.exs` for unique temporary directories and local Git
+- Use `test/support/fixture_helper.exs` for unique temporary directories and local Git
   initialization. Share project builders and avoid network fixtures. Test-only
   explicit BEAM flags bound the child VMs used by inspection fixtures; they do
   not alter the production executor or performance benchmark configuration.

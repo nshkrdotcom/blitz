@@ -3,8 +3,9 @@ defmodule Blitz.ProcessExecutionTest do
 
   import ExUnit.CaptureIO
   alias Blitz.{Command, ProcessExecution}
+  alias Blitz.TestSupport.Fixture
 
-  defp temporary, do: Blitz.TestSupport.Fixture.temporary!("process")
+  defp temporary, do: Fixture.temporary!("process")
 
   test "raw mix resolves the requested PATH executable without an Elixir substitution" do
     root = temporary()
@@ -175,10 +176,11 @@ defmodule Blitz.ProcessCapabilityCacheTest do
   use ExUnit.Case, async: false
 
   alias Blitz.ProcessExecution
+  alias Blitz.TestSupport.Fixture
 
   # This test deliberately replaces the process-wide capability cache entry.
   test "capability cache is bounded by path and executable stat identity" do
-    root = Blitz.TestSupport.Fixture.temporary!("tool-cache")
+    root = Fixture.temporary!("tool-cache")
     key = {ProcessExecution, :group_tools}
     previous = :persistent_term.get(key, :absent)
 

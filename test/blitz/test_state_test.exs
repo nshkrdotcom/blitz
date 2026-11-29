@@ -557,6 +557,7 @@ defmodule Blitz.TestState4Test do
   alias Blitz.MixWorkspace.Impact
   alias Blitz.TestState.Store
   alias Blitz.TestSupport.CommandGate, as: Gate
+  alias Blitz.TestSupport.RunnerFixture
 
   @quiet [announce?: false, emit_output?: false]
 
@@ -763,7 +764,7 @@ defmodule Blitz.TestState4Test do
                 command_mapper_cache_key: "gate read-only validation",
                 runner_opts: [budget: [cpu: 2]]
               ],
-              provider: Blitz.TestSupport.RunnerFixture.provider()
+              provider: RunnerFixture.provider()
             )
           end)
 

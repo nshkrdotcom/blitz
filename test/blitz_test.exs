@@ -5,6 +5,7 @@ defmodule BlitzTest do
   alias Blitz.{Command, Error, OutputBuffer, Result}
   alias Blitz.TestSupport.CommandGate, as: Gate
   alias Blitz.TestSupport.RunnerFixture
+  alias Blitz.TestSupport.Fixture
 
   @tag :scheduler_regression
   test "runs commands in parallel and preserves input result order" do
@@ -34,7 +35,7 @@ defmodule BlitzTest do
         id: "quiet",
         command: System.find_executable("elixir"),
         args: ["-e", ~s|IO.puts("retained")|],
-        env: Blitz.TestSupport.Fixture.child_env()
+        env: Fixture.child_env()
       )
 
     output =
@@ -49,7 +50,7 @@ defmodule BlitzTest do
   end
 
   test "can retain complete child output in a durable command log" do
-    root = Blitz.TestSupport.Fixture.temporary!("output")
+    root = Fixture.temporary!("output")
     output_path = Path.join(root, "nested/command.log")
 
     command =
@@ -75,7 +76,7 @@ defmodule BlitzTest do
 
   test "returns a structured error when commands fail" do
     shell = System.find_executable("sh")
-    cwd = Blitz.TestSupport.Fixture.temporary!("cwd")
+    cwd = Fixture.temporary!("cwd")
 
     commands = [
       Blitz.command(

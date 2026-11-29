@@ -5,6 +5,7 @@ defmodule Blitz.ResourceRunnerTest do
   alias Blitz.{Error, Resources}
   alias Blitz.TestSupport.CommandGate, as: Gate
   alias Blitz.TestSupport.RunnerFixture
+  alias Blitz.TestSupport.Fixture
 
   @group_tools Blitz.Runner.group_tools_available?()
 
@@ -171,7 +172,7 @@ defmodule Blitz.ResourceRunnerTest do
 
   @tag skip: not @group_tools
   test "canceling a ready process group kills descendants and preserves streamed output" do
-    root = Blitz.TestSupport.Fixture.temporary!("descendant")
+    root = Fixture.temporary!("descendant")
     pid_file = Path.join(root, "child.pid")
     output_path = Path.join(root, "output.log")
     owner = self()

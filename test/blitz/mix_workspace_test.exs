@@ -428,6 +428,7 @@ defmodule Blitz.MixWorkspaceGlobalStateTest do
   import Blitz.TestSupport.WorkspaceFixture
 
   alias Blitz.MixWorkspace
+  alias Blitz.TestSupport.Fixture
 
   # These cases intentionally change parent VM environment or ANSI settings.
 
@@ -508,10 +509,26 @@ defmodule Blitz.MixWorkspaceGlobalStateTest do
             {true, ["--no-color"], true},
             {true, [], false}
           ] do
-        [%{commands: [command]}] = MixWorkspace.plan(workspace, :test, args)
         expected_args = ["test" | args]
 
         with_ansi(ansi?, fn ->
+          command = MixWorkspace.command(workspace, ".", :test, args)
+
+          unconfigured = put_in(workspace, [:tasks, :test, :env], [])
+          plain = MixWorkspace.command(unconfigured, ".", :test, args)
+
+          refute Enum.any?(plain.env, fn {key, _value} ->
+                   key in ["ERL_FLAGS", "ELIXIR_ERL_OPTIONS"]
+                 end)
+
+          expected_env =
+            Map.merge(
+              Map.new(plain.env),
+              Map.new(Fixture.child_env())
+            )
+
+          assert Map.new(command.env) == expected_env
+
           output =
             capture_io(fn ->
               assert [[result]] =
@@ -524,10 +541,6 @@ defmodule Blitz.MixWorkspaceGlobalStateTest do
 
           if emit?, do: assert(output =~ "ansi probe"), else: assert(output == "")
         end)
-
-        refute Enum.any?(command.env, fn {key, _value} ->
-                 key in ["ERL_FLAGS", "ELIXIR_ERL_OPTIONS"]
-               end)
       end
     end)
   end

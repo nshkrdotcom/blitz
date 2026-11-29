@@ -4,9 +4,10 @@ defmodule Blitz.IdentityTest do
   import Blitz.TestSupport.Fixture, only: [git!: 2]
 
   alias Blitz.TestState.{FileFingerprint, Git, Hash}
+  alias Blitz.TestSupport.Fixture
 
   setup do
-    root = Blitz.TestSupport.Fixture.temporary!("identity")
+    root = Fixture.temporary!("identity")
     File.write!(Path.join(root, "mix.exs"), "# owned project\n")
     %{root: root}
   end

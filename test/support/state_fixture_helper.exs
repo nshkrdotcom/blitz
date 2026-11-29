@@ -86,14 +86,14 @@ defmodule Blitz.TestSupport.StateFixture do
         ]
       ]
 
-      config =
-        Keyword.update!(config, :tasks, fn tasks ->
-          Enum.map(tasks, fn {task, opts} ->
-            {task, Keyword.put_new(opts, :env, Fixture.child_env())}
-          end)
-        end)
-
+      config = Keyword.update!(config, :tasks, &with_child_env/1)
       fun.(root, config)
+    end)
+  end
+
+  defp with_child_env(tasks) do
+    Enum.map(tasks, fn {task, opts} ->
+      {task, Keyword.put_new(opts, :env, Fixture.child_env())}
     end)
   end
 

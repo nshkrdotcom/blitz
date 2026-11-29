@@ -3,6 +3,7 @@ defmodule Blitz.OutputBufferTest do
 
   import ExUnit.CaptureIO
   alias Blitz.OutputBuffer
+  alias Blitz.TestSupport.Fixture
 
   test "queue and crash ring retain exactly the last fifty lines per command" do
     table = :ets.new(:tail_slots, [:set, :public])
@@ -30,7 +31,7 @@ defmodule Blitz.OutputBufferTest do
 
   test "output metrics count raw chunks, bytes and final lines without changing IO" do
     table = :ets.new(:output_metrics, [:set, :public])
-    path = Path.join(Blitz.TestSupport.Fixture.temporary!("metrics"), "output.log")
+    path = Path.join(Fixture.temporary!("metrics"), "output.log")
     first = "one\r\ntwo\n"
     second = ["\e[31m", "partial\e[0m"]
     raw = first <> IO.iodata_to_binary(second)
@@ -81,7 +82,7 @@ defmodule Blitz.OutputBufferTest do
   end
 
   test "CRLF, final partial, ANSI and invalid UTF-8 preserve raw log bytes" do
-    path = Path.join(Blitz.TestSupport.Fixture.temporary!("raw"), "output.log")
+    path = Path.join(Fixture.temporary!("raw"), "output.log")
     raw = "first\r\n\e[31mred\e[0m\n" <> <<255, 0>> <> "\nlast"
     state = OutputBuffer.new("bytes", emit_output?: false, output_path: path)
     state = state |> OutputBuffer.emit(raw) |> OutputBuffer.flush()

@@ -3,9 +3,10 @@ defmodule Blitz.TestState.StoreV2Test do
 
   alias Blitz.OutputBuffer
   alias Blitz.TestState.{Hash, Json, Store}
+  alias Blitz.TestSupport.Fixture
 
   setup do
-    root = Blitz.TestSupport.Fixture.temporary!("store-v2")
+    root = Fixture.temporary!("store-v2")
     {:ok, root: root, store: Store.new(root)}
   end
 

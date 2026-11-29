@@ -5,13 +5,14 @@ defmodule Blitz.DependencyStateTest do
   alias Blitz.MixWorkspace.DependencyState
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
+  alias Blitz.TestSupport.Fixture
 
   @inspection_skip if Blitz.ProcessExecution.supported?(),
                      do: false,
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
+    %{root: Fixture.temporary!("dependencies")}
   end
 
   @tag skip: @inspection_skip
@@ -172,13 +173,14 @@ defmodule Blitz.DependencyState2Test do
   alias Blitz.TestState.Hash
   alias Blitz.TestState.Probe
   alias Blitz.Command
+  alias Blitz.TestSupport.Fixture
 
   @inspection_skip if Blitz.ProcessExecution.supported?(),
                      do: false,
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
+    %{root: Fixture.temporary!("dependencies")}
   end
 
   test "companion mismatch and arbitrary Mix wrappers are unknown", %{root: root} do
@@ -346,13 +348,14 @@ defmodule Blitz.DependencyState3Test do
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.FileFingerprint
   alias Blitz.Command
+  alias Blitz.TestSupport.Fixture
 
   @inspection_skip if Blitz.ProcessExecution.supported?(),
                      do: false,
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
+    %{root: Fixture.temporary!("dependencies")}
   end
 
   @tag skip: @inspection_skip
@@ -572,13 +575,14 @@ defmodule Blitz.DependencyState4Test do
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.Probe
+  alias Blitz.TestSupport.Fixture
 
   @inspection_skip if Blitz.ProcessExecution.supported?(),
                      do: false,
                      else: "bounded child cleanup is unavailable"
 
   setup do
-    %{root: Blitz.TestSupport.Fixture.temporary!("dependencies")}
+    %{root: Fixture.temporary!("dependencies")}
   end
 
   @tag skip: @inspection_skip
