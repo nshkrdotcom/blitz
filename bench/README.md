@@ -2,7 +2,8 @@
 
 This harness creates actual subprocess work and disposable Mix projects. It
 contains no saved performance results. Run it in the toolchain and OS being
-qualified, after the full CI checks pass. `mix run` must use Elixir 1.18 or newer.
+qualified, after focused quality gates pass. Run full release CI after
+performance qualification. `mix run` must use Elixir 1.18 or newer.
 
 ## Commands
 
@@ -63,7 +64,9 @@ Controlled estimates put the same CPU/memory demand on both versions' workspace
 tasks. `--estimates defaults` compares each release's end-user defaults instead.
 Keep these comparisons separate. The measured wall interval includes impact
 planning, admission, commands, post-verification, store publication, final pruning,
-and completion-receipt validation. Fixture creation/priming is reported separately.
+and lease teardown. The stopping timestamp is taken as soon as the public
+invocation returns; receipt/identity validation and fixture creation/priming
+are outside that interval.
 
 ## Baseline and sweeps
 
@@ -147,10 +150,23 @@ unavailable. List every unmeasured hardware/OS/storage matrix row explicitly.
 
 ### Default public version comparison
 
-From a clean committed candidate, run `bash bench/default-ab.sh`. It creates an
+First run `bash bench/default-ab.sh --smoke` to check the harness with a single
+Cold and Warm pair. Smoke may use uncommitted harness edits and is not timing
+qualification. After review and commit, run `bash bench/default-ab.sh`. It creates an
 owned temporary baseline worktree at the pinned 0.5.0 commit, runs three
 alternating default public pairs for Force, Cold, Warm and Dirty, and preserves
 raw records, per-arm logs and a comparison under `.blitz/bench/default-ab-*`.
+The default arms require matching actual child argv, project directory, selected
+Mix environment, toolchain and scheduler counts, source-file manifests,
+compiled outputs and test receipts. The candidate must also have current exact
+v2 evidence after the measured call; this read-only verification is not timed.
+Command resource estimates are recorded as resolved requests, not measurements.
+Diagnostic events include monotonic sink-observation timestamps for scheduler
+admission/completion intervals, not exact kernel process start/exit times.
+The fixture writes an identical small child receipt in both arms; this does not
+select configuration or change the command. Explicit pair IDs reject duplicate
+or missing samples.
+
 Separate trace records and the ten-project scaling diagnostic are not included
 in the wall-time comparison. The fixture is disposable. Do not interpret
 unavailable attributable memory as a passing measurement or the 0.5 clean-root

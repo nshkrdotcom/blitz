@@ -1,4 +1,5 @@
 defmodule Blitz.Bench do
+  alias Blitz.Bench.WorkProof
   alias Blitz.Examples.Fixture
   alias Blitz.MixWorkspace.Impact
 
@@ -21,7 +22,8 @@ defmodule Blitz.Bench do
     diagnostics: :string,
     estimates: :string,
     telemetry: :boolean,
-    baseline_child: :boolean
+    baseline_child: :boolean,
+    pair: :integer
   ]
 
   def run(args) do
@@ -72,7 +74,8 @@ defmodule Blitz.Bench do
       diagnostics: "off",
       estimates: "controlled",
       telemetry: false,
-      baseline_child: false
+      baseline_child: false,
+      pair: nil
     ]
 
     opts = Map.new(Keyword.merge(defaults, parsed))
@@ -100,6 +103,7 @@ defmodule Blitz.Bench do
       &require!(is_nil(opts[&1]) or opts[&1] > 0, "#{&1} must be positive")
     )
 
+    require!(is_nil(opts.pair) or opts.pair in 1..3, "pair must be 1, 2, or 3")
     require!(opts.delay_ms >= 0, "delay_ms must be non-negative")
     require!(opts.allocation_mib <= 128, "memory fixture is limited to 128 MiB per child")
     require!(opts.mode != "fixed" or not is_nil(opts.cpu), "fixed mode requires --cpu")
@@ -189,7 +193,7 @@ defmodule Blitz.Bench do
     sink = fn name, fields ->
       started = System.monotonic_time(:microsecond)
       key = System.unique_integer([:positive, :monotonic])
-      :ets.insert(table, {key, name, Map.delete(fields, :scheduler)})
+      :ets.insert(table, {key, started, name, Map.delete(fields, :scheduler)})
 
       :ets.update_counter(
         table,
@@ -211,6 +215,16 @@ defmodule Blitz.Bench do
     prepare_us = System.monotonic_time(:microsecond) - prepared_at
     budget = detect(opts)
     telemetry_before = telemetry(budget, opts.telemetry)
+
+    File.write!(
+      log_base <> "/fixture.json",
+      encode_line(%{
+        manifest: fixture.manifest,
+        expected: fixture.expected,
+        commands: fixture[:commands]
+      })
+    )
+
     before = System.monotonic_time(:microsecond)
 
     outcome =
@@ -231,8 +245,10 @@ defmodule Blitz.Bench do
           }
       end
 
-    validation = validate_work(fixture, outcome)
-    elapsed_us = System.monotonic_time(:microsecond) - before
+    elapsed_us = outcome[:invocation_us] || System.monotonic_time(:microsecond) - before
+    if fixture.kind == :workspace, do: File.cp_r!(fixture.proof, log_base <> "/receipts")
+    validation = validate_work(fixture, outcome, opts)
+    File.write!(log_base <> "/work-proof.json", encode_line(validation))
     telemetry_after = telemetry(budget, opts.telemetry)
     {events, sink_us} = events(table)
     :ets.delete(table)
@@ -253,6 +269,7 @@ defmodule Blitz.Bench do
       mode: opts.mode,
       scenario: opts.scenario,
       repeat: repeat,
+      pair: opts.pair,
       seed: opts.seed,
       run_id: opts.run_id,
       fixture: fixture.manifest,
@@ -260,6 +277,7 @@ defmodule Blitz.Bench do
       expected_work: fixture.expected,
       work_equivalent: validation.ok?,
       work_mismatch: validation.reasons,
+      work_proof: validation[:proof],
       host: host(budget),
       options:
         Map.take(opts, [
@@ -325,7 +343,7 @@ defmodule Blitz.Bench do
 
   defp prepare!(opts, log_base) do
     if String.starts_with?(opts.scenario, "workspace-") do
-      prepare_workspace!(opts)
+      prepare_workspace!(opts, log_base)
     else
       executable = System.find_executable("elixir") || raise "elixir executable is required"
 
@@ -400,9 +418,16 @@ defmodule Blitz.Bench do
 
   defp raw_resource_options(command, _opts), do: command
 
-  defp prepare_workspace!(opts) do
+  defp prepare_workspace!(opts, log_base) do
     remote? = opts.scenario == "workspace-missing-deps"
-    fixture = Fixture.create!(opts.fixture_dir, File.cwd!(), remote?: remote?, format?: false)
+    # Both arms use the same inert root manifest. The old child still executes
+    # only the library compiled in its own detached checkout.
+    fixture =
+      Fixture.create!(opts.fixture_dir, Path.expand("..", __DIR__),
+        remote?: remote?,
+        format?: false
+      )
+
     proof = Path.join(opts.fixture_dir, ".blitz/bench-proof")
     File.rm_rf!(proof)
     File.mkdir_p!(proof)
@@ -434,16 +459,67 @@ defmodule Blitz.Bench do
       end
 
     specs = [:compile, :test]
+    qualified? = WorkProof.enabled?(opts)
+    if qualified?, do: WorkProof.install!(opts.fixture_dir, fixture.projects)
 
-    if opts.scenario not in ~w(workspace-cold) do
-      run_impact(
-        config,
-        specs,
-        %{opts | mode: if(opts.mode == "baseline", do: "baseline", else: "nominal")},
-        fn _name, _fields -> :ok end,
-        true
-      )
-    end
+    commands = if qualified?, do: WorkProof.commands(config, fixture.projects, specs), else: []
+    inputs = if qualified?, do: WorkProof.inputs(opts.fixture_dir, fixture.projects)
+
+    prime_fixture = %{
+      kind: :workspace,
+      config: config,
+      specs: specs,
+      projects: fixture.projects,
+      proof: proof,
+      remote?: remote?,
+      qualified?: qualified?,
+      commands: commands,
+      inputs: inputs
+    }
+
+    all = for task <- ~w(compile test), project <- fixture.projects, do: [project, task]
+
+    if qualified?,
+      do:
+        require!(
+          WorkProof.cold?(opts.fixture_dir, fixture.projects),
+          "fixture is not cold before prime"
+        )
+
+    prime_records =
+      if opts.scenario != "workspace-cold" do
+        summaries =
+          run_impact(
+            config,
+            specs,
+            %{
+              opts
+              | mode: if(opts.mode == "baseline", do: "baseline", else: "nominal"),
+                diagnostics: "off"
+            },
+            fn _name, _fields -> :ok end,
+            true
+          )
+
+        prime = workspace_outcome(summaries)
+
+        if qualified? do
+          prepared = Map.put(prime_fixture, :expected, expected_workspace(all, all))
+          File.cp_r!(proof, Path.join(log_base, "prime-receipts"))
+          validation = validate_work(prepared, prime, opts, false)
+
+          File.write!(
+            Path.join(log_base, "prime-proof.json"),
+            encode_line(%{validation: validation, outcome: prime})
+          )
+
+          require!(validation.ok?, "benchmark prime failed: #{inspect(validation.reasons)}")
+        end
+
+        prime.records
+      else
+        []
+      end
 
     if opts.scenario == "workspace-dirty",
       do:
@@ -464,7 +540,6 @@ defmodule Blitz.Bench do
     if remote?, do: File.rm_rf!(Path.join(opts.fixture_dir, "apps/alpha/deps/fixture_remote"))
     File.rm_rf!(proof)
     File.mkdir_p!(proof)
-    all = for task <- ~w(compile test), project <- fixture.projects, do: [project, task]
 
     executed =
       case opts.scenario do
@@ -481,6 +556,26 @@ defmodule Blitz.Bench do
           []
       end
 
+    inputs = if qualified?, do: WorkProof.inputs(opts.fixture_dir, fixture.projects)
+
+    Map.merge(prime_fixture, %{
+      inputs: inputs,
+      prime_records: prime_records,
+      manifest: %{
+        projects: fixture.projects,
+        tasks: specs,
+        module_result: 42,
+        path_dependency: ["alpha", "bravo"],
+        remote_dependency: remote?,
+        estimates: opts.estimates,
+        fixture_schema: if(qualified?, do: 2, else: 1),
+        inputs: inputs
+      },
+      expected: expected_workspace(all, executed)
+    })
+  end
+
+  defp expected_workspace(all, executed) do
     tested =
       executed
       |> Enum.filter(&(List.last(&1) == "test"))
@@ -490,27 +585,11 @@ defmodule Blitz.Bench do
     skipped = all -- executed
 
     %{
-      kind: :workspace,
-      config: config,
-      specs: specs,
-      proof: proof,
-      remote?: remote?,
-      manifest: %{
-        projects: fixture.projects,
-        tasks: specs,
-        module_result: 42,
-        path_dependency: ["alpha", "bravo"],
-        remote_dependency: remote?,
-        estimates: opts.estimates,
-        fixture_schema: 1
-      },
-      expected: %{
-        executed: length(executed),
-        skipped: length(skipped),
-        execution_set: Enum.sort(executed),
-        skip_set: Enum.sort(skipped),
-        tested_projects: tested
-      }
+      executed: length(executed),
+      skipped: length(skipped),
+      execution_set: Enum.sort(executed),
+      skip_set: Enum.sort(skipped),
+      tested_projects: tested
     }
   end
 
@@ -554,18 +633,27 @@ defmodule Blitz.Bench do
       {:ok, groups} = sequential(stages)
       outcome(List.flatten(groups), 0)
     else
+      started = System.monotonic_time(:microsecond)
+
       summaries =
         run_impact(fixture.config, fixture.specs, opts, sink, opts.scenario == "workspace-force")
 
-      records = Enum.flat_map(summaries, &Map.get(&1, :executed_results, []))
-
-      %{
-        records: records,
-        selected: Enum.sum(Enum.map(summaries, & &1.selected)),
-        skipped: Enum.sum(Enum.map(summaries, & &1.skipped)),
-        failed: Enum.count(records, &failed?/1)
-      }
+      invocation_us = System.monotonic_time(:microsecond) - started
+      Map.put(workspace_outcome(summaries), :invocation_us, invocation_us)
     end
+  end
+
+  defp workspace_outcome(summaries) do
+    records = Enum.flat_map(summaries, &Map.get(&1, :executed_results, []))
+
+    %{
+      records: records,
+      summaries:
+        Enum.map(summaries, &Map.take(&1, [:selected, :skipped, :total, :fast_skipped?])),
+      selected: Enum.sum(Enum.map(summaries, & &1.selected)),
+      skipped: Enum.sum(Enum.map(summaries, & &1.skipped)),
+      failed: Enum.count(records, &failed?/1)
+    }
   end
 
   defp run_impact(config, specs, %{mode: "baseline"}, _sink, force) do
@@ -640,7 +728,9 @@ defmodule Blitz.Bench do
       failed: Enum.count(records, &failed?/1)
     }
 
-  defp validate_work(%{kind: :raw} = fixture, outcome) do
+  defp validate_work(fixture, outcome, opts, exact? \\ true)
+
+  defp validate_work(%{kind: :raw} = fixture, outcome, _opts, _exact?) do
     bad =
       Enum.flat_map(fixture.jobs, fn job ->
         with {:ok, bytes} <- File.read(job.marker),
@@ -660,7 +750,7 @@ defmodule Blitz.Bench do
     %{ok?: reasons == [] and outcome.failed == 0, reasons: reasons}
   end
 
-  defp validate_work(%{kind: :workspace} = fixture, outcome) do
+  defp validate_work(%{kind: :workspace} = fixture, outcome, opts, exact?) do
     executed =
       Enum.map(outcome.records, fn record ->
         [Map.get(record, :project_path, Map.get(record, :id)), to_string(Map.get(record, :task))]
@@ -702,7 +792,16 @@ defmodule Blitz.Bench do
         do: reasons,
         else: ["required dependency checkout is still missing" | reasons]
 
-    %{ok?: reasons == [] and outcome.failed == 0, reasons: reasons}
+    proof =
+      if fixture.qualified? do
+        WorkProof.validate(fixture, outcome, opts.mode != "baseline", exact?)
+      end
+
+    reasons = reasons ++ if(proof, do: proof.reasons, else: [])
+    %{ok?: reasons == [] and outcome.failed == 0, reasons: reasons, proof: proof}
+  rescue
+    error ->
+      %{ok?: false, reasons: [Exception.format(:error, error, __STACKTRACE__)], proof: nil}
   end
 
   defp valid_receipt?(%{"kind" => "cpu", "iterations" => iterations}, job, _manifest),
@@ -957,9 +1056,9 @@ defmodule Blitz.Bench do
     entries = :ets.tab2list(table)
 
     events =
-      for {key, name, fields} <- entries,
+      for {key, observed_us, name, fields} <- entries,
           is_integer(key),
-          do: %{sequence: key, name: name, fields: fields}
+          do: %{sequence: key, observed_us: observed_us, name: name, fields: fields}
 
     sink_us =
       case :ets.lookup(table, :sink_us) do
@@ -1002,6 +1101,15 @@ defmodule Blitz.Bench do
       :project_path,
       :task,
       :stage,
+      :command,
+      :args,
+      :cwd,
+      :status,
+      :env_hash,
+      :command_hash,
+      :task_state_hash,
+      :result_id,
+      :schema,
       :exit_code,
       :failure_kind,
       :failure_reason,

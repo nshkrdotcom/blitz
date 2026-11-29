@@ -54,25 +54,14 @@ defmodule Blitz.Bench.Compare do
         if (mode == "nominal" and baseline) && row.equivalent && baseline.equivalent do
           change = 100 * (row.median / baseline.median - 1)
 
-          gate =
+          verdict =
             if change > 10,
               do: "INVESTIGATE >10% wall regression",
               else: "within wall regression gate"
 
           IO.puts(
-            "#{scenario} (#{options["estimates"]}): nominal vs baseline #{Float.round(change, 2)}%; #{gate}."
+            "#{scenario} (#{options["estimates"]}): nominal vs baseline #{Float.round(change, 2)}%; #{verdict}."
           )
-
-          if gate == :paired do
-            deltas =
-              Enum.zip_with(row.records, baseline.records, fn current, old ->
-                current["elapsed_ms"] - old["elapsed_ms"]
-              end)
-
-            IO.puts(
-              "  Median paired delta: #{Float.round(median(Enum.sort(deltas)), 2)} ms; median absolute difference: #{Float.round(row.median - baseline.median, 2)} ms."
-            )
-          end
 
           [{scenario, options["estimates"], row, baseline, change}]
         else
@@ -101,22 +90,78 @@ defmodule Blitz.Bench.Compare do
       :point ->
         require_performance!(comparisons, false)
 
-      :paired ->
-        expected = ~w(workspace-force workspace-cold workspace-warm workspace-dirty)
-
-        actual =
-          Enum.map(comparisons, fn {scenario, estimates, row, baseline, _change} ->
-            if estimates == "defaults" and length(row.records) == 3 and
-                 length(baseline.records) == 3,
-               do: scenario
-          end)
-
-        if Enum.sort(actual) != Enum.sort(expected),
-          do: raise("incomplete default paired comparison")
+      gate when gate in [:paired, :paired_smoke] ->
+        require_pairs!(physical, comparisons, gate)
 
       :report ->
         :ok
     end
+  end
+
+  defp require_pairs!(physical, comparisons, gate) do
+    smoke? = gate == :paired_smoke
+
+    scenarios =
+      if smoke?,
+        do: ~w(workspace-cold workspace-warm),
+        else: ~w(workspace-force workspace-cold workspace-warm workspace-dirty)
+
+    pairs = if smoke?, do: [1], else: [1, 2, 3]
+    baseline_commit = "42394bd21764d507253a57b7815bc6df2a547053"
+
+    if length(physical) != 2 * length(scenarios) * length(pairs) or
+         Enum.sort(Enum.map(comparisons, &elem(&1, 0))) != Enum.sort(scenarios),
+       do: raise("incomplete or mixed default paired comparison")
+
+    candidate_commits =
+      physical
+      |> Enum.filter(&(&1["mode"] == "nominal"))
+      |> Enum.map(& &1["commit"])
+      |> Enum.uniq()
+
+    if length(candidate_commits) != 1 or hd(candidate_commits) in [nil, baseline_commit],
+      do: raise("candidate revision is not unique")
+
+    Enum.each(comparisons, fn {scenario, estimates, row, baseline, _change} ->
+      current = Enum.sort_by(row.records, & &1["pair"])
+      old = Enum.sort_by(baseline.records, & &1["pair"])
+
+      if estimates != "defaults" or Enum.map(current, & &1["pair"]) != pairs or
+           Enum.map(old, & &1["pair"]) != pairs,
+         do: raise("#{scenario}: missing or duplicate sample pair")
+
+      deltas =
+        Enum.zip_with(current, old, fn c, b ->
+          if not valid_pair?(c, b, baseline_commit, smoke?),
+            do: raise("#{scenario} pair #{c["pair"]}: revision, work or actual runtime mismatch")
+
+          c["elapsed_ms"] - b["elapsed_ms"]
+        end)
+
+      IO.puts(
+        "#{scenario}: paired deltas #{inspect(Enum.map(deltas, &Float.round(&1, 2)))} ms; " <>
+          "median paired delta #{Float.round(median(Enum.sort(deltas)), 2)} ms; " <>
+          "difference of medians #{Float.round(row.median - baseline.median, 2)} ms."
+      )
+    end)
+
+    if smoke?, do: IO.puts("Smoke only: not a qualified version comparison.")
+  end
+
+  defp valid_pair?(current, old, baseline_commit, smoke?) do
+    c = current["work_proof"] || %{}
+    b = old["work_proof"] || %{}
+
+    current["version"] == "0.6.0" and old["version"] == "0.5.0" and
+      old["commit"] == baseline_commit and old["checkout_dirty"] == false and
+      (smoke? or current["checkout_dirty"] == false) and
+      current["options"]["diagnostics"] == "off" and old["options"]["diagnostics"] == "off" and
+      current["fixture"]["fixture_schema"] == 2 and old["fixture"]["fixture_schema"] == 2 and
+      current["expected_work"] == old["expected_work"] and
+      c["actual_skip_set"] == current["expected_work"]["skip_set"] and
+      c["actual_skip_set"] == b["actual_skip_set"] and
+      is_list(c["receipts"]) and c["receipts"] == b["receipts"] and
+      get_in(c, ["exact_evidence", "status"]) == "passed"
   end
 
   defp require_performance!(comparisons, release?) do
@@ -207,11 +252,15 @@ args =
   case args do
     ["--release-gate" | paths] -> {:release, paths}
     ["--paired" | paths] -> {:paired, paths}
+    ["--paired-smoke" | paths] -> {:paired_smoke, paths}
     ["--point-gate" | paths] -> {:point, paths}
     paths -> {:report, paths}
   end
 
 if paths == [],
-  do: raise("usage: mix run bench/compare.exs -- [--release-gate|--point-gate] results.ndjson")
+  do:
+    raise(
+      "usage: mix run bench/compare.exs -- [--release-gate|--point-gate|--paired|--paired-smoke] results.ndjson"
+    )
 
 Blitz.Bench.Compare.run(paths, gate)
