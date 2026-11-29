@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Share current canonical root inventory, content and snapshot facts for an
   invocation, invalidate on mutation and require post-completion read starts
   for terminal verification. Retain full validation and closure identities.
+  Coordinate shared facts and retained requests with monitored invocation-local
+  keyed handoff, without distributed lock retry delays.
 - Remove the full-source configuration fallback and materialization projection
   path. Retain flat consumer-resolved path graphs and pre/post evaluation checks.
   Reuse validated index records and prune only after writes or explicit request.

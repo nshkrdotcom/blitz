@@ -1,0 +1,170 @@
+defmodule Blitz.LocalLockTest do
+  use ExUnit.Case, async: true
+
+  alias Blitz.LocalLock
+  alias Blitz.TestState.Observation
+
+  setup do
+    %{table: LocalLock.new_table(:local_lock_test)}
+  end
+
+  test "same-key callers advance in order while independent keys proceed", %{table: table} do
+    {first, first_ref} = worker(table, :shared, :first)
+    assert_receive {:entered, :first, ^first}, 5_000
+    {second, second_ref} = worker(table, :shared, :second)
+    await_queue(table, :shared, 2)
+    {third, third_ref} = worker(table, :shared, :third)
+    await_queue(table, :shared, 3)
+
+    {other, other_ref} = worker(table, :other, :other)
+    assert_receive {:entered, :other, ^other}, 5_000
+    refute_received {:entered, :second, _pid}
+    refute_received {:entered, :third, _pid}
+    release(other, other_ref)
+    release(first, first_ref)
+    assert_receive {:entered, :second, ^second}, 5_000
+    refute_received {:entered, :third, _pid}
+    release(second, second_ref)
+    assert_receive {:entered, :third, ^third}, 5_000
+    release(third, third_ref)
+    assert :sys.get_state(server(table)).queues == %{}
+    assert :sys.get_state(server(table)).tickets == %{}
+  end
+
+  test "dead holders and canceled waiters cannot strand a key", %{table: table} do
+    {holder, holder_ref} = worker(table, :shared, :holder)
+    assert_receive {:entered, :holder, ^holder}, 5_000
+    {canceled, canceled_ref} = worker(table, :shared, :canceled)
+    await_queue(table, :shared, 2)
+    {next, next_ref} = worker(table, :shared, :next)
+    await_queue(table, :shared, 3)
+
+    Process.exit(canceled, :kill)
+    assert_receive {:DOWN, ^canceled_ref, :process, ^canceled, :killed}, 5_000
+    await_queue(table, :shared, 2)
+    Process.exit(holder, :kill)
+    assert_receive {:DOWN, ^holder_ref, :process, ^holder, :killed}, 5_000
+    assert_receive {:entered, :next, ^next}, 5_000
+    refute_received {:entered, :canceled, _pid}
+    release(next, next_ref)
+    assert LocalLock.with_lock(table, :shared, fn -> :reused end) == :reused
+    assert :sys.get_state(server(table)).tickets == %{}
+  end
+
+  test "exceptions release tickets and recursive acquisition fails without waiting", %{
+    table: table
+  } do
+    assert_raise RuntimeError, "failed read", fn ->
+      LocalLock.with_lock(table, :shared, fn -> raise "failed read" end)
+    end
+
+    assert_raise ArgumentError, "recursive invocation-local lock", fn ->
+      LocalLock.with_lock(table, :shared, fn ->
+        LocalLock.with_lock(table, :shared, fn -> :unexpected end)
+      end)
+    end
+
+    assert LocalLock.with_lock(table, :shared, fn -> :reused end) == :reused
+    assert :sys.get_state(server(table)).tickets == %{}
+  end
+
+  test "explicit teardown and owner death stop the service" do
+    table = LocalLock.new_table(:explicit_close)
+    lock = server(table)
+    ref = Process.monitor(lock)
+    LocalLock.delete_table(table)
+    assert_receive {:DOWN, ^ref, :process, ^lock, :normal}, 5_000
+    assert :ets.info(table) == :undefined
+
+    parent = self()
+
+    {owner, owner_ref} =
+      spawn_monitor(fn ->
+        table = LocalLock.new_table(:owner_death)
+        send(parent, {:owned, table, server(table)})
+
+        receive do
+          :stop -> :ok
+        after
+          5_000 -> exit(:owner_gate_timeout)
+        end
+      end)
+
+    assert_receive {:owned, owned, service}, 5_000
+    service_ref = Process.monitor(service)
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^owner_ref, :process, ^owner, :killed}, 5_000
+    assert_receive {:DOWN, ^service_ref, :process, ^service, :normal}, 5_000
+    assert :ets.info(owned) == :undefined
+  end
+
+  test "a queued terminal read cannot reuse a pre-boundary observation", %{table: table} do
+    opts = [observation_cache: table]
+    parent = self()
+
+    first =
+      Task.async(fn ->
+        Observation.read(opts, :fact, fn ->
+          send(parent, :old_read_started)
+
+          receive do
+            :finish -> :old
+          after
+            5_000 -> exit(:read_gate_timeout)
+          end
+        end)
+      end)
+
+    assert_receive :old_read_started, 5_000
+    minimum = Observation.boundary(table)
+
+    second =
+      Task.async(fn ->
+        Observation.read(Keyword.put(opts, :observation_minimum, minimum), :fact, fn -> :new end)
+      end)
+
+    await_queue(table, {Observation, {:input_fact, :fact}}, 2)
+    send(first.pid, :finish)
+    assert Task.await(first, 5_000) == {:old, :read}
+    assert Task.await(second, 5_000) == {:new, :read}
+    assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
+  end
+
+  defp worker(table, key, label) do
+    parent = self()
+
+    spawn_monitor(fn ->
+      LocalLock.with_lock(table, key, fn ->
+        send(parent, {:entered, label, self()})
+
+        receive do
+          :release -> :ok
+        after
+          5_000 -> exit(:worker_gate_timeout)
+        end
+      end)
+    end)
+  end
+
+  defp release(pid, ref) do
+    send(pid, :release)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+  end
+
+  defp server(table), do: :ets.lookup_element(table, LocalLock, 2)
+
+  # Wait for the actual server queue, not a guessed contention interval.
+  defp await_queue(table, key, size) do
+    await_queue(server(table), key, size, System.monotonic_time(:millisecond) + 5_000)
+  end
+
+  defp await_queue(lock, key, size, deadline) do
+    entries = Map.get(:sys.get_state(lock).queues, key, [])
+
+    if length(entries) != size do
+      assert System.monotonic_time(:millisecond) < deadline, "lock queue did not reach #{size}"
+      Process.sleep(1)
+      await_queue(lock, key, size, deadline)
+    end
+  end
+end

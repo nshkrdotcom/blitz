@@ -1,7 +1,7 @@
 defmodule Blitz.MixWorkspace.InspectorSession do
   @moduledoc false
 
-  alias Blitz.{Command, ProcessExecution}
+  alias Blitz.{Command, LocalLock, ProcessExecution}
   alias Blitz.TestState.Probe
 
   @protocol "blitz-inspector-session-1"
@@ -22,31 +22,27 @@ defmodule Blitz.MixWorkspace.InspectorSession do
   def request(command, root, pair, request, script, opts, validate) do
     case opts[:session_owner] do
       nil ->
-        table = :ets.new(:blitz_inspector_session, [:set, :public])
-
-        try do
-          request_in(table, command, root, pair, request, script, opts, validate)
-        after
-          close(table)
-          :ets.delete(table)
-        end
+        standalone_request(command, root, pair, request, script, opts, validate)
 
       table ->
         request_in(table, command, root, pair, request, script, opts, validate)
     end
   end
 
-  defp request_in(table, command, root, pair, request, script, opts, validate) do
-    lock = {{__MODULE__, table}, self()}
+  defp standalone_request(command, root, pair, request, script, opts, validate) do
+    LocalLock.with_table(:blitz_inspector_session, fn table ->
+      try do
+        request_in(table, command, root, pair, request, script, opts, validate)
+      after
+        close(table)
+      end
+    end)
+  end
 
-    case :global.trans(
-           lock,
-           fn -> locked_request(table, command, root, pair, request, script, opts, validate) end,
-           [node()]
-         ) do
-      :aborted -> {:unknown, :inspection_session_lock}
-      result -> result
-    end
+  defp request_in(table, command, root, pair, request, script, opts, validate) do
+    LocalLock.with_lock(table, __MODULE__, fn ->
+      locked_request(table, command, root, pair, request, script, opts, validate)
+    end)
   end
 
   defp locked_request(table, command, root, pair, request, script, opts, validate) do

@@ -1,7 +1,7 @@
 defmodule Blitz.MixWorkspace.DependencyState do
   @moduledoc false
 
-  alias Blitz.{Command, MixWorkspace, Resources}
+  alias Blitz.{Command, LocalLock, MixWorkspace, Resources}
   alias Blitz.MixWorkspace.{InspectorSession, MixInspector}
   alias Blitz.TestState.{FileFingerprint, Hash, Observation}
 
@@ -295,10 +295,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         observe.()
 
       memo ->
-        case :global.trans({{__MODULE__, memo, key}, self()}, observe, [node()]) do
-          :aborted -> observe.()
-          result -> result
-        end
+        LocalLock.with_lock(memo, {__MODULE__, key}, observe)
     end
   end
 
@@ -1101,13 +1098,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp with_observation_cache(opts, fun) do
     case Keyword.get(opts, :observation_cache) do
       nil ->
-        table = :ets.new(:blitz_observation_cache, [:set, :public])
-
-        try do
+        LocalLock.with_table(:blitz_observation_cache, fn table ->
           fun.(Keyword.put(opts, :observation_cache, table))
-        after
-          :ets.delete(table)
-        end
+        end)
 
       _table ->
         fun.(opts)

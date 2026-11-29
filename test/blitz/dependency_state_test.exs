@@ -2,6 +2,7 @@ defmodule Blitz.DependencyStateTest do
   use ExUnit.Case, async: true
 
   import Blitz.TestSupport.DependencyFixture
+  alias Blitz.LocalLock
   alias Blitz.MixWorkspace.DependencyState
   alias Blitz.MixWorkspace.InspectorSession
   alias Blitz.MixWorkspace.MixInspector
@@ -49,7 +50,7 @@ defmodule Blitz.DependencyStateTest do
     order = [{"a", "test"}, {"b", "test"}, {"a", "dev"}, {"b", "dev"}]
 
     for order <- [order, Enum.reverse(order)] do
-      table = :ets.new(:session_test, [:set, :public])
+      table = LocalLock.new_table(:session_test)
       opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
 
       try do
@@ -80,7 +81,7 @@ defmodule Blitz.DependencyStateTest do
       after
         InspectorSession.close(table)
         refute InspectorSession.retained?(table)
-        :ets.delete(table)
+        LocalLock.delete_table(table)
       end
     end
   end
@@ -89,7 +90,7 @@ defmodule Blitz.DependencyStateTest do
   test "a timed-out retained request closes the session before another evaluation", %{root: root} do
     fixture(root, "a", [])
     fixture(root, "b", [], extra: ~s|build_path: (Process.sleep(2000); "_build"),|)
-    table = :ets.new(:session_timeout, [:set, :public])
+    table = LocalLock.new_table(:session_timeout)
     opts = [session_owner: table, counters: table]
 
     try do
@@ -111,7 +112,7 @@ defmodule Blitz.DependencyStateTest do
       assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
     after
       InspectorSession.close(table)
-      :ets.delete(table)
+      LocalLock.delete_table(table)
     end
   end
 
@@ -131,7 +132,7 @@ defmodule Blitz.DependencyStateTest do
       """ <> File.read!(mixfile)
     )
 
-    table = :ets.new(:session_application, [:set, :public])
+    table = LocalLock.new_table(:session_application)
     opts = [session_owner: table, counters: table]
 
     try do
@@ -149,7 +150,7 @@ defmodule Blitz.DependencyStateTest do
       assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
     after
       InspectorSession.close(table)
-      :ets.delete(table)
+      LocalLock.delete_table(table)
     end
   end
 
@@ -159,7 +160,7 @@ defmodule Blitz.DependencyStateTest do
     fixture(root, "b", [{:c, path: "../c"}])
     fixture(root, "c", [])
     workspace = workspace(root, ["a", "b", "c"])
-    memo = :ets.new(:two_hop_inspections, [:set, :public])
+    memo = LocalLock.new_table(:two_hop_inspections)
     options = [memo: memo, counters: memo]
     effective = command(root, "a")
     original = ProjectState.snapshot(workspace, effective, options)
@@ -189,14 +190,14 @@ defmodule Blitz.DependencyStateTest do
     effective = command(root, "a")
     inspector = ObservationFixture.inspector(root, %{"a" => []})
     {:ok, observation} = inspector.(effective, [])
-    memo = :ets.new(:inspection_record_memo, [:set, :public])
+    memo = LocalLock.new_table(:inspection_record_memo)
     store = Store.new(root)
     {slot, record} = persist_inspection(store, memo, effective, observation)
 
     opts = [memo: memo, inspection_store: store]
     assert {:ok, ^record} = MixInspector.known_observation(effective, opts)
 
-    disk_opts = Keyword.put(opts, :memo, :ets.new(:disk_inspection_memo, [:set, :public]))
+    disk_opts = Keyword.put(opts, :memo, LocalLock.new_table(:disk_inspection_memo))
     assert {:ok, ^record} = MixInspector.known_observation(effective, disk_opts)
 
     invalid = Map.put(record["observation"], "aliases", [123])
@@ -211,7 +212,7 @@ defmodule Blitz.DependencyStateTest do
       Store.put_inspection!(leased, slot, corrupt)
     end)
 
-    fresh_opts = Keyword.put(opts, :memo, :ets.new(:new_inspection_memo, [:set, :public]))
+    fresh_opts = Keyword.put(opts, :memo, LocalLock.new_table(:new_inspection_memo))
     assert :miss = MixInspector.known_observation(effective, fresh_opts)
     assert :miss = MixInspector.known_observation(effective, fresh_opts)
     assert {:ok, ^record} = MixInspector.known_observation(effective, opts)
@@ -226,7 +227,7 @@ defmodule Blitz.DependencyStateTest do
     Fixture.init_git!(root)
     workspace = workspace(root, ["a", "b"])
     command = command(root, "a")
-    memo = :ets.new(:inspection, [:set, :public])
+    memo = LocalLock.new_table(:inspection)
     counters = :ets.new(:counts, [:set, :public])
     opts = [memo: memo, counters: counters]
 
@@ -279,7 +280,7 @@ defmodule Blitz.DependencyStateTest do
     counters = :ets.new(:projection_counts, [:set, :public])
 
     opts = [
-      memo: :ets.new(:projection_memo, [:set, :public]),
+      memo: LocalLock.new_table(:projection_memo),
       counters: counters,
       extra_config_inputs: %{"a" => ["selection"]}
     ]
@@ -334,7 +335,7 @@ defmodule Blitz.DependencyStateTest do
     counters = :ets.new(:ignored_mutation_counts, [:set, :public])
 
     opts = [
-      memo: :ets.new(:ignored_mutation_memo, [:set, :public]),
+      memo: LocalLock.new_table(:ignored_mutation_memo),
       counters: counters,
       extra_config_inputs: %{"a" => ["selection"]}
     ]
@@ -366,7 +367,7 @@ defmodule Blitz.DependencyStateTest do
     counters = :ets.new(:formatter_selection_counts, [:set, :public])
 
     opts = [
-      memo: :ets.new(:formatter_selection_memo, [:set, :public]),
+      memo: LocalLock.new_table(:formatter_selection_memo),
       counters: counters,
       extra_config_inputs: %{"a" => []}
     ]
@@ -410,7 +411,7 @@ defmodule Blitz.DependencyStateTest do
     counters = :ets.new(:materialization_counts, [:set, :public])
 
     opts = [
-      memo: :ets.new(:materialization_memo, [:set, :public]),
+      memo: LocalLock.new_table(:materialization_memo),
       counters: counters,
       extra_config_inputs: %{"b" => ["lib/value.ex"]}
     ]
@@ -506,7 +507,7 @@ defmodule Blitz.DependencyStateTest do
     counters = :ets.new(:external_inspection_counts, [:set, :public])
 
     options = [
-      memo: :ets.new(:external_inspections, [:set, :public]),
+      memo: LocalLock.new_table(:external_inspections),
       counters: counters,
       extra_config_inputs: %{"a" => []}
     ]
@@ -675,6 +676,7 @@ defmodule Blitz.DependencyState2Test do
   use ExUnit.Case, async: true
 
   import Blitz.TestSupport.DependencyFixture
+  alias Blitz.LocalLock
   alias Blitz.MixWorkspace.Acquisition
   alias Blitz.MixWorkspace.DependencyState
   alias Blitz.MixWorkspace.InspectorSession
@@ -817,7 +819,7 @@ defmodule Blitz.DependencyState2Test do
     ]
 
     for order <- [requests, Enum.reverse(requests)] do
-      table = :ets.new(:hex_session, [:set, :public])
+      table = LocalLock.new_table(:hex_session)
       opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
 
       try do
@@ -833,7 +835,7 @@ defmodule Blitz.DependencyState2Test do
         assert InspectorSession.retained?(table)
       after
         InspectorSession.close(table)
-        :ets.delete(table)
+        LocalLock.delete_table(table)
       end
     end
   end
@@ -932,6 +934,7 @@ defmodule Blitz.DependencyState3Test do
   use ExUnit.Case, async: true
 
   import Blitz.TestSupport.DependencyFixture
+  alias Blitz.LocalLock
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.FileFingerprint
@@ -957,7 +960,7 @@ defmodule Blitz.DependencyState3Test do
     git!(path, ["config", "user.name", "Fixture"])
     git!(path, ["add", "."])
     git!(path, ["commit", "-m", "fixture"])
-    memo = :ets.new(:inspection_fixture, [:set, :public])
+    memo = LocalLock.new_table(:inspection_fixture)
     options = [memo: memo, counters: memo]
     workspace = workspace(root, ["a"])
     original = ProjectState.snapshot(workspace, command(root, "a"), options)
@@ -1058,7 +1061,7 @@ defmodule Blitz.DependencyState3Test do
     File.write!(Path.join(directory, ".gitignore"), Enum.map_join(files, "\n", &elem(&1, 0)))
     git!(directory, ["init"])
     git!(directory, ["add", "."])
-    memo = :ets.new(:ignored_configuration, [:set, :public])
+    memo = LocalLock.new_table(:ignored_configuration)
     workspace = workspace(root, ["a"])
 
     Enum.each(files, fn {path, contents, task} ->
@@ -1177,6 +1180,7 @@ defmodule Blitz.DependencyState4Test do
   use ExUnit.Case, async: true
 
   import Blitz.TestSupport.DependencyFixture
+  alias Blitz.LocalLock
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.Probe
@@ -1336,7 +1340,7 @@ defmodule Blitz.DependencyState4Test do
     workspace = workspace(root, ["a", "b", "c", "d"])
     effective = command(root, "a")
     counters = :ets.new(:consumer_context_counts, [:set, :public])
-    opts = [memo: :ets.new(:consumer_context_memo, [:set, :public]), counters: counters]
+    opts = [memo: LocalLock.new_table(:consumer_context_memo), counters: counters]
 
     original = ProjectState.snapshot(workspace, effective, opts)
     assert original.status == :ok, inspect(original.unknown_reasons)
@@ -1392,7 +1396,7 @@ defmodule Blitz.DependencyState4Test do
     File.write!(Path.join(directory, ".gitignore"), "lib/ignored*.ex\n")
     git!(directory, ["init"])
     git!(directory, ["add", "."])
-    memo = :ets.new(:formatter_patterns, [:set, :public])
+    memo = LocalLock.new_table(:formatter_patterns)
     workspace = workspace(root, ["a"])
     effective = %{command(root, "a") | args: ["format", "--check-formatted"]}
     original = ProjectState.snapshot(workspace, effective, memo: memo)
@@ -1439,7 +1443,7 @@ defmodule Blitz.DependencyState4Test do
     File.write!(Path.join(directory, ".gitignore"), "custom/\nchecks/\n")
     git!(directory, ["init"])
     git!(directory, ["add", "."])
-    memo = :ets.new(:credo_patterns, [:set, :public])
+    memo = LocalLock.new_table(:credo_patterns)
     workspace = workspace(root, ["a"])
     effective = %{command(root, "a") | args: ["credo", "--strict"]}
     original = ProjectState.snapshot(workspace, effective, memo: memo)

@@ -25,7 +25,7 @@ defmodule Blitz.MixWorkspace.Impact do
   read. Opaque callback keys are consumer contracts, not automatic proofs.
   """
 
-  alias Blitz.{MixWorkspace, Resources, Result, Runner}
+  alias Blitz.{LocalLock, MixWorkspace, Resources, Result, Runner}
 
   alias Blitz.MixWorkspace.{
     Acquisition,
@@ -137,8 +137,13 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp with_context(workspace, store, opts, internal_opts, fun, mode \\ :impact) do
+    LocalLock.with_table(:blitz_impact_context, fn memo ->
+      run_context(workspace, store, opts, internal_opts, fun, mode, memo)
+    end)
+  end
+
+  defp run_context(workspace, store, opts, internal_opts, fun, mode, memo) do
     started = System.monotonic_time(:millisecond)
-    memo = :ets.new(:blitz_impact_context, [:set, :public])
     provider = Keyword.get(internal_opts, :provider, Resources)
     ceilings = opts |> Keyword.get(:runner_opts, []) |> Keyword.get(:budget, [])
 
@@ -171,7 +176,6 @@ defmodule Blitz.MixWorkspace.Impact do
     after
       InspectorSession.close(memo)
       emit_metrics(context, started)
-      :ets.delete(memo)
     end
   end
 

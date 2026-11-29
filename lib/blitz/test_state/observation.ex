@@ -1,6 +1,8 @@
 defmodule Blitz.TestState.Observation do
   @moduledoc false
 
+  alias Blitz.LocalLock
+
   # The table is owned by the invocation (or by a standalone observation).
   # A completion boundary is advanced before post-command verification. A
   # read that started before that boundary cannot certify the terminal result.
@@ -33,14 +35,7 @@ defmodule Blitz.TestState.Observation do
   end
 
   defp immutable_read(table, key, fun) do
-    case :global.trans(
-           {{__MODULE__, table, key}, self()},
-           fn -> immutable_fact(table, key, fun) end,
-           [node()]
-         ) do
-      :aborted -> fun.()
-      value -> value
-    end
+    LocalLock.with_lock(table, {__MODULE__, key}, fn -> immutable_fact(table, key, fun) end)
   end
 
   defp immutable_fact(table, key, fun) do
@@ -59,14 +54,9 @@ defmodule Blitz.TestState.Observation do
     key = {:input_fact, identity}
     minimum = opts[:observation_minimum] || 0
 
-    case :global.trans(
-           {{__MODULE__, table, key}, self()},
-           fn -> input_fact(table, key, minimum, opts, fun) end,
-           [node()]
-         ) do
-      :aborted -> {fun.(opts), :read}
-      result -> result
-    end
+    LocalLock.with_lock(table, {__MODULE__, key}, fn ->
+      input_fact(table, key, minimum, opts, fun)
+    end)
   end
 
   defp input_fact(table, key, minimum, opts, fun) do

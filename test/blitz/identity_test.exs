@@ -3,6 +3,7 @@ defmodule Blitz.IdentityTest do
 
   import Blitz.TestSupport.Fixture, only: [git!: 2]
 
+  alias Blitz.LocalLock
   alias Blitz.TestState.{FileFingerprint, Git, Hash, Observation, Probe}
   alias Blitz.TestSupport.Fixture
 
@@ -73,7 +74,7 @@ defmodule Blitz.IdentityTest do
     File.mkdir_p!(Path.join(root, "lib"))
     source = Path.join(root, "lib/value.ex")
     File.write!(source, "one")
-    cache = :ets.new(:observation, [:set, :public])
+    cache = LocalLock.new_table(:observation)
     counters = :ets.new(:counts, [:set, :public])
     opts = [observation_cache: cache, counters: counters]
 
@@ -104,7 +105,7 @@ defmodule Blitz.IdentityTest do
     File.mkdir_p!(Path.join(root, "lib"))
     source = Path.join(root, "lib/value.ex")
     File.write!(source, "one")
-    cache = :ets.new(:shared_observation, [:set, :public])
+    cache = LocalLock.new_table(:shared_observation)
     counters = :ets.new(:counts, [:set, :public])
     opts = [observation_cache: cache, counters: counters]
     initial = FileFingerprint.project(root, ".", opts)
@@ -310,7 +311,7 @@ defmodule Blitz.IdentityTest do
     name = "H 100644 #{commit} 0\twith\nnewline.ex"
     File.write!(Path.join(root, name), "untracked")
 
-    cache = :ets.new(:inventory, [:set, :public])
+    cache = LocalLock.new_table(:inventory)
     counters = :ets.new(:counts, [:set, :public])
     opts = [observation_cache: cache, counters: counters]
 

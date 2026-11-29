@@ -31,6 +31,8 @@
   eagerly construct an advisory plan. Configuration observations are advisory and require conventional plus declared
   input guards; no cached observation authorizes a skip. Share current facts
   by generation and enforce a new read-start boundary after actual execution.
+  Serialize shared facts and inspector requests with invocation-owned monitored
+  keyed handoff; never use distributed locks or polling for local contention.
   Yield only real missing acquisitions and reprepare after verification.
   Do not block the coordinator with snapshots, probes or store IO. Release command
   reservations on OS completion, retain inspector reservations until cleanup, finalize evidence before releasing successors,
