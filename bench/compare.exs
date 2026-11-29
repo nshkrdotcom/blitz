@@ -63,6 +63,17 @@ defmodule Blitz.Bench.Compare do
             "#{scenario} (#{options["estimates"]}): nominal vs baseline #{Float.round(change, 2)}%; #{gate}."
           )
 
+          if gate == :paired do
+            deltas =
+              Enum.zip_with(row.records, baseline.records, fn current, old ->
+                current["elapsed_ms"] - old["elapsed_ms"]
+              end)
+
+            IO.puts(
+              "  Median paired delta: #{Float.round(median(Enum.sort(deltas)), 2)} ms; median absolute difference: #{Float.round(row.median - baseline.median, 2)} ms."
+            )
+          end
+
           [{scenario, options["estimates"], row, baseline, change}]
         else
           []
@@ -84,9 +95,27 @@ defmodule Blitz.Bench.Compare do
         )
 
     case gate do
-      :release -> require_performance!(comparisons, true)
-      :point -> require_performance!(comparisons, false)
-      :report -> :ok
+      :release ->
+        require_performance!(comparisons, true)
+
+      :point ->
+        require_performance!(comparisons, false)
+
+      :paired ->
+        expected = ~w(workspace-force workspace-cold workspace-warm workspace-dirty)
+
+        actual =
+          Enum.map(comparisons, fn {scenario, estimates, row, baseline, _change} ->
+            if estimates == "defaults" and length(row.records) == 3 and
+                 length(baseline.records) == 3,
+               do: scenario
+          end)
+
+        if Enum.sort(actual) != Enum.sort(expected),
+          do: raise("incomplete default paired comparison")
+
+      :report ->
+        :ok
     end
   end
 
@@ -177,6 +206,7 @@ args =
 {gate, paths} =
   case args do
     ["--release-gate" | paths] -> {:release, paths}
+    ["--paired" | paths] -> {:paired, paths}
     ["--point-gate" | paths] -> {:point, paths}
     paths -> {:report, paths}
   end

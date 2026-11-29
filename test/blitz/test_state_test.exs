@@ -81,7 +81,7 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
-  test "a materialized preflight never authorizes reuse after a task readiness edit" do
+  test "materialized prerequisites do not create an extra mapper call" do
     workspace(fn root, config ->
       config = put_task(config, :compile, args: ["compile"], preflight?: true)
       counter = :ets.new(:preflight_boundary_callback, [:set, :public])
@@ -90,7 +90,7 @@ defmodule Blitz.TestStateTest do
       mapper = fn command ->
         calls = :ets.update_counter(counter, :calls, 1)
 
-        if :ets.lookup_element(counter, :armed, 2) and calls == 2 do
+        if :ets.lookup_element(counter, :armed, 2) and calls == 1 do
           File.write!(Path.join(root, "lib/sample.ex"), "# changed after preflight\n", [:append])
         end
 
@@ -107,7 +107,7 @@ defmodule Blitz.TestStateTest do
       assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
       :ets.insert(counter, [{:calls, 0}, {:armed, true}])
       assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], opts)
-      assert :ets.lookup_element(counter, :calls, 2) == 2
+      assert :ets.lookup_element(counter, :calls, 2) == 1
     end)
   end
 
@@ -563,12 +563,12 @@ defmodule Blitz.TestState3Test do
         Impact.plan(config, :test, [], impact_policy: [deps_get_lockfile_self_invalidation: true])
       end
 
-      assert_raise ArgumentError, ~r/unknown inspection_inputs projects/, fn ->
-        Impact.run!(config, :test, [], impact_policy: [inspection_inputs: %{"missing" => []}])
+      assert_raise ArgumentError, ~r/unknown extra_config_inputs projects/, fn ->
+        Impact.run!(config, :test, [], impact_policy: [extra_config_inputs: %{"missing" => []}])
       end
 
-      assert_raise ArgumentError, ~r/inspection_inputs must map/, fn ->
-        Impact.run!(config, :test, [], impact_policy: [inspection_inputs: %{"." => :all}])
+      assert_raise ArgumentError, ~r/extra_config_inputs must map/, fn ->
+        Impact.run!(config, :test, [], impact_policy: [extra_config_inputs: %{"." => :all}])
       end
 
       refute File.exists?(Store.new(root).root)
@@ -728,7 +728,7 @@ defmodule Blitz.TestState4Test do
         _name, _fields -> :ok
       end
 
-      opts = [impact_policy: [inspection_inputs: %{"." => []}], runner_opts: @quiet]
+      opts = [runner_opts: @quiet]
       run = fn -> Impact.run_many_internal!(config, [:test], opts, event_sink: sink) end
       assert [%{selected: 1}] = run.()
       assert_received {:observed, %{inspector_subprocesses: cold}}

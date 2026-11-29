@@ -2,7 +2,8 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   @moduledoc false
 
   alias Blitz.{Command, MixWorkspace, ProcessExecution}
-  alias Blitz.TestState.Hash
+  alias Blitz.MixWorkspace.InspectorSession
+  alias Blitz.TestState.{Hash, Observation}
 
   @builtins %{
     "deps.get" => :deps_get,
@@ -88,22 +89,23 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
       Keyword.validate!(policy,
         workspace_invalidators: [],
         aggregate_docs_projects: [],
-        inspection_inputs: nil
+        extra_config_inputs: %{}
       )
 
     Enum.each(policy, &validate_policy_input!/1)
     policy
   end
 
-  defp validate_policy_input!({:inspection_inputs, nil}), do: :ok
-
-  defp validate_policy_input!({:inspection_inputs, projects})
+  defp validate_policy_input!({:extra_config_inputs, projects})
        when is_map(projects) and not is_struct(projects) do
     Enum.each(projects, fn {id, paths} ->
       unless is_binary(id) and id != "" and path_list?(paths),
-        do: raise(ArgumentError, "inspection_inputs must map project paths to lists of paths")
+        do: raise(ArgumentError, "extra_config_inputs must map project paths to lists of paths")
     end)
   end
+
+  defp validate_policy_input!({:extra_config_inputs, _value}),
+    do: raise(ArgumentError, "extra_config_inputs must map project paths to lists of paths")
 
   defp validate_policy_input!({key, paths}) do
     unless path_list?(paths),
@@ -115,14 +117,17 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   defp validate_inspection_projects!(workspace, opts) do
     policy = policy!(Keyword.get(opts, :impact_policy, []))
 
-    if is_map(policy[:inspection_inputs]) do
-      unknown = Map.keys(policy[:inspection_inputs]) -- MixWorkspace.project_paths(workspace)
+    if is_map(policy[:extra_config_inputs]) do
+      unknown =
+        Enum.reject(Map.keys(policy[:extra_config_inputs]), fn id ->
+          id in MixWorkspace.project_paths(workspace) or Path.type(id) == :absolute
+        end)
 
       if unknown != [],
         do:
           raise(
             ArgumentError,
-            "unknown inspection_inputs projects: #{inspect(Enum.sort(unknown))}"
+            "unknown extra_config_inputs projects: #{inspect(Enum.sort(unknown))}"
           )
     end
   end
@@ -376,10 +381,21 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     }
   end
 
-  def command_identity(command, state) do
-    executable = ProcessExecution.resolve_executable(command.command, command)
-    env_hash = Hash.hash("effective-env", Enum.sort(command.env))
-    executable_hash = executable && executable_digest(executable)
+  def command_identity(command, state, opts \\ []) do
+    env = InspectorSession.effective_env(command, opts)
+
+    executable =
+      Observation.immutable(opts, {:executable, command.command, command.cd, env["PATH"]}, fn ->
+        ProcessExecution.resolve_executable(command.command, command)
+      end)
+
+    env_hash = Hash.hash("effective-env", env)
+
+    executable_hash =
+      executable &&
+        Observation.immutable(opts, {:executable_digest, executable}, fn ->
+          executable_digest(executable)
+        end)
 
     identity =
       if executable_hash do

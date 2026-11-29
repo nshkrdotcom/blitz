@@ -10,20 +10,19 @@ defmodule Blitz.MixWorkspace do
   nonempty semantic key before impact evidence can be reused.
 
   `run!/4` forwards the same options as `Blitz.run/2`, defaults `fail_fast?` to
-  true, and returns `:ok`. `plan/3` creates normal stage plans, with a standard
-  acquisition preflight only for positively missing applicable dependencies.
-  Ordinary preflight observations require known memory headroom for their
-  reservation. With less headroom, the requested task runs without preflight.
-  `Blitz.MixWorkspace.Impact` adds exact validation evidence and resolves its
-  conditional preflight slots again at execution readiness.
+  true, and returns `:ok`. `plan/3` is advisory and uses existing guarded
+  observations only. Ordinary execution and `Blitz.MixWorkspace.Impact` share
+  the same ready-boundary acquisition transition. Inspection requires known
+  memory headroom; without it the requested task runs with unknown inputs.
+  Impact additionally publishes exact validation evidence.
 
   Default isolation sets project-local dependency/build paths, inherits the
   standard Hex home, and clears `HEX_API_KEY`. Consumers remain responsible for
   any shared databases, ports or mutable external artifacts.
   """
 
-  alias Blitz.{Command, Resources}
-  alias Blitz.MixWorkspace.Acquisition
+  alias Blitz.Command
+  alias Blitz.MixWorkspace.Impact
   alias Blitz.TestState.FileFingerprint
 
   @default_isolation %{
@@ -85,16 +84,10 @@ defmodule Blitz.MixWorkspace do
   @doc "Build stages for one workspace task and any missing dependency preflight."
   @spec plan(workspace_config(), task_name(), [String.t()]) :: [stage()]
   def plan(config, task, args \\ []) do
-    plan_with_budget(config, task, args, [])
-  end
-
-  defp plan_with_budget(config, task, args, ceilings) do
-    workspace = load!(config)
-    task_config = task!(workspace, task)
-    commands = Enum.map(paths(workspace), &build_command(workspace, &1, task, task_config, args))
-    fetches = if task_config.preflight?, do: preflight(workspace, commands, ceilings), else: []
-
-    [%{task: :deps_get, commands: fetches}, %{task: task, commands: commands}]
+    config
+    |> Impact.plan(task, args)
+    |> Map.fetch!(:stages)
+    |> Enum.map(&Map.take(&1, [:task, :commands]))
     |> Enum.reject(&(&1.commands == []))
   end
 
@@ -107,10 +100,7 @@ defmodule Blitz.MixWorkspace do
   @doc "Run a configured task with the same options as `Blitz.run/2`."
   @spec run!(workspace_config(), task_name(), [String.t()], [Blitz.option()]) :: :ok
   def run!(config, task, args, runner_opts) do
-    Blitz.Runner.validate_options!(runner_opts)
-    stages = plan_with_budget(config, task, args, Keyword.get(runner_opts, :budget, []))
-    Blitz.run!(stages, Keyword.put_new(runner_opts, :fail_fast?, true))
-    :ok
+    Impact.run_workspace!(config, task, args, runner_opts)
   end
 
   @doc false
@@ -369,37 +359,6 @@ defmodule Blitz.MixWorkspace do
       Enum.map(env, fn {key, value} ->
         {to_string(key), if(is_nil(value), do: nil, else: to_string(value))}
       end)
-
-  defp preflight(workspace, commands, ceilings) do
-    capacity = Resources.detect(ceilings)
-    memory = Resources.initial_available_mib(capacity)
-
-    if is_integer(memory) and memory >= 384 do
-      cpu_slots = max(1, div(capacity.cpu_millicpus, 1000))
-      observe_preflight(workspace, commands, min(cpu_slots, div(memory, 384)))
-    else
-      []
-    end
-  end
-
-  defp observe_preflight(workspace, commands, concurrency) do
-    commands
-    |> Task.async_stream(
-      fn command -> {command, Acquisition.needed?(workspace, command)} end,
-      max_concurrency: concurrency,
-      timeout: :infinity
-    )
-    |> Enum.flat_map(fn
-      {:ok, {command, {{:missing, _reasons}, state}}} ->
-        [Acquisition.build!(workspace, command, state)]
-
-      {:ok, {_command, {_known_or_unknown, _state}}} ->
-        []
-
-      {:exit, reason} ->
-        exit(reason)
-    end)
-  end
 
   defp build_command(workspace, project, task, config, args) do
     {command, _explicit} = command_details(workspace, project, task, config, args)

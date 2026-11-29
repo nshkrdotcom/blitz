@@ -21,40 +21,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add bounded output chunk/byte/line and processing/IO measurements, planning
   and storage counters, and explicit unavailable-metric reasons in benchmarks.
 
-- Allow project-scoped inspection-input declarations so known conventional
-  workspace projects can reuse configuration without narrowing the guards of
-  undeclared transitive or external path projects.
+- Add `extra_config_inputs` as additive declarations per workspace project or
+  canonical external path root, including ignored configuration files.
 
 ### Changed
 
-- Reobserve file contents and workspace invalidators after fresh Mix evaluation;
-  reject removed inputs and do not trust a previous stat signature across evaluation.
-- Reuse canonical file-entry encoding across validation categories and validate
-  normalized advisory inspection records when admitting them to the invocation
-  memo. Retain exact v2 category identities and fresh input guards.
-- Observe declared configuration inputs directly without a Git validation
-  inventory for cached materialization; bind resolved configuration selections
-  and verify declared ignored inputs across fresh inspection. Additional
-  configuration reads outside those selections must be explicitly declared.
-- Construct validation closure identities directly from the flat resolved path
-  graph, retaining the existing evidence hashes; reuse validated index records
-  during lease-owned inventory scans instead of rereading them.
-- Report cumulative bounded inspector process time separately from the number
-  of launches and total preparation time.
-- Avoid unused validation category hashes during default materialization
-  checks; guarded declared-input hits need only configuration files, while
-  cache misses retain complete pre-inspection observations.
-- Resolve the dependency graph in the already evaluated consumer project,
-  applying the validated lockfile override without re-entering project/0.
-
-- Construct path dependency identity from the consumer's resolved Mix graph,
-  avoiding separate child VM launches for its transitive path projects. Guard
-  configured path inputs and keep readiness/verification observations separate.
-  Existing v2 closure keys are invalidated by the corrected dependency context.
-- Share the complete current path-dependency observation between the inspection
-  guard and validation identity within one worker, avoiding duplicate file
-  enumeration and all-files hashing. Preserve independent readiness and
-  verification boundaries and full fingerprints under narrower guard policies.
+- Retain a lazy paired isolated inspector across compatible request-local Mix
+  evaluations with bounded correlated frames, runtime checks, guardian cleanup
+  and admission-accounted idle reservations. Use conventional configuration
+  guards by default, independent of task argv, with effective env identity.
+- Schedule only real requested occurrences; yield required acquisition at
+  readiness, verify it and reprepare the dependent. Ordinary workspace runs use
+  the same mechanism. Advisory planning does not launch an inspector.
+- Share current canonical root inventory, content and snapshot facts for an
+  invocation, invalidate on mutation and require post-completion read starts
+  for terminal verification. Retain full validation and closure identities.
+- Remove the full-source configuration fallback and materialization projection
+  path. Retain flat consumer-resolved path graphs and pre/post evaluation checks.
+  Reuse validated index records and prune only after writes or explicit request.
 - **Breaking:** use one validated v2 exact-state index, structural JSON,
   pending/failure revocation and exclusive local store writes. Old v1 state
   is not reused or modified; explicit store roots use a v2 subdirectory.
@@ -77,21 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stream/share file hashes, prune irrelevant trees, bound planning work,
   avoid redundant inspection/index scans and retain crash-safe output tails
   with less per-line term copying.
-- Share one tagged Git inventory per root within a dependency observation,
-  refreshing it after project-code evaluation and at independent readiness or
-  verification boundaries. Bound raw protocol capture in memory under the
-  existing process guardian rather than writing intermediate logs.
-- Separate standard live prerequisite materialization from transitive validation
-  identity. Avoid a second refinement and dependency guard when a guarded
-  inspection hit already uses the resolved input surface; retain independent
-  task readiness and post-execution observations.
-- Check the project scope in the tagged Git inventory query itself, eliminating
-  a separate discovery subprocess. Share regular-file reads within dependency
-  observations and compute only the complete digest for dependency guards.
-- Load the precompiled isolated inspector on matching runtimes instead of
-  recompiling its implementation for every child VM. Distinct runtimes compile
-  the same source in the child; inspection identity includes the implementation
-  and build runtime.
+- Check the project scope in one tagged Git inventory query. Reuse canonical
+  file-entry encoding across validation categories and load the compiled
+  inspector on compatible runtimes, compiling the same source otherwise.
 - Preserve exact executable and argv; use explicit color flags instead of
   implicit Mix-to-Elixir invocation rewriting.
 
@@ -169,7 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   computing a provisional full plan. Concurrent resource-accounted observation
   workers and guarded local configuration reuse avoid repeated child inspection;
   current task fingerprints and pending/pass publication remain authoritative.
-- Add opt-in `inspection_inputs` for conventional configuration dependencies,
+- Add opt-in `extra_config_inputs` for conventional configuration dependencies,
   `read_only?: true` to separate mutation scope from reuse, and `required_outputs`
   to bind validation reuse to declared generated regular files. No artifact
   restoration or implicit output inference is introduced.

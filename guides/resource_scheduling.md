@@ -140,7 +140,10 @@ Fail-fast stops after its first deterministic failure.
 
 A completed child releases its reservation before impact verification. Each
 monitored preparation/verification worker reserves 1 CPU (clamped) and 384 MiB
-through the same policy. Independent observations can overlap; known writers
+through the same policy. A retained isolated inspector keeps the 384 MiB
+reservation while idle, transfers it to the next admitted observation and can
+be recycled under pressure. Cleanup must complete before releasing that
+reservation. Independent observations can overlap; known writers
 and their affected readers remain ordered. Store publication remains serialized. If no active work and this probe cannot fit,
 impact may use a valid current memo or execute without reusable evidence;
 inspection does not create a deadlock. Heartbeats do not trigger memory probes.

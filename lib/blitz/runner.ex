@@ -101,7 +101,10 @@ defmodule Blitz.Runner do
 
     grouped =
       Enum.map(Enum.with_index(stages), fn {_stage, stage_index} ->
-        for item <- items, item.stage == stage_index, result = results[item.index], do: result
+        for item <- items,
+            item.stage == stage_index,
+            result <- Map.get(results, item.index, []),
+            do: result
       end)
 
     flat = List.flatten(grouped)
@@ -275,6 +278,7 @@ defmodule Blitz.Runner do
       prepared: %{},
       finalizing: [],
       results: %{},
+      prerequisites: %{},
       outcomes: %{},
       output_metric_items: MapSet.new(),
       output_metric_data: %{},
@@ -361,15 +365,28 @@ defmodule Blitz.Runner do
           :run_finished,
           Map.merge(state.stats, %{
             elapsed_ms: now(state) - started,
-            actual_count: map_size(state.results),
+            actual_count:
+              Enum.sum(Enum.map(state.results, fn {_index, results} -> length(results) end)),
             skipped: state.stats.skipped,
             memory_wait_ms: MemoryWait.charge(state.memory_wait, now(state)).used
           })
         )
 
-      {state.results, state.outcomes}
+      outcomes =
+        Map.new(state.outcomes, fn {index, outcome} ->
+          case Map.get(state.prerequisites, index, []) do
+            [] -> {index, outcome}
+            prerequisites -> {index, Map.put(outcome, :prerequisites, prerequisites)}
+          end
+        end)
+
+      {state.results, outcomes}
     after
       cancel_workers()
+
+      if adapter && function_exported?(adapter, :close_inspector, 1),
+        do: adapter.close_inspector(context)
+
       await_guards()
       Process.demonitor(monitor, [:flush])
       :ets.delete(store)
@@ -491,7 +508,14 @@ defmodule Blitz.Runner do
   # observation. Publication and revocation happen only at actual admission.
   defp writer_can_start?(item, state) do
     not split_preparation?(state) or not writer?(state.scopes[item.index]) or
-      not Enum.any?(state.running, fn {_ref, job} -> job.kind == :prepare end)
+      (not Enum.any?(state.running, fn {_ref, job} ->
+         job.kind == :prepare or
+           (job.kind in [:command, :finish] and
+              conflicting?(state.scopes[item.index], state.scopes[job.item.index]))
+       end) and
+         not Enum.any?(state.finalizing, fn entry ->
+           conflicting?(state.scopes[item.index], state.scopes[entry.item.index])
+         end))
   end
 
   defp earlier_scopes_known?(item, state) do
@@ -671,7 +695,10 @@ defmodule Blitz.Runner do
 
   defp apply_memory_sample(state, sample, elapsed, probed?, pressure?, time) do
     {state, sample} = rediscover_scope(state, sample)
-    memory = Admission.observe(state.memory, sample, state.reserved, map_size(state.running))
+
+    memory =
+      Admission.observe(state.memory, sample, total_reserved(state), active_reservations(state))
+
     old = state.memory
 
     state = %{
@@ -766,16 +793,57 @@ defmodule Blitz.Runner do
       %{state | prepared: Map.delete(state.prepared, item.index)}
     else
       case Admission.feasibility(demand, state.budget, state.memory) do
-        {:error, reason, message} -> admission_failure(state, item, prepared, reason, message)
-        :ok when cpu_ok? and memory_ok? -> launch_command(state, item, prepared, cpu, :nominal)
-        :ok -> wait_for_admission(state, item, prepared, cpu_ok?)
+        {:error, reason, message} ->
+          admission_failure(state, item, prepared, reason, message)
+
+        :ok when cpu_ok? and memory_ok? ->
+          launch_command(state, item, prepared, cpu, :nominal)
+
+        :ok when cpu_ok? and not memory_ok? ->
+          state |> recycle_idle_inspector() |> wait_for_admission(item, prepared, cpu_ok?)
+
+        :ok ->
+          wait_for_admission(state, item, prepared, cpu_ok?)
       end
     end
   end
 
   defp fits_memory?(state, demand),
     do:
-      Admission.fits?(demand, state.memory, state.budget, state.reserved, map_size(state.running))
+      Admission.fits?(
+        demand,
+        state.memory,
+        state.budget,
+        total_reserved(state),
+        active_reservations(state)
+      )
+
+  # A retained inspector uses the same probe reservation while idle. Transfer
+  # that commitment to the next preparation/finalization rather than charging
+  # it twice; an idle service never prevents an actual command from progressing.
+  defp retained_memory(state) do
+    if (state.adapter && function_exported?(state.adapter, :inspector_retained?, 1)) and
+         state.adapter.inspector_retained?(state.context) and
+         not Enum.any?(state.running, fn {_ref, job} ->
+           job.kind in [:prepare, :finish] and job.memory > 0
+         end),
+       do: @probe_memory,
+       else: 0
+  end
+
+  defp total_reserved(state), do: state.reserved + retained_memory(state)
+
+  defp active_reservations(state),
+    do: map_size(state.running) + if(retained_memory(state) > 0, do: 1, else: 0)
+
+  defp recycle_idle_inspector(state) do
+    if retained_memory(state) > 0 do
+      state.adapter.close_inspector(state.context)
+      %{state | sample_cache: nil, sample_ready?: false}
+    else
+      state
+    end
+  end
 
   defp wait_for_admission(state, item, prepared, true) do
     state = %{block(state, item, memory_reason(state)) | memory_blocked?: true}
@@ -869,7 +937,9 @@ defmodule Blitz.Runner do
     cpu_ok? = cpu <= Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
     known? = live_headroom?(state)
 
-    memory_ok? = known? and fits_memory?(state, @probe_memory)
+    demand = @probe_memory - retained_memory(state)
+    memory_ok? = known? and fits_memory?(state, demand)
+    state = if not memory_ok?, do: recycle_idle_inspector(state), else: state
 
     fallback? = map_size(state.running) == 0 and not memory_ok?
 
@@ -893,6 +963,7 @@ defmodule Blitz.Runner do
   end
 
   defp launch_internal(state, kind, entry, cpu, memory, inspection?) do
+    transferred = if memory > 0, do: retained_memory(state), else: 0
     context = Map.put(state.context, :inspection_available?, inspection?)
     adapter = state.adapter
 
@@ -910,6 +981,7 @@ defmodule Blitz.Runner do
       entry: entry,
       cpu: cpu,
       memory: memory,
+      transferred_memory: transferred,
       started: now(state),
       pid: task.pid
     }
@@ -939,7 +1011,7 @@ defmodule Blitz.Runner do
       inspection_available?: inspection?,
       memory_mode: memory_mode(state),
       weight: state.weight,
-      reserved: state.reserved
+      reserved: total_reserved(state)
     })
   end
 
@@ -989,18 +1061,20 @@ defmodule Blitz.Runner do
       memory_mib: job.memory,
       queue_wait_ms: queue_wait,
       weight: state.weight,
-      reserved: state.reserved,
+      reserved: total_reserved(state),
       memory_mode: memory_mode(state)
     })
   end
 
   defp reserve(state, ref, job) do
+    transferred = Map.get(job, :transferred_memory, 0)
+
     state = %{
       state
       | running: Map.put(state.running, ref, job),
         weight: state.weight + job.cpu,
         reserved: state.reserved + job.memory,
-        memory: Admission.debit(state.memory, job.memory),
+        memory: Admission.debit(state.memory, job.memory - transferred),
         elastic: ElasticCPU.launched(state.elastic, now(state)),
         memory_wait: MemoryWait.recovered(state.memory_wait, now(state))
     }
@@ -1008,7 +1082,7 @@ defmodule Blitz.Runner do
     stats = %{
       state.stats
       | max_weight: max(state.stats.max_weight, state.weight),
-        max_reserved: max(state.stats.max_reserved, state.reserved)
+        max_reserved: max(state.stats.max_reserved, total_reserved(state))
     }
 
     %{state | stats: stats}
@@ -1187,11 +1261,46 @@ defmodule Blitz.Runner do
 
   defp finalize(state, item, result, metadata) do
     failed? = Result.failed?(result)
+    results = Map.update(state.results, item.index, [result], &(&1 ++ [result]))
+    state = %{state | results: results}
+
+    if not failed? and is_map(metadata) and Map.get(metadata, :prerequisite?, false) do
+      reprepare_after_prerequisite(state, item, result, metadata)
+    else
+      terminal(state, item, result, metadata, failed?)
+    end
+  end
+
+  defp reprepare_after_prerequisite(state, item, result, metadata) do
+    outcome = %{status: :executed, result: result, metadata: metadata}
+    state = invalidate_after_writer(state, item)
+    original = Map.put(state.items[item.index], :prerequisite_done?, true)
+
+    state = %{
+      state
+      | prerequisites: Map.update(state.prerequisites, item.index, [outcome], &(&1 ++ [outcome])),
+        items: Map.put(state.items, item.index, original),
+        pending:
+          Enum.sort_by([original | state.pending], &{-&1.command.resources.priority, &1.index}),
+        current_scopes: MapSet.delete(state.current_scopes, item.index),
+        scopes: Map.put(state.scopes, item.index, state.initial_scopes[item.index])
+    }
+
+    refresh_conflicts(state, item.index)
+  end
+
+  defp terminal(state, item, result, metadata, failed?) do
+    state =
+      if is_map(metadata) and Map.get(metadata, :observation_changed?, false) do
+        scope = state.scopes[item.index]
+        %{state | scopes: Map.put(state.scopes, item.index, %{scope | writes: :all})}
+      else
+        state
+      end
 
     %{
       state
-      | results: Map.put(state.results, item.index, result),
-        outcomes:
+      | outcomes:
           Map.put(state.outcomes, item.index, %{
             status: :executed,
             result: result,
@@ -1232,7 +1341,10 @@ defmodule Blitz.Runner do
   defp failed_reply?(:resource_sample, _reply), do: false
   defp failed_reply?(:prepare, :canceled), do: false
   defp failed_reply?(:command, {:ok, %Result{} = result}), do: Result.failed?(result)
-  defp failed_reply?(:prepare, {:ok, {:run, _command, _metadata}}), do: false
+
+  defp failed_reply?(:prepare, {:ok, {tag, _command, _metadata}})
+       when tag in [:run, :run_prerequisite], do: false
+
   defp failed_reply?(:prepare, {:ok, {:skip, _metadata}}), do: false
 
   defp failed_reply?(:prepare, {:ok, {:error, %Result{} = result, _metadata}}),
@@ -1281,7 +1393,7 @@ defmodule Blitz.Runner do
         result = %{result | queue_wait_ms: job.queue_wait_ms}
         observed_result(state, job.item, result, job.metadata)
 
-      {:prepare, {:ok, {:run, command, metadata}}} ->
+      {:prepare, {:ok, {tag, command, metadata}}} when tag in [:run, :run_prerequisite] ->
         prepared_outcome(state, job, {:run, Command.new(command)}, metadata)
 
       {:prepare, {:ok, {:skip, metadata}}} ->
@@ -1529,7 +1641,11 @@ defmodule Blitz.Runner do
       end)
 
     wait_monitors(monitors)
-    guards = for {_ref, pid, :guard} <- :ets.tab2list(registry), do: {Process.monitor(pid), pid}
+
+    guards =
+      for {_ref, pid, {:guard, _owner}} <- :ets.tab2list(registry),
+          do: {Process.monitor(pid), pid}
+
     wait_monitors(guards)
   end
 
@@ -1794,7 +1910,7 @@ defmodule Blitz.Runner do
     do: %{
       baseline: state.memory.baseline,
       headroom: state.memory.headroom,
-      reserved: state.reserved,
+      reserved: total_reserved(state),
       sample_debit: state.memory.debit,
       policy: if(Admission.strict?(state.memory), do: :strict, else: :dynamic),
       sample_age_ms: if(state.memory.sample_at, do: max(0, now(state) - state.memory.sample_at))

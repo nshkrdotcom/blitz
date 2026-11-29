@@ -4,13 +4,6 @@ defmodule Blitz.MixWorkspace.Acquisition do
   alias Blitz.{Command, MixWorkspace}
   alias Blitz.MixWorkspace.DependencyState
 
-  @spec needed?(map(), Command.t(), keyword()) ::
-          {{:ok, :present} | {:missing, [term()]} | {:unknown, term()}, map()}
-  def needed?(_workspace, command, opts \\ []) do
-    state = DependencyState.acquisition_observation(command, opts)
-    {materialization(command, state), state}
-  end
-
   def materialization(command, state) do
     status = DependencyState.materialization(state, command)
 

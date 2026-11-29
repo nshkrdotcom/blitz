@@ -122,15 +122,13 @@ budgets. Use separate explicit store directories for independent concurrent runs
 Do not remove `.lease` until verifying no process uses that store. V1 state stays
 untouched for rollback, and explicit roots now contain a `v2` child directory.
 
-For conventional Mix configurations, declare configuration inputs per known
-workspace project, for example `impact_policy: [inspection_inputs: %{"apps/api" => []}]`,
-after verifying `project/0` and its helpers read only the normal config inputs.
-List any additional configuration inputs explicitly, including nested
-formatter/Credo files read by project code outside the resolved configuration
-selection. Unlisted path projects
-retain the default complete guard; a global list opts the entire closure into
-the narrower contract. Never use either form to ignore test or source changes
-in actual validation identity. An unkeyed read-only
+Conventional configuration inputs are the default for every root. For
+configuration that reads other files, declare the additional inputs, for example
+`impact_policy: [extra_config_inputs: %{"apps/api" => ["VERSION"]}]`.
+Use the canonical absolute root for an external path project. Include ignored
+inputs and additional helper/configuration selections. Configuration must be
+deterministic and request-local; task argv is not available to project code.
+This does not narrow actual validation inputs. An unkeyed read-only
 callback may use `read_only?: true` to avoid a global mutation fence without
 allowing result reuse.
 

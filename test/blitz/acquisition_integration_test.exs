@@ -7,6 +7,15 @@ defmodule Blitz.AcquisitionIntegrationTest do
   @moduletag timeout: 180_000
   @quiet [announce?: false, emit_output?: false]
 
+  test "ordinary execution shares real acquisition without writing evidence" do
+    fixture(fn root, config ->
+      assert :ok = Blitz.MixWorkspace.run!(config, :test, [], @quiet)
+      assert File.regular?(Path.join(root, "mix.lock"))
+      assert File.dir?(Path.join(root, "deps/local_dependency/.git"))
+      refute File.exists?(Blitz.TestState.Store.new(root).root)
+    end)
+  end
+
   test "same-scope readiness fetches once and deleted checkouts require real recovery" do
     fixture(fn root, config ->
       [compile, test] = Impact.run_many!(config, [:compile, :test], runner_opts: @quiet)
@@ -172,8 +181,8 @@ defmodule Blitz.AcquisitionScopeTest do
     fixture(fn _root, config ->
       no_fetch = Keyword.update!(config, :tasks, &Keyword.delete(&1, :deps_get))
 
-      assert_raise Mix.Error, ~r/configure a :deps_get task/, fn ->
-        Impact.plan(no_fetch, :test)
+      assert_raise Blitz.Error, fn ->
+        Impact.run!(no_fetch, :test, [], runner_opts: @quiet)
       end
 
       wrong_env =
@@ -183,7 +192,7 @@ defmodule Blitz.AcquisitionScopeTest do
           &Keyword.put(&1, :deps_get, args: ["deps.get"], mix_env: "prod", preflight?: false)
         )
 
-      assert_raise Mix.Error, ~r/conflicts/, fn -> Impact.plan(wrong_env, :test) end
+      assert_raise Blitz.Error, fn -> Impact.run!(wrong_env, :test, [], runner_opts: @quiet) end
 
       wrong_only =
         Keyword.update!(
@@ -192,7 +201,7 @@ defmodule Blitz.AcquisitionScopeTest do
           &Keyword.put(&1, :deps_get, args: ["deps.get", "--only", "prod"], preflight?: false)
         )
 
-      assert_raise Mix.Error, ~r/cannot cover/, fn -> Impact.plan(wrong_only, :test) end
+      assert_raise Blitz.Error, fn -> Impact.run!(wrong_only, :test, [], runner_opts: @quiet) end
 
       mapper = fn command ->
         if hd(command.args) == "deps.get",
@@ -200,8 +209,9 @@ defmodule Blitz.AcquisitionScopeTest do
           else: command
       end
 
-      assert_raise Mix.Error, ~r/cannot cover/, fn ->
-        Impact.plan(config, :test, [],
+      assert_raise Blitz.Error, fn ->
+        Impact.run!(config, :test, [],
+          runner_opts: @quiet,
           command_mapper: mapper,
           command_mapper_cache_key: "known conflicting scope"
         )

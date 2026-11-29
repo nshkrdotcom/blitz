@@ -43,6 +43,23 @@ invocations, but they never substitute for current validation input evidence.
 Unknown inspection always runs without reusable evidence. Forced failures and
 pending crashes defeat prior passes; there is no alternate baseline escape.
 
+## Configuration and prerequisite changes
+
+The conventional configuration guard is now default. The former
+`inspection_inputs` opt-in and list form are removed. Declare only additional
+configuration reads with `impact_policy: [extra_config_inputs: %{"apps/api" =>
+["VERSION"]}]` (or use a canonical absolute external root as the key). Omit the
+option for conventional projects. All projects use this same contract. Do not
+read undeclared source or depend on `System.argv()` in `project/0`; use explicit
+Mix environment/target or environment inputs, and declare file reads. The child
+is reused across compatible requests, so configuration must be request-local.
+Existing v2 passes and observations remain historical; changed semantic keys
+require fresh exact evidence. Ordinary execution and Impact now resolve real
+prerequisites in the common scheduler. No placeholder preflight counts; real
+acquisition results are attached to the dependent task's summary. A cold
+advisory plan does not inspect and reports unknown inputs rather than asserting
+materialization or passing evidence.
+
 ## Upgrade sequence
 
 1. Keep old v1 files for rollback, change the dependency to 0.6.0, and update

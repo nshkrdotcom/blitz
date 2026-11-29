@@ -37,7 +37,7 @@ Blitz.MixWorkspace.Impact.run_many!(workspace, [
 in input order, including a warm all-skip run. Specs are a task atom, `{task,args}`
 or `{task,args,opts}`. `selected`, `skipped`, `total` describe actual occurrences;
 `executed_results` contains actual record maps, never invented passes for skips
-or blocked work. Required synthetic preflight is counted once in its dependent
+or blocked work. A real dynamically yielded acquisition is counted once in its dependent
 spec; an unnecessary conditional slot is not an occurrence. Dry-run may add
 `deferred` for conditional/provisional decisions. Failures persist actual
 outcomes before raising aggregate `Blitz.Error`.
@@ -55,7 +55,7 @@ removing dependencies from fingerprints. `force` applies to selected real tasks
 and defeats hits, but does not create an unnecessary fetch. `changed_files`
 provides explanation, not proof of unchanged current bytes. Invalid explicit
 Git refs disable reuse even when an older matching record exists. `base/head`
-never replace worktree inspection. Dry-run never creates state or a write lease.
+never replace worktree inspection. Dry-run never creates state, takes a write lease or starts an inspector.
 `explain: true` prints decision reasons and requests runner trace unless a caller
 explicitly set diagnostics.
 
@@ -120,12 +120,14 @@ a declared aggregate docs producer.
 
 ## Ready-boundary verification and overlap
 
-The live scheduler retains every task plus conditional preflight slots without
-first constructing an advisory plan. A validated skip releases same-ID
+The live scheduler retains only requested task occurrences without constructing
+an advisory plan. At readiness, a missing prerequisite yields a real acquisition;
+verified success reprepares the dependent occurrence. A validated skip releases same-ID
 successors without creating a `Result`. Independent monitored preparation and
 finalization workers perform snapshots and isolated Mix inspection under the
 same CPU/memory policy; store publication is serialized by the lease owner.
-Configuration observations may be reused with current guards (see Test state). Child completions, owner shutdown, deadlines, heartbeats
+Configuration observations and current facts may be reused with their guards
+(see Test state). Child completions, owner shutdown, deadlines, heartbeats
 and fail-fast remain responsive while that work runs. Actual OS completion
 releases the child's reservations; logical successors wait until evidence is
 finalized. Finalization has priority over new preparation.
@@ -167,7 +169,7 @@ Implicit acquisition uses configured `:deps_get` argv/env with the dependent's
 effective scope. Conflicting explicit env/path or known `--only` restrictions
 raise an actionable configuration error. `preflight?: false` disables implicit
 bootstrap, not explicit acquisition's evidence/materialization checks. A required
-preflight cannot skip because of an old pass. After success, still-missing known
+preflight cannot skip because of an old pass. After success, unknown or still-missing
 required artifacts are a prerequisite failure and block the chain.
 
 Conditional slots check readiness, so an earlier explicit fetch or equivalent

@@ -167,10 +167,10 @@ defmodule Blitz.TestState.Store do
   def prune!(store, opts \\ [])
 
   def prune!(%__MODULE__{lease: nil} = store, opts),
-    do: with_lease(store, fn _leased -> :ok end, opts)
+    do: with_lease(store, fn leased -> prune!(leased, opts) end, opts)
 
   # Defer a live run's single pruning pass until teardown, including failure.
-  def prune!(%__MODULE__{} = store, _opts), do: request!(store, :assert_lease)
+  def prune!(%__MODULE__{} = store, _opts), do: request!(store, :request_prune)
 
   @spec ensure_store!(t()) :: :ok
   def ensure_store!(store), do: request!(store, :assert_lease)
@@ -197,6 +197,7 @@ defmodule Blitz.TestState.Store do
       inventory: nil,
       index_files: nil,
       sequence: 0,
+      prune_requested?: false,
       metrics: %{index_reads: 0, index_writes: 0, index_scans: 0, prunes: 0}
     }
 
@@ -236,6 +237,7 @@ defmodule Blitz.TestState.Store do
   end
 
   defp dispatch(:assert_lease, state, _access), do: {:ok, state}
+  defp dispatch(:request_prune, state, _access), do: {:ok, %{state | prune_requested?: true}}
   defp dispatch(:metrics, state, _access), do: {state.metrics, state}
 
   defp dispatch({:authorize_worker, pid}, state, {_token, _capability, caller}) do
@@ -320,7 +322,12 @@ defmodule Blitz.TestState.Store do
     unless caller == state.owner,
       do: raise(ArgumentError, "only the run owner may finish its lease")
 
-    {:ok, prune_indexes!(state, access)}
+    state =
+      if state.prune_requested? or state.metrics.index_writes > 0,
+        do: prune_indexes!(state, access),
+        else: state
+
+    {:ok, state}
   end
 
   defp request!(%__MODULE__{lease: pid} = store, operation) when is_pid(pid) do

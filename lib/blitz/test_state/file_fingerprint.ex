@@ -1,7 +1,7 @@
 defmodule Blitz.TestState.FileFingerprint do
   @moduledoc false
 
-  alias Blitz.TestState.{Git, Hash}
+  alias Blitz.TestState.{Git, Hash, Observation}
 
   @excluded_segments [".git", ".blitz", "_build", "deps", "doc"]
   @categories [:files, :source, :test, :docs, :format, :credo, :config, :other, :extra]
@@ -27,7 +27,7 @@ defmodule Blitz.TestState.FileFingerprint do
     expanded = Path.expand(project_path, root)
 
     case canonical_root(expanded) do
-      {:ok, canonical} -> snapshot(canonical, project_path, opts, 1)
+      {:ok, canonical} -> observed_project(canonical, project_path, opts)
       {:unknown, reason} -> unknown_snapshot(expanded, project_path, reason)
     end
   end
@@ -52,48 +52,17 @@ defmodule Blitz.TestState.FileFingerprint do
 
   @spec path_tree(String.t(), keyword()) :: String.t() | nil
   def path_tree(path, opts \\ []) do
-    case path_observation(path, opts) do
-      {:ok, observation} -> observation.hash
+    with {:ok, root} <- canonical_root(path),
+         {:ok, entries, _counters, [], _file_opts} <- read_snapshot(root, opts, 1),
+         true <- matches_contents?(entries, root, Keyword.get(opts, :expected_contents, [])) do
+      category_hash(entries, "files")
+    else
       _unknown -> nil
     end
   end
 
   @doc false
-  def path_observation(path, opts) do
-    with {:ok, root} <- canonical_root(path),
-         {:ok, entries, counters, [], file_opts} <- read_snapshot(root, opts, 1),
-         true <- matches_contents?(entries, root, Keyword.get(opts, :expected_contents, [])) do
-      {:ok,
-       %{
-         root: root,
-         entries: entries,
-         counters: counters,
-         opts: file_opts,
-         hash: category_hash(entries, "files")
-       }}
-    else
-      _unknown -> :unknown
-    end
-  end
-
-  @doc false
-  def project_from_observation(observation, project_path) do
-    %{root: root, entries: entries, counters: counters, opts: opts, hash: hash} = observation
-    build_snapshot(root, project_path, entries, counters, [], opts, hash)
-  end
-
-  # Only share raw observations within one dependency observation. Arbitrary
-  # Mix code and snapshot retries invalidate both names and content reads.
-  @doc false
-  def reset_observation(opts) do
-    Git.reset_observation(opts)
-
-    if table = opts[:observation_cache] do
-      :ets.match_delete(table, {{:file_content, :_}, :_})
-    end
-
-    :ok
-  end
+  def reset_observation(opts), do: Observation.invalidate(opts)
 
   @spec project_files(String.t(), String.t(), keyword()) ::
           {:ok, [String.t()]} | {:unknown, term()}
@@ -115,7 +84,7 @@ defmodule Blitz.TestState.FileFingerprint do
   def refine(%{root: root, project_path: project_path} = seed, opts) do
     # Previous snapshots contribute counters, not file content. Only the raw
     # observation cache can share reads within the current read boundary.
-    snapshot(root, project_path, Keyword.put(opts, :prior_counters, seed.counters), 0)
+    observed_project(root, project_path, Keyword.put(opts, :prior_counters, seed.counters))
   end
 
   @doc false
@@ -128,6 +97,19 @@ defmodule Blitz.TestState.FileFingerprint do
 
   @spec inputs(String.t(), [String.t()], keyword()) :: map()
   def inputs(root, paths, opts \\ []) do
+    paths = paths |> Enum.map(&Path.expand(&1, root)) |> Enum.uniq() |> Enum.sort()
+    selection = Keyword.take(opts, [:declared_roots, :excluded_paths, :store_dir]) |> Enum.sort()
+    identity = {:explicit_inputs, Path.expand(root), paths, selection}
+
+    {result, _status} =
+      Observation.read_composite(opts, identity, fn read_opts ->
+        read_inputs(root, paths, read_opts)
+      end)
+
+    result
+  end
+
+  defp read_inputs(root, paths, opts) do
     opts = opts |> Keyword.put(:invalidators, paths) |> Keyword.put(:require_mix?, false)
     counters = %{file_opens: 0, file_bytes: 0, tree_visits: 0}
     {entries, counters, reasons} = read_explicit(root, paths, %{}, counters, [], opts)
@@ -140,7 +122,7 @@ defmodule Blitz.TestState.FileFingerprint do
     }
   end
 
-  # An explicit inspection-input declaration describes configuration reads,
+  # Conventional and extra configuration inputs describe configuration reads,
   # not the validation inventory. Include the inspector's resolved config paths
   # and newly selected formatter child configs even when Git ignores them.
   @doc false
@@ -156,6 +138,7 @@ defmodule Blitz.TestState.FileFingerprint do
          {:ok, expanded} <- expand_declared_patterns(root, pattern_opts) do
       paths =
         (configuration_paths(opts) ++ expanded[:format_paths] ++ declared)
+        |> Enum.reject(&is_nil/1)
         |> Enum.map(&Path.expand(&1, root))
         |> Enum.uniq()
 
@@ -187,6 +170,20 @@ defmodule Blitz.TestState.FileFingerprint do
       status = if is_nil(digest), do: :missing, else: :present
       match?(%{status: ^status, content_digest: ^digest}, entry)
     end)
+  end
+
+  defp observed_project(root, project_path, opts) do
+    selection =
+      opts
+      |> Keyword.drop([:observation_cache, :observation_minimum, :counters, :prior_counters])
+      |> Enum.sort()
+
+    {value, _status} =
+      Observation.read_composite(opts, {:project, root, selection}, fn read_opts ->
+        snapshot(root, ".", read_opts, 1)
+      end)
+
+    %{value | project_path: project_path}
   end
 
   defp snapshot(root, project_path, opts, retries) do
@@ -372,7 +369,13 @@ defmodule Blitz.TestState.FileFingerprint do
   defp discover(root, opts) do
     git_opts =
       Keyword.get(opts, :git_options, []) ++
-        Keyword.take(opts, [:store_dir, :counters, :observation_cache, :declared_roots])
+        Keyword.take(opts, [
+          :store_dir,
+          :counters,
+          :observation_cache,
+          :observation_minimum,
+          :declared_roots
+        ])
 
     case Git.files(root, git_opts) do
       {:ok, :nonrepo} ->
@@ -588,24 +591,12 @@ defmodule Blitz.TestState.FileFingerprint do
   # Share content, not a project's classification, discovered paths or
   # symlink authorization. A stat change within the observation forces a read.
   defp regular_file(path, before, counters, opts) do
-    case opts[:observation_cache] do
-      nil -> stream_file(path, before, counters, opts)
-      table -> observed_file(table, path, before, counters, opts)
-    end
-  end
+    empty = %{file_opens: 0, file_bytes: 0, tree_visits: 0}
+    identity = {:file_content, path, signature(before)}
 
-  defp observed_file(table, path, before, counters, opts) do
-    key = {:file_content, path}
-    identity = signature(before)
-
-    case :ets.lookup(table, key) do
-      [{^key, %{identity: ^identity} = entry}] ->
-        {entry, counters}
-
-      _other ->
-        {entry, counts} = stream_file(path, before, counters, opts)
-        if entry.status == :present, do: :ets.insert(table, {key, entry})
-        {entry, counts}
+    case Observation.read(opts, identity, fn -> stream_file(path, before, empty, opts) end) do
+      {{entry, _counts}, :cached} -> {entry, counters}
+      {{entry, counts}, :read} -> {entry, Map.merge(counters, counts, fn _, a, b -> a + b end)}
     end
   end
 
@@ -690,12 +681,8 @@ defmodule Blitz.TestState.FileFingerprint do
     })
   end
 
-  defp snapshot_hashes(entries, root, opts, files_hash) do
-    case opts[:inspection_projection] do
-      :all_files -> %{files_hash: files_hash || category_hash(entries, "files")}
-      _other -> full_snapshot_hashes(encoded_entries(entries), root, opts, files_hash)
-    end
-  end
+  defp snapshot_hashes(entries, root, opts, files_hash),
+    do: full_snapshot_hashes(encoded_entries(entries), root, opts, files_hash)
 
   defp full_snapshot_hashes(encoded, root, opts, files_hash) do
     Map.new(@categories, fn category ->

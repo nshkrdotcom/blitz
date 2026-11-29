@@ -149,19 +149,22 @@ An impact skip requires complete current inputs, an exact latest passing v2
 record, the required materialized dependencies, and no force/opt-out. Root Git
 cleanliness alone cannot skip anything. Recursive local and external path
 inputs, lock/config changes, actual effective argv/env and child toolchain
-identity participate. Unknown inspection runs without reusable evidence.
+identity participate. Unknown inspection runs without reusable evidence. Conventional configuration
+inputs are guarded by default; use per-project `extra_config_inputs` for
+additional configuration reads. Compatible inspections share one isolated
+service, while task evidence always observes current validation inputs.
 
 Live runs schedule observations without a full preliminary impact plan.
 Independent preparation and verification share the normal resource budget.
 Current task inputs are still observed at readiness and after execution.
 Local configuration observations can be reused across invocations; they are
-not passing evidence. See the optional `inspection_inputs` contract in
+not passing evidence. See the optional `extra_config_inputs` contract in
 [Test state](guides/test_state.md). Stable validation requires equal known
 before/after input identities. A formatter that writes
 files always runs and cannot certify the resulting tree as tested. Standard
 `deps.get` has a narrower post-acquisition contract: verified declarations,
 resolved lock and applicable physical checkouts may produce a post-state record.
-Conditional preflights share the same scheduler and are checked when ready;
+Only real missing prerequisites enter the common scheduler at task readiness;
 equivalent already-materialized scopes do not fetch repeatedly.
 
 Passing validation does **not** promise `_build`, a PLT or generated docs still

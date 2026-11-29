@@ -17,13 +17,62 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
+  test "one paired session evaluates distinct projects and contexts in either order", %{root: root} do
+    fixture(root, "a", [], module: "Shared", extra: "test_paths: [Atom.to_string(Mix.env())],")
+    fixture(root, "b", [], module: "Shared", extra: "test_paths: [Atom.to_string(Mix.env())],")
+    alias Blitz.MixWorkspace.InspectorSession
+
+    for order <- [[{"a", "test"}, {"b", "dev"}], [{"b", "dev"}, {"a", "test"}]] do
+      table = :ets.new(:session_test, [:set, :public])
+      opts = [session_owner: table, counters: table, inherited_env: System.get_env()]
+
+      try do
+        for {project, env} <- order do
+          effective = command(root, project, env)
+          assert {:ok, data} = MixInspector.inspect(effective, opts)
+          assert data["context"]["env"] == env
+          assert data["paths"]["test"] == [Path.join([root, project, env])]
+        end
+
+        assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 1
+        assert :ets.lookup_element(table, :inspector_requests, 2) == 2
+        assert InspectorSession.retained?(table)
+      after
+        InspectorSession.close(table)
+        refute InspectorSession.retained?(table)
+        :ets.delete(table)
+      end
+    end
+  end
+
+  @tag skip: @inspection_skip
+  test "a timed-out retained request closes the session before another evaluation", %{root: root} do
+    fixture(root, "a", [])
+    fixture(root, "b", [], extra: ~s(build_path: (Process.sleep(2000); "_build"),))
+    alias Blitz.MixWorkspace.InspectorSession
+    table = :ets.new(:session_timeout, [:set, :public])
+    opts = [session_owner: table, counters: table]
+
+    try do
+      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
+      assert {:unknown, _} = MixInspector.inspect(command(root, "b"), Keyword.put(opts, :inspector_timeout, 100))
+      refute InspectorSession.retained?(table)
+      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
+      assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 2
+    after
+      InspectorSession.close(table)
+      :ets.delete(table)
+    end
+  end
+
+  @tag skip: @inspection_skip
   test "two-hop source, upstream config and lock changes propagate to the consumer", %{root: root} do
     fixture(root, "a", [{:b, path: "../b"}])
     fixture(root, "b", [{:c, path: "../c"}])
     fixture(root, "c", [])
     workspace = workspace(root, ["a", "b", "c"])
     memo = :ets.new(:two_hop_inspections, [:set, :public])
-    options = [memo: memo, counters: memo, inspection_inputs: %{"b" => [], "c" => []}]
+    options = [memo: memo, counters: memo]
     effective = command(root, "a")
     original = ProjectState.snapshot(workspace, effective, options)
     assert original.status == :ok
@@ -112,23 +161,6 @@ defmodule Blitz.DependencyStateTest do
     assert :ets.lookup_element(counters, :file_opens, 2) == 4
     assert :ets.lookup_element(counters, :project_observations, 2) == 2
 
-    :ets.insert(counters, [
-      {:git_subprocesses, 0},
-      {:inspector_subprocesses, 0},
-      {:file_opens, 0},
-      {:project_observations, 0}
-    ])
-
-    materialized = DependencyState.materialization_snapshot(workspace, command, opts)
-    assert materialized.status == :ok
-    assert DependencyState.materialization(materialized, command) == {:ok, :present}
-    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
-    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
-    assert :ets.lookup_element(counters, :file_opens, 2) == 4
-    assert :ets.lookup_element(counters, :project_observations, 2) == 2
-    refute Map.has_key?(materialized, :files_hash)
-    refute Map.has_key?(materialized, :dependency_hash)
-
     File.write!(Path.join(root, "b/lib/new.ex"), "# untracked dependency input")
     changed = ProjectState.snapshot(workspace, command, opts)
     assert changed.status == :ok
@@ -136,7 +168,7 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
-  test "declared materialization checks only guarded configuration on a hit", %{root: root} do
+  test "source edits preserve configuration while declared inputs invalidate it", %{root: root} do
     fixture(root, "a", [])
     fixture(root, "b", [])
     File.write!(Path.join(root, "a/selection"), "none")
@@ -161,7 +193,7 @@ defmodule Blitz.DependencyStateTest do
     opts = [
       memo: :ets.new(:projection_memo, [:set, :public]),
       counters: counters,
-      inspection_inputs: ["selection"]
+      extra_config_inputs: %{"a" => ["selection"]}
     ]
 
     initial = ProjectState.snapshot(workspace, effective, opts)
@@ -169,34 +201,24 @@ defmodule Blitz.DependencyStateTest do
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
     :ets.insert(counters, {:file_opens, 0})
     warm = ProjectState.snapshot(workspace, effective, opts)
-    full_opens = :ets.lookup_element(counters, :file_opens, 2)
     assert ProjectState.task_hash(warm, :test) == ProjectState.task_hash(initial, :test)
 
     File.write!(Path.join(root, "a/lib/value.ex"), "# changed source")
-    :ets.insert(counters, [{:file_opens, 0}, {:git_subprocesses, 0}, {:project_observations, 0}])
-    materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
-    assert materialized.status == :ok
-    assert required_apps(materialized.inspection) == []
-    assert :ets.lookup_element(counters, :file_opens, 2) < full_opens
-    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 0
-    assert :ets.lookup_element(counters, :project_observations, 2) == 0
-    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
-
     changed = ProjectState.snapshot(workspace, effective, opts)
     refute ProjectState.task_hash(changed, :test) == ProjectState.task_hash(warm, :test)
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
     File.write!(Path.join(root, "a/selection"), "b")
-    materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
+    materialized = ProjectState.snapshot(workspace, effective, opts)
     assert materialized.status == :ok
     assert required_apps(materialized.inspection) == ["b"]
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
 
     File.write!(Path.join(root, "a/selection"), "mutate")
-    materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
+    materialized = ProjectState.snapshot(workspace, effective, opts)
     assert File.regular?(Path.join(root, "a/lib/created_by_inspection.ex"))
     assert materialized.status == :unknown
-    assert materialized.reason == :inspection_mutated_inputs
+    assert :inspection_mutated_inputs in materialized.unknown_reasons
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 3
   end
 
@@ -226,7 +248,7 @@ defmodule Blitz.DependencyStateTest do
     opts = [
       memo: :ets.new(:ignored_mutation_memo, [:set, :public]),
       counters: counters,
-      inspection_inputs: %{"a" => ["selection"]}
+      extra_config_inputs: %{"a" => ["selection"]}
     ]
 
     initial = ProjectState.snapshot(workspace, effective, opts)
@@ -234,10 +256,10 @@ defmodule Blitz.DependencyStateTest do
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
     File.write!(selection, "mutate")
-    changed = DependencyState.materialization_snapshot(workspace, effective, opts)
+    changed = ProjectState.snapshot(workspace, effective, opts)
     assert File.read!(selection) == "changed"
     assert changed.status == :unknown
-    assert changed.reason == :inspection_mutated_inputs
+    assert :inspection_mutated_inputs in changed.unknown_reasons
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
   end
 
@@ -258,7 +280,7 @@ defmodule Blitz.DependencyStateTest do
     opts = [
       memo: :ets.new(:formatter_selection_memo, [:set, :public]),
       counters: counters,
-      inspection_inputs: %{"a" => []}
+      extra_config_inputs: %{"a" => []}
     ]
 
     initial = ProjectState.snapshot(workspace, effective, opts)
@@ -268,14 +290,14 @@ defmodule Blitz.DependencyStateTest do
     new_config = Path.join(project, "lib/ignored/.formatter.exs")
     File.mkdir_p!(Path.dirname(new_config))
     File.write!(new_config, "[]")
-    changed = DependencyState.materialization_snapshot(workspace, effective, opts)
-    assert changed.status == :ok, inspect(changed.reason)
+    changed = ProjectState.snapshot(workspace, effective, opts)
+    assert changed.status == :ok, inspect(changed.unknown_reasons)
     assert new_config in changed.inspection["paths"]["config"]
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
   end
 
   @tag skip: @inspection_skip
-  test "scoped inspection keeps the default guard for unlisted dynamic dependencies",
+  test "declared transitive configuration inputs invalidate consumer inspection",
        %{
          root: root
        } do
@@ -302,10 +324,10 @@ defmodule Blitz.DependencyStateTest do
     opts = [
       memo: :ets.new(:materialization_memo, [:set, :public]),
       counters: counters,
-      inspection_inputs: %{"a" => []}
+      extra_config_inputs: %{"b" => ["lib/value.ex"]}
     ]
 
-    initial = DependencyState.materialization_snapshot(workspace, command, opts)
+    initial = ProjectState.snapshot(workspace, command, opts)
     assert initial.status == :ok
     assert required_apps(initial.inspection) == ["b"]
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
@@ -322,7 +344,7 @@ defmodule Blitz.DependencyStateTest do
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
     File.write!(Path.join(root, "b/lib/value.ex"), "# include c\n", [:append])
-    changed = DependencyState.materialization_snapshot(workspace, command, opts)
+    changed = ProjectState.snapshot(workspace, command, opts)
     assert changed.status == :ok
     assert required_apps(changed.inspection) == ["b", "c"]
     assert Path.join(root, "c") in changed.dependency_roots
@@ -398,7 +420,7 @@ defmodule Blitz.DependencyStateTest do
     options = [
       memo: :ets.new(:external_inspections, [:set, :public]),
       counters: counters,
-      inspection_inputs: %{"a" => []}
+      extra_config_inputs: %{"a" => []}
     ]
 
     initial = ProjectState.snapshot(workspace, command, options)
@@ -406,7 +428,7 @@ defmodule Blitz.DependencyStateTest do
     File.write!(Path.join(root, "external/c/lib/value.ex"), "# external change")
     later = ProjectState.snapshot(workspace, command, options)
     refute ProjectState.task_hash(initial, :compile) == ProjectState.task_hash(later, :compile)
-    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
   end
 
   @tag skip: @inspection_skip
@@ -548,7 +570,7 @@ defmodule Blitz.DependencyStateTest do
       Store.with_worker(leased, fn worker ->
         opts = [memo: memo, inspection_store: worker]
 
-        assert {:ok, %{}} =
+        assert :ok =
                  MixInspector.cache_observation(command, observation, input, opts, :fresh)
 
         [{{:mix_inspection, slot}, {:ok, record}}] =
@@ -625,7 +647,7 @@ defmodule Blitz.DependencyState2Test do
       File.write!(response <> ".beam", artifact.beam)
 
       request = %{
-        "schema" => "blitz-mix-inspection-v2",
+        "schema" => "blitz-mix-inspection-v2-config",
         "args" => command.args,
         "mix_env" => Map.new(command.env)["MIX_ENV"],
         "mix_target" => Map.new(command.env)["MIX_TARGET"],
@@ -645,7 +667,7 @@ defmodule Blitz.DependencyState2Test do
   test "response and cleanup transport supports paths with spaces", %{root: root} do
     fixture(root, "with space", [])
     assert {:ok, data} = MixInspector.inspect(command(root, "with space"))
-    assert data["schema"] == "blitz-mix-inspection-v2"
+    assert data["schema"] == "blitz-mix-inspection-v2-config"
 
     assert {:unknown, :probe_response_too_large_or_not_regular} =
              Probe.with_temp(fn dir ->
@@ -881,14 +903,14 @@ defmodule Blitz.DependencyState3Test do
   end
 
   @tag skip: @inspection_skip
-  test "runtime context and argv are visible to dynamic project declarations", %{root: root} do
+  test "runtime context is visible and task argv is not configuration", %{root: root} do
     fixture(root, "a", [])
 
     File.write!(Path.join(root, "a/mix.exs"), """
     defmodule Dynamic.MixProject do
       use Mix.Project
       def project, do: [app: :a, version: "1.0.0", deps: [],
-        test_paths: [Atom.to_string(Mix.env()) <> "_" <> Atom.to_string(Mix.target()) <> "_" <> hd(System.argv())]]
+        test_paths: [Atom.to_string(Mix.env()) <> "_" <> Atom.to_string(Mix.target()) <> "_" <> if(System.argv() == [], do: "config", else: "task")]]
     end
     """)
 
@@ -897,7 +919,7 @@ defmodule Blitz.DependencyState3Test do
       |> Command.new()
 
     assert {:ok, data} = MixInspector.inspect(command)
-    assert data["paths"]["test"] == [Path.join(root, "a/test_board_test")]
+    assert data["paths"]["test"] == [Path.join(root, "a/test_board_config")]
   end
 
   @tag skip: @inspection_skip
@@ -999,9 +1021,9 @@ defmodule Blitz.DependencyState3Test do
           "[]",
           "null",
           "{}",
-          JSON.encode!(%{"schema" => "blitz-mix-inspection-v2", "status" => "ok"}),
+          JSON.encode!(%{"schema" => "blitz-mix-inspection-v2-config", "status" => "ok"}),
           JSON.encode!(%{
-            "schema" => "blitz-mix-inspection-v2",
+            "schema" => "blitz-mix-inspection-v2-config",
             "status" => "unknown",
             "reason" => 7
           })
@@ -1164,7 +1186,7 @@ defmodule Blitz.DependencyState4Test do
   end
 
   @tag skip: @inspection_skip
-  test "dependency identity follows consumer argv, scoped env and actual selected paths", %{
+  test "dependency identity follows scoped env and actual selected paths", %{
     root: root
   } do
     fixture(root, "a", [{:b, path: "../b", env: :prod, system_env: [{"BLITZ_VARIANT", "chosen"}]}])
@@ -1182,7 +1204,7 @@ defmodule Blitz.DependencyState4Test do
       def project do
         selected =
           if Mix.env() == :prod and System.get_env("MIX_ENV") == "test" and
-               System.argv() == ["test"] and System.get_env("BLITZ_VARIANT") == "chosen" and
+               System.argv() == [] and System.get_env("BLITZ_VARIANT") == "chosen" and
                File.read!("private/choice.exs") == "c" do
             [{:c, path: "../c"}]
           else

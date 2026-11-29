@@ -144,3 +144,14 @@ scenarios, no more than 5% median regression on representative CPU/mixed work,
 no safety regression, measured probe overhead below 2% where observable, and
 reproducible multi-host evidence. Report nominal fallback when pressure scope is
 unavailable. List every unmeasured hardware/OS/storage matrix row explicitly.
+
+### Default public version comparison
+
+From a clean committed candidate, run `bash bench/default-ab.sh`. It creates an
+owned temporary baseline worktree at the pinned 0.5.0 commit, runs three
+alternating default public pairs for Force, Cold, Warm and Dirty, and preserves
+raw records, per-arm logs and a comparison under `.blitz/bench/default-ab-*`.
+Separate trace records and the ten-project scaling diagnostic are not included
+in the wall-time comparison. The fixture is disposable. Do not interpret
+unavailable attributable memory as a passing measurement or the 0.5 clean-root
+warm shortcut as equivalent safety.

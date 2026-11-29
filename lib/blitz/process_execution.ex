@@ -282,10 +282,10 @@ defmodule Blitz.ProcessExecution do
     Process.flag(:trap_exit, true)
     owner_ref = Process.monitor(owner)
     context = options.cleanup_context
-    coordinator_ref = if context, do: Process.monitor(context.coordinator)
+    coordinator_ref = if context && context.coordinator, do: Process.monitor(context.coordinator)
     registry = if context, do: context.registry
     sink = Map.get(options, :lifecycle_sink)
-    register_guard(registry)
+    register_guard(registry, owner)
 
     try do
       if authorize_guard(context, coordinator_ref, owner_ref, owner) do
@@ -306,7 +306,7 @@ defmodule Blitz.ProcessExecution do
     end
   end
 
-  defp authorize_guard(nil, _coordinator_ref, _owner_ref, owner), do: Process.alive?(owner)
+  defp authorize_guard(_context, nil, _owner_ref, owner), do: Process.alive?(owner)
 
   defp authorize_guard(context, coordinator_ref, owner_ref, owner) do
     token = make_ref()
@@ -533,10 +533,12 @@ defmodule Blitz.ProcessExecution do
     end
   end
 
-  defp register_guard(nil), do: :ok
+  defp register_guard(nil, _owner), do: :ok
 
-  defp register_guard(registry) do
-    if :ets.info(registry) != :undefined, do: :ets.insert(registry, {self(), self(), :guard})
+  defp register_guard(registry, owner) do
+    if :ets.info(registry) != :undefined,
+      do: :ets.insert(registry, {self(), self(), {:guard, owner}})
+
     :ok
   rescue
     ArgumentError -> :ok
@@ -545,6 +547,7 @@ defmodule Blitz.ProcessExecution do
   defp lifecycle(pid, event, fields) when is_pid(pid),
     do: send(pid, {:blitz_process, event, fields})
 
+  defp lifecycle(fun, event, fields) when is_function(fun, 2), do: fun.(event, fields)
   defp lifecycle(_sink, _event, _fields), do: :ok
 
   defp output_metrics(%{output_event_sink: sink}, index, metrics) when is_pid(sink),

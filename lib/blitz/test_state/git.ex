@@ -1,7 +1,7 @@
 defmodule Blitz.TestState.Git do
   @moduledoc false
 
-  alias Blitz.TestState.Probe
+  alias Blitz.TestState.{Observation, Probe}
 
   @spec metadata(String.t(), keyword()) :: %{
           optional(:root) => String.t(),
@@ -94,36 +94,12 @@ defmodule Blitz.TestState.Git do
     observed(opts, :git_discovery, root, fn -> discover(root, opts) end)
   end
 
-  # A cache belongs to one dependency observation, never to the run memo.
-  # Invalidate it after evaluating arbitrary project code, even on failure.
   @doc false
-  def reset_observation(opts) do
-    if table = opts[:observation_cache] do
-      :ets.match_delete(table, {{:git_discovery, :_, :_}, :_})
-      :ets.match_delete(table, {{:git_inventory, :_, :_}, :_})
-    end
-
-    :ok
-  end
+  def reset_observation(opts), do: Observation.invalidate(opts)
 
   defp observed(opts, kind, root, fun) do
-    case opts[:observation_cache] do
-      nil ->
-        fun.()
-
-      table ->
-        key = {kind, Path.expand(root), opts[:runner]}
-
-        case :ets.lookup(table, key) do
-          [{^key, value}] ->
-            value
-
-          [] ->
-            value = fun.()
-            :ets.insert(table, {key, value})
-            value
-        end
-    end
+    {value, _status} = Observation.read(opts, {kind, Path.expand(root), opts[:runner]}, fun)
+    value
   end
 
   defp inventory(root, opts) do

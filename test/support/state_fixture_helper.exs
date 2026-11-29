@@ -53,7 +53,15 @@ defmodule Blitz.TestSupport.StateFixture do
     ]
   end
 
-  defp plan(config, task, opts, []), do: Impact.plan(config, task, [], opts)
+  # Exact-identity fixtures explicitly supply a real observation. Public cold
+  # advisory plans intentionally never start an inspector.
+  defp plan(config, task, opts, []) do
+    inspector = fn command, options ->
+      Blitz.MixWorkspace.MixInspector.inspect(command, Keyword.delete(options, :cached_only?))
+    end
+
+    Impact.plan_internal!(config, task, [], opts, inspector: inspector)
+  end
 
   defp plan(config, task, opts, internal),
     do: Impact.plan_internal!(config, task, [], opts, internal)

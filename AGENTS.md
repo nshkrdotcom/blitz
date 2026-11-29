@@ -16,8 +16,9 @@
   materialization contract. Generated files are not implied by evidence unless
   explicitly declared with `required_outputs`; never restore artifacts.
 - Keep canonical transitive/external dependency identity and tagged uncertainty.
-  Inspect dynamic trusted Mix config in a verified paired child Elixir VM using
-  direct Mix APIs, a fixed script and argv response path. Normalize bounded JSON;
+  Inspect deterministic trusted Mix config in a verified paired, run-owned child
+  using direct Mix APIs and bounded, correlated JSON frames. The child resets
+  request-local Mix state; configuration never depends on task argv.
   parse literal lock AST only in the child, without evaluation or parent atoms.
   Never run aliases/app config/runtime startup just to inspect dependencies.
 - Opaque env callbacks/MFAs and command mappers require explicit semantic keys.
@@ -27,10 +28,12 @@
   current closure; unknown writers fence safely. `read_only?` is not a cache key.
 - Internal semantic conflict gates are input-oriented. Independent monitored
   preparation/verification workers share CPU/memory admission. Live runs do not
-  eagerly construct an advisory plan. Configuration observations are advisory
-  and require current input guards; no cached observation authorizes a skip.
-  Do not block the coordinator with snapshots, probes or store IO. Release child
-  reservations on OS completion, finalize evidence before releasing successors,
+  eagerly construct an advisory plan. Configuration observations are advisory and require conventional plus declared
+  input guards; no cached observation authorizes a skip. Share current facts
+  by generation and enforce a new read-start boundary after actual execution.
+  Yield only real missing acquisitions and reprepare after verification.
+  Do not block the coordinator with snapshots, probes or store IO. Release command
+  reservations on OS completion, retain inspector reservations until cleanup, finalize evidence before releasing successors,
   and prevent canceled/stale workers from publishing under the run's lease.
 - Resource estimates describe command demand, not developer machines. Maintain
   mCPU, raw physical capacity, reserve-adjusted capacity, explicit ceilings,
@@ -42,9 +45,10 @@
 - CPU elasticity is implemented but experimental, opt-in and default false.
   Preserve scoped telemetry, two-window confirmation and 1.5x envelope; no
   launch bursts, explicit ceiling bypass or persisted learned history.
-- No direct runtime OS environment reads/writes in `lib/**`, including embedded
-  inspector code. Use explicit env/config/Mix state; no env-backed scheduling,
-  dependency-source or test-state defaults. Never mutate global env to size jobs.
+- Capture effective inherited environment for invocation identity. Only the
+  isolated inspector changes request-local environment, restoring it afterward.
+  No env-backed scheduling, dependency-source or test-state defaults. Never
+  mutate the parent environment to size jobs.
 - Execute the exact requested toolchain/argv. No hidden Mix-to-Elixir rewrite,
   `+S`, busy-wait flags, thread tuning or implicit global color configuration.
 - Use deterministic fake providers/pure transitions and observable command gates
@@ -55,7 +59,7 @@
 - Store writes require the exclusive v2 lease and valid worker capability.
   Structural JSON, atomic replacement, counter-before-publication ordering,
   latest-eight compact retention and audit preservation are correctness rules.
-  Dry-run never writes/leases. Stale lease recovery requires manual verification.
+  Dry-run never writes, leases or launches an inspector. Stale lease recovery requires manual verification.
 - README, every guide, CLI/module docs, examples and changelog must match code.
   Keep historical version links, SVG/badges/license and zero third-party runtime
   dependencies. Do not claim unmeasured performance gains.

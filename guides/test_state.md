@@ -52,7 +52,7 @@ opaque terms do not become a hash via `inspect`. Inputs include:
   declared extra inputs, including ignored invalidators.
 - Recursive local and external path dependency source/config/declaration/lock
   identity; all unresolved observations propagate uncertainty to dependents.
-- Actual resolved executable, effective argv/cwd, last-wins explicit environment
+- Actual resolved executable, effective argv/cwd, effective inherited environment plus last-wins explicit overrides
   (including nil-unset), semantic task config, child toolchain and schema/library
   versions, plus declared consumer keys.
 
@@ -73,18 +73,16 @@ snapshot, with best-effort before/after identity checks and one retry. Category
 hashes project the same sorted, canonically encoded file entries without
 repeating entry serialization or changing the v2 hash representation.
 
-Dependency declarations are evaluated in a disposable paired Elixir VM through
-supported direct Mix project APIs, in effective env/target. Task aliases,
-application startup and runtime configuration are not invoked. A fixed script
-receives its response filename through argv, loads the inspector's compiled
-module when Elixir/OTP/ERTS match its build (otherwise compiles the same source
-in the child), emits bounded normalized JSON, and validates lockfiles as literal
-AST in the child. It does not evaluate lock
-expressions or create dependency-name atoms in the parent. Unsupported wrappers,
-unverified toolchain pairing, malformed locks and unmodeled dynamic values run
-without reusable evidence. Trusted `mix.exs` code is still code, not a sandbox.
-Locked external checkouts are assumed to correspond to their lock; editable
-sources must be path dependencies or declared inputs.
+Dependency declarations are evaluated through direct Mix project APIs in a
+lazy paired Elixir child. The fixed bootstrap loads the compiled inspector on
+a matching runtime or compiles the same source on a distinct verified runtime.
+The parent and child exchange bounded versioned JSON frames with request IDs
+and a runtime handshake. Project output is separate from the protocol. Lock
+AST is parsed as literals only in the child; aliases, application callbacks and
+runtime configuration are not invoked. Unverified toolchains and unknown
+metadata cannot authorize reuse. Trusted configuration is not a sandbox.
+Locked external checkouts must correspond to their lock; editable sources must
+be path dependencies or declared inputs.
 
 Formatter/Credo configuration and explicit `--dot-formatter` files remain inputs
 even when ignored. Supported literal formatter inputs/subdirectories and Credo
@@ -155,116 +153,72 @@ or bootstrap/force when outputs are not explicitly declared.
 
 ## Configuration observations
 
-Live runs create a lightweight schedule and inspect configurations under the
-same resource budget as other work. An invocation-local memo and local
-`inspection/` records in the v2 store reuse normalized, guarded observations.
-Structural validation of a normalized record is performed on admission to the
-invocation-local memo; its current configuration and dependency guards are
-checked again at every use. The records are replaceable and disposable;
-deleting them causes reinspection, not loss of passing evidence. They contain
-normalized Mix metadata and should not be uploaded as audit records. Unknown
-or malformed observations miss the cache. Actual task inputs, dependencies, materialization and latest evidence
-are still checked at readiness; actual execution is verified afterward.
+Live runs own a shared observation table and a lazy isolated inspector. Equal
+configuration contexts reuse validated normalized metadata in that table or
+in the v2 `inspection/` directory, subject to current configuration and path
+closure guards. Metadata is disposable and never authorizes a task skip by
+itself. Older observation keys cannot match this configuration contract.
 
-Repository inventory is shared only within a dependency observation. A single
-NUL-delimited Git query supplies tracked modes, index stages and untracked
-paths. An absolute literal directory pathspec checks the project scope against
-Git's effective worktree without a separate discovery subprocess. Caller-specific
-ownership, exclusions and gitlink checks still apply. Regular-file content reads
-can also be shared by a configuration guard and validation fingerprint within
-that observation; category views and symlink authorization remain caller-specific.
-Evaluating project code or retrying a snapshot discards both shared inventories
-and content reads. Refinement after evaluation rereads the consumer's file
-contents rather than trusting a previous stat signature, detects removed inputs,
-and rechecks declared workspace invalidators. Task readiness and post-execution
-verification each construct
-a fresh observation. File contents and configuration guards are not replaced by
-a clean-Git shortcut.
-
-The isolated Mix inspector returns the selected dependency graph and the metadata
-of its path projects in the consumer's actual dependency environment and argv.
-It collects path metadata around Mix's dependency loading, not by launching
-standalone Mix inspectors with synthetic dependency environments. Changed or
-unavailable metadata fails closed. Validation hashes current files for each
-selected path root and includes the selected graph in the closure identity.
-This changes closure keys: older v2 evidence remains audit history but will not
-match the new identities.
-
-The resolved path closure is already flat: the parent computes each selected
-path identity as a leaf of the consumer identity, without recursive graph
-traversal or a second dependency-context memo. Conflicting contexts for one
-canonical root still fail closed. The identity domain and digest structure
-are unchanged by this simplification.
-
-The isolated inspector resolves the graph in the same consumer project stack
-entry used to read its metadata. A validated temporary lockfile is applied to
-that entry without a second evaluation of the consumer project.
-
-A standard live prerequisite checks the guarded resolved materialization graph
-and current required paths, without constructing validation identities.
-It cannot authorize a validation skip. The default guard reads the full root
-input surface but does not construct unused validation category hashes. A
-cached-only check under the explicit `inspection_inputs` contract observes
-its declared configuration inputs directly, including current selections of
-formatter child configs. It does not enumerate the Git validation inventory.
-A miss falls back to the complete pre-inspection file observation before
-executing Mix code. The declared input set is also checked before and after
-fresh inspection, including ignored explicit inputs. A configuration guard
-cannot certify validation or replace the full pre-inspection observation. Task
-readiness and verification still observe the complete applicable dependency
-closure independently. A guarded
-configuration hit can use the first file snapshot when its input options already
-match the resolved input surface; fresh project-code evaluation or a changed
-input surface still requires refinement and stability checks. The full path
-configuration guard and validation closure use one current file observation
-with identical configured inputs and declared path scope. Validation projects
-its category hashes from those entries without a second inventory traversal.
-Only the configuration observation and guard digest are stored; the file
-entries are local to one preparation or verification worker. A narrower
-explicit configuration guard does not substitute for the full validation
-fingerprint. The `project_observations` counter measures actual project file
-observation attempts, including retries and refinements. The
-`inspector_process_ms` counter sums elapsed bounded child execution times,
-including process startup and supervision. Concurrent executions can overlap;
-this sum is not an additional wall-time component.
-
-By default, inspection reuse is keyed by the full current observed input surface,
-exact argv/env, toolchain and dependency context. For conventional projects that
-do not inspect arbitrary source/test files in `project/0` or config helpers,
-`impact_policy: [inspection_inputs: []]` opts into a narrower configuration
-contract. The direct guard includes `mix.exs`, `mix.lock`, `config`, the root
-`.formatter.exs` and `.credo.exs`, the inspector's resolved configuration
-paths, and currently selected formatter child configuration files. List all
-additional files or directories read by configuration relative to each
-inspected project, including any other nested formatter/Credo configuration
-read by project code. Unlike the earlier projected guard, incidental nested
-configuration files discovered only by the validation inventory are not
-implicit inspection inputs. Workspace invalidators still apply. This
-contract only narrows configuration inspection, never task fingerprints. The
-list form applies to the entire inspected closure; only use it when the
-contract is valid for all selected path projects, including external projects.
-Prefer per-project declarations in mixed workspaces:
+Configuration is conventional by default: `mix.exs`, `mix.lock`, `config/`,
+root `.formatter.exs` and `.credo.exs`, resolved configuration/lock paths and
+selected formatter child files. Declare all additional configuration reads,
+including ignored paths, per workspace project or canonical external path root:
 
 ```elixir
-impact_policy: [inspection_inputs: %{
-  "apps/api" => [],
-  "apps/worker" => ["priv/config_selection.exs"]
+impact_policy: [extra_config_inputs: %{
+  "apps/worker" => ["priv/config_selection.exs", "VERSION"],
+  "/work/shared" => ["settings.json"]
 }]
 ```
 
-Map keys are exact configured workspace project paths; values are additional
-inputs relative to those projects. An empty list asserts that only the normal
-configuration inputs are needed. Unlisted projects retain the default complete
-input guard, including unlisted transitive and external path dependencies.
-Project IDs resolve through the canonical workspace ownership map. Unknown
-project IDs and invalid values are rejected before taking a store lease.
-Do not opt in for dynamic configuration that reads undeclared inputs. Keep
-external checkout contents consistent with their locks and explicit env contracts.
+Values add inputs relative to the named project, or absolute declared inputs.
+Unlisted projects use the same conventional model, including transitive path
+projects. There is no global list or full-source configuration-guard fallback.
+Workspace invalidators still apply. Validation independently covers actual
+current owned source, test, configuration, lock and dependency inputs. A source
+edit does not by itself invalidate configuration metadata. Reading undeclared
+files or depending on task argv in project configuration is unsupported: move
+such choices to explicit Mix.env/target or effective environment and declare
+any additional reads. Actual executed task argv remains part of task identity.
+
+The isolated service serializes one bounded outstanding request. Its launch
+identity binds the paired executable, bootstrap and effective boot environment.
+`MIX_ENV`, `MIX_TARGET`, `MIX_BUILD_PATH` and `MIX_DEPS_PATH` are request-local.
+The child evaluates with empty `System.argv()`, restores request-local env and
+code paths and stops Mix between requests. Project code must be deterministic,
+request-local and must not leave processes, ETS, persistent terms, loaded apps,
+NIFs, changed VM options or other hidden global state. This is not a universal
+VM reset. Relative startup flags that change meaning with cwd are unsupported.
+Timeouts, malformed or mismatched frames, runtime mismatch and detected reset
+failures close the child; uncertainty cannot supply passing evidence. The
+service retains its reservation through idle time and guardian cleanup and
+can be recycled under pressure or a change of launch identity.
+
+The consumer's resolved Mix graph supplies path-project metadata in the actual
+scoped dependency context. Current canonical root facts are shared in the run
+observation table; Git inventories, file contents and selected snapshots have
+one mutation generation. Detected mutation, writer admission, fresh project
+evaluation and retry advance the generation conservatively. A post-command
+read-start boundary excludes facts that began before that command completed;
+nested observations inherit the minimum. Independent read-only work can reuse
+facts within a generation. External inputs, toolchain files and inherited env
+must remain stable during the invocation except for scheduled and detectable
+mutations. Exact evidence is published only after applicable current inputs
+are verified. A generation is deliberately invocation-wide, so a mutation may
+invalidate unrelated facts as well. No stat-only or clean-Git skip shortcut.
+
+A requested task checks materialization at readiness using the same state as
+its validation decision. A known missing prerequisite yields real acquisition
+and the task is prepared again only after verification. Present prerequisites
+have no command or result occurrence. Advisory plans use existing guarded
+metadata only; a cache miss remains unknown, not an invented prerequisite or
+passing result. They do not start an inspector or take a lease.
 
 ## Leases, ordering and retention
 
 Non-dry runs acquire an atomic local-filesystem `.lease` directory before
-planning/reuse/execution and hold it through finalization/pruning. Contenders
+planning/reuse/execution and hold it through finalization and any write-driven retention. Pure skips with
+no index publication do not trigger a retention scan. Contenders
 retry for up to five seconds, then fail with a busy diagnostic. They cannot run
 outside the lease. Owner tokens and worker capabilities guard publication;
 canceled/dead workers cannot publish late evidence. Read-only plans never acquire

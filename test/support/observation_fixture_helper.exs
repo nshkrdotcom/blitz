@@ -41,7 +41,7 @@ defmodule Blitz.TestSupport.ObservationFixture do
     resolution = Keyword.get(options, :resolution_lockfile, lockfile)
 
     %{
-      "schema" => "blitz-mix-inspection-v2",
+      "schema" => "blitz-mix-inspection-v2-config",
       "status" => "ok",
       "context" => %{"env" => env["MIX_ENV"], "target" => env["MIX_TARGET"] || "host"},
       "toolchain" => %{"elixir" => "fixture", "otp" => "fixture", "erts" => "fixture"},

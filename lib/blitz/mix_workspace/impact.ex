@@ -14,8 +14,8 @@ defmodule Blitz.MixWorkspace.Impact do
   Individual task specifications may override only force, selected projects,
   mapper and mapper key. Runner options use `Blitz.run/2` validation and default
   fail-fast to true. An explicit runner diagnostics choice overrides explain's
-  default trace setting. Dry runs perform bounded inspection without creating
-  evidence, acquiring a write lease or executing the planned commands.
+  default trace setting. Dry runs consult existing observations without starting an inspector, creating
+  evidence, acquiring a write lease or executing planned commands.
 
   Each specification returns its own summary with actual executed/skipped/total
   counts. `executed_results` holds persisted result maps, including non-reusable
@@ -26,8 +26,16 @@ defmodule Blitz.MixWorkspace.Impact do
   """
 
   alias Blitz.{MixWorkspace, Resources, Result, Runner}
-  alias Blitz.MixWorkspace.{Acquisition, DependencyState, ImpactPolicy, ProjectState}
-  alias Blitz.TestState.{FileFingerprint, Git, Hash, Store}
+
+  alias Blitz.MixWorkspace.{
+    Acquisition,
+    DependencyState,
+    ImpactPolicy,
+    InspectorSession,
+    ProjectState
+  }
+
+  alias Blitz.TestState.{FileFingerprint, Git, Hash, Observation, Store}
 
   @type task_spec :: atom() | {atom(), [String.t()]} | {atom(), [String.t()], keyword()}
   @type summary :: %{
@@ -97,6 +105,15 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
+  @doc false
+  def run_workspace!(config, task, args, runner_opts) do
+    opts = ImpactPolicy.options!(force: true, runner_opts: runner_opts)
+    workspace = MixWorkspace.load!(config)
+    specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
+    store = Store.new(workspace.root, opts)
+    with_context(workspace, store, opts, [], &execute_plans(specs, &1), :ordinary)
+  end
+
   defp execute_plans(specs, context) do
     planning_started = System.monotonic_time(:millisecond)
     plans = build_plans(specs, context, :live)
@@ -111,34 +128,39 @@ defmodule Blitz.MixWorkspace.Impact do
     runner_opts = runner_opts(context.opts)
 
     case Runner.run_with_adapter(stages, runner_opts, __MODULE__, context, context.internal_opts) do
-      {:ok, _grouped, outcomes} -> live_summaries(plans, outcomes, runner_opts)
-      {:error, error, _grouped, _outcomes} -> raise error
+      {:ok, _grouped, outcomes} ->
+        if context.ordinary?, do: :ok, else: live_summaries(plans, outcomes, runner_opts)
+
+      {:error, error, _grouped, _outcomes} ->
+        raise error
     end
   end
 
-  defp with_context(workspace, store, opts, internal_opts, fun) do
+  defp with_context(workspace, store, opts, internal_opts, fun, mode \\ :impact) do
     started = System.monotonic_time(:millisecond)
     memo = :ets.new(:blitz_impact_context, [:set, :public])
     provider = Keyword.get(internal_opts, :provider, Resources)
     ceilings = opts |> Keyword.get(:runner_opts, []) |> Keyword.get(:budget, [])
 
     capacity =
-      if is_nil(store.lease) do
+      if is_nil(store.lease) and mode != :ordinary do
         if is_atom(provider), do: provider.detect(ceilings), else: provider.detect.(ceilings)
       end
 
     context = %{
       workspace: workspace,
+      ordinary?: mode == :ordinary,
       store: store,
       opts: opts,
       memo: memo,
       counters: memo,
+      inherited_env: System.get_env(),
       entries: %{},
       inspection_available?: true,
       internal_opts: internal_opts,
       planning_capacity: capacity,
       git:
-        if(store.lease,
+        if(store.lease || mode == :ordinary,
           do: %{},
           else: Git.metadata(workspace.root, counters: memo, store_dir: store.root)
         )
@@ -147,6 +169,7 @@ defmodule Blitz.MixWorkspace.Impact do
     try do
       fun.(context)
     after
+      InspectorSession.close(memo)
       emit_metrics(context, started)
       :ets.delete(memo)
     end
@@ -160,7 +183,12 @@ defmodule Blitz.MixWorkspace.Impact do
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,
+      :inspector_requests,
+      :inspector_cache_hits,
+      :inspector_faults,
+      :inspector_recycles,
       :inspector_process_ms,
+      :inspector_request_ms,
       :planning_ms
     ]
 
@@ -212,11 +240,20 @@ defmodule Blitz.MixWorkspace.Impact do
           Enum.map(entries, &initial_entry(&1, context))
         end
 
-      conditional = preflight_entries(entries, context, mode, config.preflight?)
+      conditional =
+        if mode == :advisory and config.preflight? do
+          entries
+          |> Enum.filter(&match?({:missing, _}, prerequisites(&1.command, &1.state)))
+          |> Enum.map(&initial_preflight(&1, context))
+        else
+          []
+        end
 
       stages =
-        [{:deps_get, conditional}, {task, entries}]
-        |> Enum.reject(fn {_name, entries} -> entries == [] end)
+        if(conditional == [],
+          do: [{task, entries}],
+          else: [{:deps_get, conditional}, {task, entries}]
+        )
         |> Enum.map(fn {name, entries} ->
           %{
             task: name,
@@ -240,14 +277,6 @@ defmodule Blitz.MixWorkspace.Impact do
     end)
   end
 
-  defp preflight_entries(_entries, _context, _mode, false), do: []
-
-  defp preflight_entries(entries, context, :live, true),
-    do: Enum.map(entries, &live_preflight(&1, context))
-
-  defp preflight_entries(entries, context, _mode, true),
-    do: Enum.map(entries, &initial_preflight(&1, context))
-
   defp initial_command(context, spec_index, project, task, args, opts, mode) do
     original =
       if mode == :live,
@@ -264,31 +293,10 @@ defmodule Blitz.MixWorkspace.Impact do
       opts: opts,
       original: original,
       command: command,
-      conditional?: false,
-      required?: true,
       state: %{status: :unknown, dependency_roots: []},
       decision: nil,
       classification: nil
     }
-  end
-
-  # Live scheduling has no provisional evidence decisions. Until a ready
-  # observation resolves the scope, an occurrence may be a writer.
-  defp live_preflight(dependent, context) do
-    original =
-      if context.workspace.tasks[:deps_get],
-        do: MixWorkspace.placeholder_command(context.workspace, dependent.project, :deps_get, []),
-        else: dependent.command
-
-    %{
-      dependent
-      | task: :deps_get,
-        original: original,
-        command: original,
-        conditional?: true,
-        required?: false
-    }
-    |> Map.put(:dependent, Map.drop(dependent, [:state, :decision, :classification]))
   end
 
   defp initial_entry(entry, context) do
@@ -298,62 +306,28 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp initial_preflight(dependent, context) do
-    materialization = prerequisites(dependent.command, dependent.state)
-    required? = match?({:missing, _}, materialization)
-    config = context.workspace.tasks[:deps_get]
+    entry = acquisition_entry(dependent, dependent.state, context)
+    state = initial_snapshot(entry, context)
+    validate_preflight_scope!(dependent.state, entry.command, state)
+    decision = acquisition_decision(entry, state, context)
+    %{entry | state: state, decision: decision, classification: decision.classification}
+  end
 
-    original =
-      cond do
-        required? -> Acquisition.build!(context.workspace, dependent.command, dependent.state)
-        config -> MixWorkspace.command(context.workspace, dependent.project, :deps_get, [])
-        true -> dependent.command
-      end
+  defp acquisition_entry(dependent, state, context) do
+    original = Acquisition.build!(context.workspace, dependent.command, state)
+    command = mapped!(original, dependent.opts)
+    %{dependent | task: :deps_get, original: original, command: command}
+  end
 
-    command = if required?, do: mapped!(original, dependent.opts), else: original
-
-    entry = %{
-      dependent
-      | task: :deps_get,
-        original: original,
-        command: command,
-        conditional?: true,
-        required?: required?
-    }
-
-    entry = Map.put(entry, :dependent, Map.drop(dependent, [:state, :decision, :classification]))
-
-    decision =
-      if required? do
-        fetch_state = initial_snapshot(entry, context)
-        validate_preflight_scope!(dependent.state, command, fetch_state)
-
-        decide(entry, fetch_state, context)
-        |> preflight_decision()
-        |> Map.merge(%{
-          decision: :run,
-          coverage_source: :prerequisite,
-          reason: "dependency materialization is required",
-          occurrence?: true
-        })
-      else
-        %{
-          dependent.decision
-          | command: command,
-            task: :deps_get,
-            decision: :skip,
-            reason: prerequisite_reason(materialization),
-            coverage_source: :prerequisite
-        }
-        |> Map.put(:occurrence?, false)
-        |> Map.put(:deferred?, match?({:unknown, _}, materialization))
-      end
-
-    classification =
-      if required?,
-        do: decision.classification,
-        else: %{kind: :acquisition, task: :deps_get, reusable?: false, reason: nil}
-
-    %{entry | decision: decision, classification: classification}
+  defp acquisition_decision(entry, state, context) do
+    entry
+    |> decide(state, context)
+    |> preflight_decision()
+    |> Map.merge(%{
+      decision: :run,
+      coverage_source: :prerequisite,
+      reason: "dependency materialization is required"
+    })
   end
 
   defp execution_inputs(plans) do
@@ -445,99 +419,76 @@ defmodule Blitz.MixWorkspace.Impact do
   defp scoped_writer?(state, _classification, _own, _root), do: state.status == :ok
 
   defp opaque_callbacks?(entry, workspace) do
-    entries = [entry | if(entry.conditional?, do: [entry.dependent], else: [])]
+    config = workspace.tasks[entry.task]
+    tasks = if config && config.preflight?, do: [entry.task, :deps_get], else: [entry.task]
 
-    Enum.any?(entries, fn candidate ->
-      config = workspace.tasks[candidate.task]
+    Enum.any?(tasks, fn task ->
+      config = workspace.tasks[task]
       env = if config, do: config.env
       opaque_env? = (is_function(env) or is_tuple(env)) and is_nil(config.cache_key)
 
       opaque_mapper? =
-        not is_nil(candidate.opts[:command_mapper]) and
-          is_nil(candidate.opts[:command_mapper_cache_key])
+        not is_nil(entry.opts[:command_mapper]) and
+          is_nil(entry.opts[:command_mapper_cache_key])
 
       (opaque_env? or opaque_mapper?) and not (is_map(config) and config.read_only?)
     end)
   end
 
   @doc false
+  def prepare(item, %{ordinary?: true} = context) do
+    prepare_task(Map.fetch!(context.entries, item.index), item, context)
+  end
+
   def prepare(item, context) do
     Store.with_worker(context.store, fn store ->
       context = %{context | store: store}
       entry = Map.fetch!(context.entries, item.index)
 
-      if entry.conditional?,
-        do: prepare_preflight(entry, context),
-        else: prepare_task(entry, context)
+      prepare_task(entry, item, context)
     end)
   end
 
-  defp prepare_task(entry, context) do
+  defp prepare_task(entry, item, context) do
     entry = refresh_command(entry, context)
     state = ready_snapshot(entry, context)
-    decision = decide(entry, state, context)
-    metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
-    explain(decision, entry.opts)
+    config = MixWorkspace.task_config!(context.workspace, entry.task)
 
-    if decision.decision == :skip do
-      {:skip, metadata}
+    if config.preflight? and match?({:missing, _}, prerequisites(entry.command, state)) do
+      if Map.get(item, :prerequisite_done?, false) do
+        Mix.raise("dependency materialization remains missing after acquisition")
+      end
+
+      prepare_acquisition(entry, state, context)
     else
-      {:run, entry.command, metadata}
+      decision = decide(entry, state, context)
+      metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
+      explain(decision, entry.opts)
+
+      if decision.decision == :skip,
+        do: {:skip, metadata},
+        else: {:run, entry.command, metadata}
     end
   end
 
-  defp prepare_preflight(entry, context) do
-    dependent = refresh_command(entry.dependent, context)
-    state = prerequisite_snapshot(dependent, context)
-    status = prerequisites(dependent.command, state)
+  defp prepare_acquisition(dependent, state, context) do
+    entry = acquisition_entry(dependent, state, context)
+    fetch_state = ready_snapshot(entry, context)
+    validate_preflight_scope!(state, entry.command, fetch_state)
+    decision = acquisition_decision(entry, fetch_state, context)
 
-    case status do
-      {:missing, _reasons} ->
-        original = Acquisition.build!(context.workspace, dependent.command, state)
-        command = mapped!(original, entry.opts)
-        entry = %{entry | original: original, command: command, required?: true}
-        fetch_state = ready_snapshot(entry, context)
-        validate_preflight_scope!(state, command, fetch_state)
-        decision = decide(entry, fetch_state, context) |> preflight_decision()
+    metadata = %{
+      entry: entry,
+      state: fetch_state,
+      decision: decision,
+      occurrence?: true,
+      dependent: dependent,
+      required_preflight?: true,
+      prerequisite?: true
+    }
 
-        decision = %{
-          decision
-          | decision: :run,
-            coverage_source: :prerequisite,
-            reason: "dependency materialization is required"
-        }
-
-        metadata = %{
-          entry: entry,
-          state: fetch_state,
-          decision: decision,
-          occurrence?: true,
-          dependent: dependent,
-          required_preflight?: true
-        }
-
-        explain(decision, entry.opts)
-        {:run, command, metadata}
-
-      _ ->
-        metadata = %{
-          entry: entry,
-          state: state,
-          occurrence?: false,
-          decision: %{
-            decision: :skip,
-            classification: %{kind: :acquisition, task: :deps_get, reusable?: false},
-            task: :deps_get,
-            command: entry.command,
-            task_state_hash: nil,
-            coverage_source: :prerequisite,
-            reason: prerequisite_reason(status)
-          }
-        }
-
-        if match?({:unknown, _}, status), do: explain(metadata.decision, entry.opts)
-        {:skip, metadata}
-    end
+    explain(decision, entry.opts)
+    {:run_prerequisite, entry.command, metadata}
   end
 
   defp preflight_decision(%{classification: %{kind: :acquisition}} = decision), do: decision
@@ -569,15 +520,49 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   @doc false
+  def inspector_retained?(context), do: InspectorSession.retained?(context.memo)
+
+  @doc false
+  def close_inspector(context), do: InspectorSession.close(context.memo)
+
+  @doc false
+  def before_command(metadata, %{ordinary?: true} = context) do
+    invalidate_writer(metadata, context)
+  end
+
   def before_command(metadata, context) do
     Store.with_worker(context.store, fn store ->
       context = %{context | store: store}
       revoke_before_attempt!(metadata, context)
-      :ok
+      invalidate_writer(metadata, context)
     end)
   end
 
+  defp invalidate_writer(metadata, context) do
+    if metadata.decision.classification.kind in [:writer, :opaque_writer, :acquisition] do
+      Observation.invalidate(observation_cache: context.memo)
+    end
+
+    :ok
+  end
+
   @doc false
+  def finish(item, result, metadata, %{ordinary?: true} = context) do
+    metadata = metadata || fallback_metadata(item, context)
+    context = Map.put(context, :observation_minimum, Observation.boundary(context.memo))
+    post_state = fresh_snapshot(metadata.entry, context)
+    result = verify_prerequisite(result, metadata, post_state, context)
+    post = decide(metadata.entry, post_state, context, false)
+
+    changed? =
+      metadata.decision.input_state_hash != post.input_state_hash or post_state.status != :ok
+
+    if changed?, do: Observation.invalidate(observation_cache: context.memo)
+    metadata = Map.put(metadata, :observation_changed?, changed?)
+
+    if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
+  end
+
   def finish(item, result, metadata, context) do
     Store.with_worker(context.store, fn store ->
       context = %{context | store: store}
@@ -596,6 +581,7 @@ defmodule Blitz.MixWorkspace.Impact do
     pre = metadata.decision
     # Verify the actual invocation; do not evaluate a callback a second time.
     post_entry = entry
+    context = Map.put(context, :observation_minimum, Observation.boundary(context.memo))
     post_state = fresh_snapshot(post_entry, context)
     post = decide(post_entry, post_state, context, false)
     result = verify_prerequisite(result, metadata, post_state, context)
@@ -607,7 +593,9 @@ defmodule Blitz.MixWorkspace.Impact do
     record = result_record(context.store, result, metadata, post_state, reusable?, key, reason)
     git = result_git_metadata(context)
     record = Store.record!(context.store, Map.merge(record, git))
-    metadata = Map.put(metadata, :record, record)
+    changed? = pre.input_state_hash != post.input_state_hash or post_state.status != :ok
+    if changed?, do: Observation.invalidate(observation_cache: context.memo)
+    metadata = Map.merge(metadata, %{record: record, observation_changed?: changed?})
     if Result.failed?(result), do: {:error, result, metadata}, else: {:ok, result, metadata}
   end
 
@@ -680,7 +668,7 @@ defmodule Blitz.MixWorkspace.Impact do
       {command, state} =
         if Map.get(metadata, :required_preflight?, false) do
           dependent = metadata.dependent
-          {dependent.command, prerequisite_snapshot(dependent, context)}
+          {dependent.command, ready_snapshot(dependent, context)}
         else
           {metadata.entry.command, post_state}
         end
@@ -694,7 +682,18 @@ defmodule Blitz.MixWorkspace.Impact do
                 "dependency acquisition exited successfully but required artifacts are missing: #{inspect(reasons)}"
           }
 
-        _ ->
+        {:unknown, reason} ->
+          if Map.get(metadata, :required_preflight?, false) do
+            %{
+              result
+              | failure_kind: :startup_error,
+                failure_reason: "dependency acquisition could not be verified: #{inspect(reason)}"
+            }
+          else
+            result
+          end
+
+        {:ok, :present} ->
           result
       end
     else
@@ -835,9 +834,16 @@ defmodule Blitz.MixWorkspace.Impact do
 
     {command_hash, env_hash} =
       if context.inspection_available? do
-        ImpactPolicy.command_identity(entry.command, state)
+        ImpactPolicy.command_identity(entry.command, state,
+          memo: context.memo,
+          inherited_env: context.inherited_env
+        )
       else
-        {nil, Hash.hash("effective-env", entry.command.env)}
+        {nil,
+         Hash.hash(
+           "effective-env",
+           InspectorSession.effective_env(entry.command, inherited_env: context.inherited_env)
+         )}
       end
 
     git_known? =
@@ -855,7 +861,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     task_hash =
       if known? do
-        Hash.hash("task-state", %{
+        Hash.hash("task-state-config", %{
           workspace: workspace_hash,
           project: project_hash,
           command: command_hash,
@@ -1046,12 +1052,7 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp refresh_command(entry, context) do
-    original =
-      if entry.conditional? do
-        entry.original
-      else
-        MixWorkspace.command(context.workspace, entry.project, entry.task, entry.args)
-      end
+    original = MixWorkspace.command(context.workspace, entry.project, entry.task, entry.args)
 
     %{entry | original: original, command: mapped!(original, entry.opts)}
   end
@@ -1097,8 +1098,10 @@ defmodule Blitz.MixWorkspace.Impact do
           inspection_command: originals,
           store_dir: context.store.root,
           inspection_store: context.store,
-          inspection_inputs: inspection_inputs(first.opts),
+          extra_config_inputs: extra_config_inputs(first.opts),
           memo: context.memo,
+          observation_cache: context.memo,
+          inherited_env: context.inherited_env,
           counters: context.counters,
           planning_capacity: context.planning_capacity,
           workspace_invalidators: invalidator_paths(context.workspace, first.opts)
@@ -1135,27 +1138,17 @@ defmodule Blitz.MixWorkspace.Impact do
     add_aggregate_docs(state, entry, context, opts)
   end
 
-  defp prerequisite_snapshot(entry, context) do
-    if context.inspection_available? and ImpactPolicy.standard_task(entry.command) do
-      DependencyState.materialization_snapshot(
-        context.workspace,
-        entry.command,
-        observation_opts(entry, context, [])
-      )
-    else
-      # Custom commands own their prerequisite contract and use the full
-      # observation to establish whether that contract is known.
-      fresh_snapshot(entry, context)
-    end
-  end
-
   defp observation_opts(entry, context, extra_opts) do
     [
       store_dir: context.store.root,
       inspection_store: context.store,
-      inspection_inputs: inspection_inputs(entry.opts),
+      extra_config_inputs: extra_config_inputs(entry.opts),
       workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
       memo: context.memo,
+      observation_cache: context.memo,
+      session_owner: context.memo,
+      inherited_env: context.inherited_env,
+      observation_minimum: Map.get(context, :observation_minimum, 0),
       counters: context.counters,
       inspection_command: inspection_command(entry)
     ]
@@ -1165,8 +1158,10 @@ defmodule Blitz.MixWorkspace.Impact do
 
   # An internal advisory caller may supply the same observation boundary as
   # ProjectState.snapshot/3. Live evidence can only use the real inspector.
+  defp advisory_inspection_opts(%{ordinary?: true}), do: []
+
   defp advisory_inspection_opts(%{store: %{lease: nil}, internal_opts: opts}),
-    do: Keyword.take(opts, [:inspector])
+    do: Keyword.merge([cached_only?: true, session_owner: nil], Keyword.take(opts, [:inspector]))
 
   defp advisory_inspection_opts(_context), do: []
 
@@ -1220,15 +1215,8 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
-  defp prerequisite_reason({:ok, :present}), do: "no dependency preflight needed"
-
-  defp prerequisite_reason({:missing, reasons}),
-    do: "missing dependency materialization: #{inspect(reasons)}"
-
-  defp prerequisite_reason({:unknown, reason}), do: "bootstrap uncertainty: #{inspect(reason)}"
-
-  defp inspection_inputs(opts),
-    do: ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))[:inspection_inputs]
+  defp extra_config_inputs(opts),
+    do: ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))[:extra_config_inputs]
 
   defp invalidator_paths(workspace, opts) do
     policy = ImpactPolicy.policy!(Keyword.get(opts, :impact_policy, []))
@@ -1332,7 +1320,9 @@ defmodule Blitz.MixWorkspace.Impact do
       actual =
         outcomes
         |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.map(&elem(&1, 1))
+        |> Enum.flat_map(fn {_index, outcome} ->
+          Map.get(outcome, :prerequisites, []) ++ [outcome]
+        end)
         |> Enum.filter(fn outcome ->
           meta = outcome[:metadata]
 

@@ -100,29 +100,26 @@ defmodule Blitz.IdentityTest do
     assert is_nil(FileFingerprint.path_tree(root, opts))
   end
 
-  test "a complete path observation projects the exact same categories without a second walk", %{
-    root: root
-  } do
-    File.mkdir_p!(Path.join(root, "custom_src"))
-    source = Path.join(root, "custom_src/value.ex")
-    File.write!(source, "original")
-    counters = :ets.new(:view_counts, [:set, :public])
-    opts = [source_paths: ["custom_src"], counters: counters]
+  test "shared observations respect the terminal read boundary", %{root: root} do
+    File.mkdir_p!(Path.join(root, "lib"))
+    source = Path.join(root, "lib/value.ex")
+    File.write!(source, "one")
+    cache = :ets.new(:shared_observation, [:set, :public])
+    counters = :ets.new(:counts, [:set, :public])
+    opts = [observation_cache: cache, counters: counters]
+    initial = FileFingerprint.project(root, ".", opts)
+    count = :ets.lookup_element(counters, :file_opens, 2)
+    assert FileFingerprint.project(root, ".", opts) == initial
+    assert :ets.lookup_element(counters, :file_opens, 2) == count
 
-    assert {:ok, observation} = FileFingerprint.path_observation(root, opts)
-    projected = FileFingerprint.project_from_observation(observation, ".")
-    assert projected.status == :ok
-    assert projected.files_hash == observation.hash
-    assert :ets.lookup_element(counters, :project_observations, 2) == 1
-    assert projected == FileFingerprint.project(root, ".", opts)
-    assert :ets.lookup_element(counters, :project_observations, 2) == 2
+    File.write!(source, "two")
+    boundary = Blitz.TestState.Observation.boundary(cache)
 
-    File.write!(source, "changed content")
-    assert {:ok, current} = FileFingerprint.path_observation(root, opts)
-    refute current.hash == observation.hash
+    current =
+      FileFingerprint.project(root, ".", Keyword.put(opts, :observation_minimum, boundary))
 
-    refute FileFingerprint.project_from_observation(current, ".").source_hash ==
-             projected.source_hash
+    refute current.source_hash == initial.source_hash
+    assert :ets.lookup_element(counters, :file_opens, 2) > count
   end
 
   @tag skip:
@@ -152,12 +149,7 @@ defmodule Blitz.IdentityTest do
     ]
 
     full = FileFingerprint.project(root, ".", opts)
-    all_files = FileFingerprint.project(root, ".", opts ++ [inspection_projection: :all_files])
     assert full.status == :ok
-    assert all_files.status == :ok
-    assert all_files.entries == full.entries
-    assert all_files.files_hash == full.files_hash
-    refute Map.has_key?(all_files, :source_hash)
 
     :ets.insert(counters, {:git_subprocesses, 0})
     config = FileFingerprint.configuration_inputs(root, [], opts)

@@ -1,6 +1,6 @@
-# Project evaluation runs only in a disposable companion Elixir VM. Project input never
-# reaches the caller as executable code or Erlang terms. Do not add environment
-# reads, task invocation, application startup, or lock evaluation here.
+# Project evaluation stays in the run-owned companion VM. Project input never
+# reaches the caller as executable code or Erlang terms. Only request-local Mix
+# application state and explicit child environment are set here.
 defmodule Blitz.MixWorkspace.IsolatedInspector do
   @moduledoc false
 
@@ -8,7 +8,7 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
   alias Mix.Dep.{Converger, Loader}
   alias Mix.ProjectStack
 
-  @schema "blitz-mix-inspection-v2"
+  @schema "blitz-mix-inspection-v2-config"
   @limit 8 * 1024 * 1024
 
   @compiled_runtime %{
@@ -22,42 +22,143 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
   @doc false
   def compiled_runtime, do: @compiled_runtime
 
+  @protocol "blitz-inspector-session-1"
+
   @doc false
-  def main(response, request) do
-    result =
-      try do
-        request = Map.put(request, "response_path", response)
+  def serve(directory) do
+    System.argv([])
+    Mix.start()
+    :ok = Application.stop(:mix)
+    handshake = Path.join(directory, "handshake.json")
 
-        true = request["schema"] == @schema
-        System.argv(request["args"])
+    File.write!(
+      handshake <> ".tmp",
+      JSON.encode!(%{"protocol" => @protocol, "runtime" => compiled_runtime()}),
+      [:exclusive]
+    )
+
+    File.rename!(handshake <> ".tmp", handshake)
+    loop(directory, 0)
+  end
+
+  defp loop(directory, previous_id) do
+    path = Path.join(directory, "request.json")
+
+    case File.stat(path) do
+      {:error, :enoent} ->
+        Process.sleep(5)
+        loop(directory, previous_id)
+
+      {:ok, %{type: :regular, size: size}} when size <= @limit ->
+        %{
+          "protocol" => @protocol,
+          "id" => id,
+          "root" => root,
+          "environment" => env,
+          "request" => request
+        } = path |> File.read!() |> JSON.decode!()
+
+        true = is_integer(id) and id > previous_id
+        true = is_binary(root) and is_map(env) and is_map(request)
+        File.rm!(path)
+        response = Path.join([directory, Integer.to_string(id), "response.json"])
+        result = evaluate_request(root, env, Map.put(request, "response_path", response))
+        frame = %{"protocol" => @protocol, "id" => id, "response" => result}
+        bytes = JSON.encode!(frame)
+
+        bytes =
+          if byte_size(bytes) <= @limit,
+            do: bytes,
+            else: JSON.encode!(%{frame | "response" => unknown("response_too_large")})
+
+        File.write!(response <> ".tmp", bytes, [:binary, :exclusive])
+        File.rename!(response <> ".tmp", response)
+        loop(directory, id)
+
+      _other ->
+        raise "invalid inspector request frame"
+    end
+  end
+
+  defp evaluate_request(root, env, request) do
+    previous_env = System.get_env()
+
+    requested_env =
+      Enum.reduce(env, previous_env, fn
+        {key, nil}, acc -> Map.delete(acc, key)
+        {key, value}, acc -> Map.put(acc, key, value)
+      end)
+
+    previous_path = :code.get_path()
+    previous_modules = Map.new(:code.all_loaded())
+    previous_required = Code.required_files()
+    previous_apps = Application.started_applications()
+
+    try do
+      Enum.each(env, &set_environment/1)
+
+      File.cd!(root, fn ->
         Mix.start()
-        set_context(request)
+        evaluate(request)
+      end)
+    after
+      # Stopping Mix resets the project stack, task/dependency caches and
+      # context via its own application lifecycle, not private ETS tables.
+      true = is_nil(Mix.Project.get())
+      :ok = Application.stop(:mix)
+      true = System.get_env() == requested_env
+      Enum.each(env, fn {key, _value} -> set_environment({key, previous_env[key]}) end)
+      true = :code.set_path(previous_path)
+      Code.unrequire_files(Code.required_files() -- previous_required)
+      purge_request_modules(previous_modules, previous_path)
+      true = Enum.sort(Application.started_applications()) == Enum.sort(previous_apps)
+    end
+  end
 
-        Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
-          {data, lock} = project(Mix.Project.config(), request)
-          materialization = materialization(data["declarations"], lock, data["paths"], request)
-          Map.put(data, "materialization", materialization)
-        end)
-      rescue
-        error -> unknown("inspection_failed:" <> Atom.to_string(error.__struct__))
-      catch
-        :throw, {:unknown, reason} -> unknown(reason)
-        _kind, _reason -> unknown("inspection_failed")
+  defp set_environment({key, nil}), do: System.delete_env(key)
+  defp set_environment({key, value}), do: System.put_env(key, value)
+
+  defp purge_request_modules(previous, paths) do
+    Enum.each(:code.all_loaded(), fn {module, location} ->
+      case Map.fetch(previous, module) do
+        {:ok, ^location} ->
+          :ok
+
+        {:ok, _different} ->
+          raise "configuration replaced an existing module"
+
+        :error ->
+          unless is_list(location) and :filename.dirname(location) in paths do
+            true = :code.soft_purge(module)
+            true = :code.delete(module)
+            true = :code.soft_purge(module)
+          end
       end
+    end)
+  end
 
-    encoded = JSON.encode!(result)
+  defp evaluate(request) do
+    try do
+      true = request["schema"] == @schema
+      System.argv([])
+      set_context(request)
 
-    encoded =
-      if byte_size(encoded) <= @limit,
-        do: encoded,
-        else: JSON.encode!(unknown("response_too_large"))
-
-    File.write!(response, encoded, [:binary, :exclusive])
+      Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
+        {data, lock} = project(Mix.Project.config(), request)
+        materialization = materialization(data["declarations"], lock, data["paths"], request)
+        Map.put(data, "materialization", materialization)
+      end)
+    rescue
+      error -> unknown("inspection_failed:" <> Atom.to_string(error.__struct__))
+    catch
+      :throw, {:unknown, reason} -> unknown(reason)
+      _kind, _reason -> unknown("inspection_failed")
+    end
   end
 
   defp set_context(request) do
     if env = request["mix_env"], do: Mix.env(String.to_atom(env))
-    if target = request["mix_target"], do: Mix.target(String.to_atom(target))
+    Mix.target(String.to_atom(request["mix_target"] || "host"))
   end
 
   defp project(config, request) do
@@ -819,7 +920,7 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
     before = project_digest(mixfile)
 
     # Mix changes Mix.env independently of the process's MIX_ENV. Retain the
-    # actual consumer argv and scope system_env as Mix's loader does.
+    # canonical configuration argv and scope system_env as Mix's loader does.
     project =
       Loader.with_system_env(dependency, fn ->
         read_path_project(dependency, root, lock, request)

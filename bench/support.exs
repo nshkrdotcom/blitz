@@ -572,6 +572,23 @@ defmodule Blitz.Bench do
     apply(Impact, :run_many!, [config, specs, [force: force]])
   end
 
+  defp run_impact(
+         config,
+         specs,
+         %{
+           mode: "nominal",
+           diagnostics: "off",
+           estimates: "defaults",
+           cpu: nil,
+           memory_mib: nil,
+           telemetry: false
+         },
+         _sink,
+         force
+       ) do
+    apply(Impact, :run_many!, [config, specs, [force: force]])
+  end
+
   defp run_impact(config, specs, opts, sink, force) do
     apply(Impact, :run_many_internal!, [
       config,
@@ -883,7 +900,12 @@ defmodule Blitz.Bench do
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,
+      :inspector_requests,
+      :inspector_cache_hits,
+      :inspector_faults,
+      :inspector_recycles,
       :inspector_process_ms,
+      :inspector_request_ms,
       :planning_ms,
       :index_reads,
       :index_writes,

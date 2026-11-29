@@ -299,9 +299,7 @@ defmodule Blitz.MixWorkspacePreflightTest do
           tasks: [help: [args: ["help"], mix_env: :dev, resources: [cpu: 1, memory_mib: 128]]]
         )
 
-      assert_raise Mix.Error, ~r/dependency prerequisites are missing/, fn ->
-        MixWorkspace.plan(workspace, :help)
-      end
+      assert [%{task: :help}] = MixWorkspace.plan(workspace, :help)
 
       assert :ok =
                MixWorkspace.run!(workspace, :help, [],
