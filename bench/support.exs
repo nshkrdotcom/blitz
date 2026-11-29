@@ -879,6 +879,7 @@ defmodule Blitz.Bench do
     inputs = [
       :file_opens,
       :file_bytes,
+      :project_observations,
       :tree_visits,
       :git_subprocesses,
       :inspector_subprocesses,

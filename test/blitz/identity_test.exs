@@ -78,6 +78,31 @@ defmodule Blitz.IdentityTest do
     assert is_nil(FileFingerprint.path_tree(root, opts))
   end
 
+  test "a complete path observation projects the exact same categories without a second walk", %{
+    root: root
+  } do
+    File.mkdir_p!(Path.join(root, "custom_src"))
+    source = Path.join(root, "custom_src/value.ex")
+    File.write!(source, "original")
+    counters = :ets.new(:view_counts, [:set, :public])
+    opts = [source_paths: ["custom_src"], counters: counters]
+
+    assert {:ok, observation} = FileFingerprint.path_observation(root, opts)
+    projected = FileFingerprint.project_from_observation(observation, ".")
+    assert projected.status == :ok
+    assert projected.files_hash == observation.hash
+    assert :ets.lookup_element(counters, :project_observations, 2) == 1
+    assert projected == FileFingerprint.project(root, ".", opts)
+    assert :ets.lookup_element(counters, :project_observations, 2) == 2
+
+    File.write!(source, "changed content")
+    assert {:ok, current} = FileFingerprint.path_observation(root, opts)
+    refute current.hash == observation.hash
+
+    refute FileFingerprint.project_from_observation(current, ".").source_hash ==
+             projected.source_hash
+  end
+
   test "nonrepo traversal prunes artifacts and nested ownership before reading", %{root: root} do
     for path <- ["_build/a", "deps/a", "doc/a", "apps/nested", "docs", "test", "fixtures"] do
       File.mkdir_p!(Path.join(root, path))

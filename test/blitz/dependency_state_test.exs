@@ -21,10 +21,12 @@ defmodule Blitz.DependencyStateTest do
     fixture(root, "b", [{:c, path: "../c"}])
     fixture(root, "c", [])
     workspace = workspace(root, ["a", "b", "c"])
-    options = [memo: :ets.new(:two_hop_inspections, [:set, :public]), inspection_inputs: []]
+    memo = :ets.new(:two_hop_inspections, [:set, :public])
+    options = [memo: memo, counters: memo, inspection_inputs: []]
     effective = command(root, "a")
     original = ProjectState.snapshot(workspace, effective, options)
     assert original.status == :ok
+    assert :ets.lookup_element(memo, :inspector_subprocesses, 2) == 1
     assert original.local_dependencies == ["b"]
     assert length(original.dependency_roots) == 3
     hash = ProjectState.task_hash(original, :test)
@@ -32,9 +34,11 @@ defmodule Blitz.DependencyStateTest do
     changed = ProjectState.snapshot(workspace, effective, options)
     refute hash == ProjectState.task_hash(changed, :test)
     assert original.dependency_declaration_hash == changed.dependency_declaration_hash
+    assert :ets.lookup_element(memo, :inspector_subprocesses, 2) == 1
     File.write!(Path.join(root, "b/mix.lock"), "%{}\n# lock bytes changed\n")
     lock_changed = ProjectState.snapshot(workspace, effective, options)
     refute changed.dependency_declaration_hash == lock_changed.dependency_declaration_hash
+    assert :ets.lookup_element(memo, :inspector_subprocesses, 2) == 2
     File.mkdir_p!(Path.join(root, "c/config"))
     File.write!(Path.join(root, "c/config/config.exs"), "import Config\n")
 
@@ -59,7 +63,12 @@ defmodule Blitz.DependencyStateTest do
     assert initial.status == :ok
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
-    :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}, {:file_opens, 0}])
+    :ets.insert(counters, [
+      {:git_subprocesses, 0},
+      {:inspector_subprocesses, 0},
+      {:file_opens, 0},
+      {:project_observations, 0}
+    ])
 
     warm = ProjectState.snapshot(workspace, command, opts)
     assert warm.status == :ok
@@ -67,8 +76,14 @@ defmodule Blitz.DependencyStateTest do
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
     assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
     assert :ets.lookup_element(counters, :file_opens, 2) == 4
+    assert :ets.lookup_element(counters, :project_observations, 2) == 2
 
-    :ets.insert(counters, [{:git_subprocesses, 0}, {:inspector_subprocesses, 0}, {:file_opens, 0}])
+    :ets.insert(counters, [
+      {:git_subprocesses, 0},
+      {:inspector_subprocesses, 0},
+      {:file_opens, 0},
+      {:project_observations, 0}
+    ])
 
     materialized = DependencyState.materialization_snapshot(workspace, command, opts)
     assert materialized.status == :ok
@@ -76,6 +91,7 @@ defmodule Blitz.DependencyStateTest do
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 0
     assert :ets.lookup_element(counters, :git_subprocesses, 2) == 2
     assert :ets.lookup_element(counters, :file_opens, 2) == 4
+    assert :ets.lookup_element(counters, :project_observations, 2) == 2
     refute Map.has_key?(materialized, :files_hash)
     refute Map.has_key?(materialized, :dependency_hash)
 

@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   avoiding separate child VM launches for its transitive path projects. Guard
   configured path inputs and keep readiness/verification observations separate.
   Existing v2 closure keys are invalidated by the corrected dependency context.
+- Share the complete current path-dependency observation between the inspection
+  guard and validation identity within one worker, avoiding duplicate file
+  enumeration and all-files hashing. Preserve independent readiness and
+  verification boundaries and full fingerprints under narrower guard policies.
 - **Breaking:** use one validated v2 exact-state index, structural JSON,
   pending/failure revocation and exclusive local store writes. Old v1 state
   is not reused or modified; explicit store roots use a v2 subdirectory.

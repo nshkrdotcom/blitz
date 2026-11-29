@@ -14,7 +14,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   @spec inspect(Command.t(), keyword()) :: {:ok, map()} | {:unknown, term()}
   def inspect(command, opts \\ []) do
-    case observe(command, opts) do
+    case observe(command, Keyword.put(opts, :materialization_only?, true)) do
       {:ok, observation, _origin} -> {:ok, observation}
       {:unknown, _reason} = unknown -> unknown
     end
@@ -22,19 +22,18 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   @doc false
   @spec observe(Command.t(), keyword()) ::
-          {:ok, map(), :fresh | {:cached, map()}} | {:unknown, term()}
+          {:ok, map(), :fresh | {:cached, map(), map()}} | {:unknown, term()}
   def observe(command, opts) do
     with :ok <- explicit_context(command),
          {:ok, pair} <- toolchain(command),
          {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
          {:ok, restriction} <- acquisition_restriction(command.args) do
-      cache_key = cache_key(command, root, pair, restriction, opts)
-
       slot = cache_slot(command, root, restriction, opts)
+      cache_key = cache_key(slot, pair, opts)
 
       case cached(slot, cache_key, root, opts) do
-        {:ok, %{"observation" => observation} = record} ->
-          {:ok, observation, {:cached, record}}
+        {:ok, %{"observation" => observation} = record, views} ->
+          {:ok, observation, {:cached, record, views}}
 
         :miss ->
           observe_fresh(command, root, pair, restriction, opts)
@@ -102,18 +101,27 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   def decode_response(_bytes, _root), do: {:unknown, :probe_response_too_large}
 
-  @spec known_paths(Command.t(), keyword()) :: map() | nil
-  def known_paths(command, opts) do
+  @spec known_observation(Command.t(), keyword()) :: {:ok, map()} | :miss
+  def known_observation(command, opts) do
     with {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
          {:ok, restriction} <- acquisition_restriction(command.args),
          slot = cache_slot(command, root, restriction, opts),
-         {:ok, record} <- cached_record(slot, opts),
-         %{"observation" => observation, "digest" => digest} <- record,
-         true <- digest == Hash.hash("inspection-observation", observation),
-         :ok <- validate_response(observation, root) do
-      observation["paths"]
+         {:ok, record} <- validated_record(slot, root, opts) do
+      {:ok, record}
     else
-      _other -> nil
+      _other -> :miss
+    end
+  end
+
+  defp validated_record(slot, root, opts) do
+    with {:ok, %{"observation" => observation, "digest" => digest} = record} <-
+           cached_record(slot, opts),
+         true <- digest == Hash.hash("inspection-observation", observation),
+         :ok <- validate_response(observation, root),
+         true <- reusable_observation?(observation) do
+      {:ok, record}
+    else
+      _other -> :miss
     end
   end
 
@@ -122,33 +130,40 @@ defmodule Blitz.MixWorkspace.MixInspector do
           map(),
           String.t() | nil,
           keyword(),
-          :fresh | {:cached, map()}
-        ) :: :ok | :changed
+          :fresh | {:cached, map(), map()}
+        ) :: {:ok, map()} | :changed
   def cache_observation(command, observation, input_hash, opts, origin) do
     with true <- cache_enabled?(opts),
          true <- reusable_observation?(observation),
          {:ok, restriction} <- acquisition_restriction(command.args),
          {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
          pair = %{identity: observation["toolchain_identity"]},
+         slot = cache_slot(command, root, restriction, opts),
          key when is_binary(key) <-
-           cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash)) do
-      slot = cache_slot(command, root, restriction, opts)
-      guard = dependency_guard(observation, opts)
-
-      record = %{
-        "key" => key,
-        "guard" => guard,
-        "observation" => observation,
-        "digest" => Hash.hash("inspection-observation", observation)
-      }
-
-      compare_or_remember(slot, record, opts, origin)
+           cache_key(slot, pair, Keyword.put(opts, :input_hash, input_hash)) do
+      remember_observation(slot, key, observation, opts, origin)
     else
-      _other -> :ok
+      _other -> {:ok, %{}}
     end
   end
 
-  defp compare_or_remember(_slot, record, _opts, {:cached, previous}),
+  defp remember_observation(slot, key, observation, opts, origin) do
+    {guard, views} = dependency_guard(observation, opts)
+
+    record = %{
+      "key" => key,
+      "guard" => guard,
+      "observation" => observation,
+      "digest" => Hash.hash("inspection-observation", observation)
+    }
+
+    case compare_or_remember(slot, record, opts, origin) do
+      :ok -> {:ok, views}
+      :changed -> :changed
+    end
+  end
+
+  defp compare_or_remember(_slot, record, _opts, {:cached, previous, _views}),
     do: if(previous == record, do: :ok, else: :changed)
 
   defp compare_or_remember(slot, record, opts, :fresh) do
@@ -582,14 +597,14 @@ defmodule Blitz.MixWorkspace.MixInspector do
     })
   end
 
-  defp cache_key(command, root, pair, restriction, opts) do
+  defp cache_key(slot, pair, opts) do
     case Keyword.get(opts, :input_hash) do
       nil ->
         nil
 
       input_hash ->
         Hash.hash("mix-inspection-cache-v2", {
-          cache_slot(command, root, restriction, opts),
+          slot,
           input_hash,
           pair.identity,
           Keyword.get(opts, :resolution_lock_hash),
@@ -602,14 +617,14 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp cached(_slot, nil, _root, _opts), do: :miss
 
   defp cached(slot, key, root, opts) do
-    with {:ok,
-          %{"key" => ^key, "guard" => guard, "observation" => observation, "digest" => digest}} <-
-           cached_record(slot, opts),
-         true <- digest == Hash.hash("inspection-observation", observation),
-         :ok <- validate_response(observation, root),
-         true <- reusable_observation?(observation),
-         true <- is_binary(guard) and dependency_guard(observation, opts) == guard do
-      {:ok, %{"key" => key, "guard" => guard, "observation" => observation, "digest" => digest}}
+    candidate =
+      Keyword.get_lazy(opts, :inspection_candidate, fn -> validated_record(slot, root, opts) end)
+
+    with {:ok, %{"key" => ^key, "guard" => guard, "observation" => observation} = record} <-
+           candidate,
+         true <- is_binary(guard),
+         {^guard, views} <- dependency_guard(observation, opts) do
+      {:ok, record, views}
     else
       _other -> :miss
     end
@@ -672,36 +687,55 @@ defmodule Blitz.MixWorkspace.MixInspector do
     end
   end
 
-  # Mix's resolved graph is not solely a function of the top-level mix.exs.
-  # Guard every previously resolved checkout. For path dependencies use their
-  # current contents by default; remote checkouts are lock-identified inputs.
-  # An explicit config-input contract may narrow local reads, but the actual
-  # validation fingerprint is always the complete task input fingerprint.
+  # Use exactly the same selection and symlink scope for the path guard and
+  # the subsequent validation view. The resolved metadata is advisory; the
+  # file observation is local to this worker and never enters a cache record.
+  @doc false
+  def path_project_opts(inspection, opts) do
+    projects = inspection["materialization"]["path_projects"]["projects"]
+    roots = Enum.map(projects, & &1["paths"]["root"])
+
+    Keyword.take(opts, [:store_dir, :counters, :git_options, :observation_cache]) ++
+      [declared_roots: Enum.sort(Enum.uniq(List.wrap(opts[:active_roots]) ++ roots))]
+  end
+
+  # The declared config-input contract can narrow this guard, but only the
+  # full guard can supply the complete file observation to validation.
   defp dependency_guard(observation, opts) do
     graph = observation["materialization"]
     projects = Map.new(graph["path_projects"]["projects"], &{&1["app"], &1})
-
-    # Guard the configured input surface, including external config and custom locks.
-    required = graph["required"]
+    required = Enum.sort_by(graph["required"], & &1["app"])
     roots = Enum.map(required, & &1["path"])
 
-    file_opts =
+    remote_opts =
       Keyword.take(opts, [:store_dir, :counters, :observation_cache]) ++
         [declared_roots: Enum.uniq(roots)]
 
-    required
-    |> Enum.sort_by(& &1["app"])
-    |> Enum.reduce_while([], fn entry, acc ->
-      project = projects[entry["app"]]
+    path_opts = path_project_opts(observation, opts)
+    declared = opts[:inspection_inputs]
+    views = if opts[:materialization_only?], do: nil, else: %{}
 
-      case dependency_digest(entry, project, file_opts, opts[:inspection_inputs]) do
-        digest when is_binary(digest) -> {:cont, [{entry["app"], entry["path"], digest} | acc]}
-        _unknown -> {:halt, nil}
-      end
+    required
+    |> Enum.reduce_while({[], views}, fn entry, acc ->
+      project = projects[entry["app"]]
+      file_opts = if project && is_nil(declared), do: path_opts, else: remote_opts
+      guard_dependency(entry, project, file_opts, declared, acc)
     end)
     |> case do
-      nil -> nil
-      values -> Hash.hash("resolved-mix-inspection-dependencies", values)
+      nil -> {nil, %{}}
+      {values, views} -> {Hash.hash("resolved-mix-inspection-dependencies", values), views || %{}}
+    end
+  end
+
+  defp guard_dependency(entry, project, opts, declared, {values, views}) do
+    case dependency_digest(entry, project, opts, declared) do
+      {digest, view} when is_binary(digest) ->
+        values = [{entry["app"], entry["path"], digest} | values]
+        views = if view && views, do: Map.put(views, entry["app"], view), else: views
+        {:cont, {values, views}}
+
+      _unknown ->
+        {:halt, nil}
     end
   end
 
@@ -731,8 +765,14 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   defp dependency_digest(_entry, _paths, _opts, _declared), do: nil
 
-  defp dependency_files(root, paths, opts, nil) when is_map(paths),
-    do: FileFingerprint.path_tree(root, opts ++ FileFingerprint.configured_opts(root, paths))
+  defp dependency_files(root, paths, opts, nil) when is_map(paths) do
+    file_opts = opts ++ FileFingerprint.configured_opts(root, paths)
+
+    case FileFingerprint.path_observation(root, file_opts) do
+      {:ok, view} -> {view.hash, view}
+      _unknown -> nil
+    end
+  end
 
   defp dependency_files(root, paths, opts, declared) do
     defaults = ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"]
@@ -741,7 +781,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
     expected = Keyword.get(opts, :expected_contents, [])
 
     if input.reasons == [] and FileFingerprint.matches_contents?(input.entries, root, expected),
-      do: input.hash
+      do: {input.hash, nil}
   end
 
   defp increment(opts, key) do

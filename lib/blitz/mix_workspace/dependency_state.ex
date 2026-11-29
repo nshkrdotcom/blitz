@@ -21,6 +21,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         end
       end)
 
+    opts = Keyword.put(opts, :active_roots, Map.keys(active))
     seeds = initial_snapshots(Map.take(active, selected_roots), active, opts)
 
     context = %{
@@ -68,7 +69,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp materialization_with_cache(workspace, command, opts) do
-    context = observation_context(workspace, opts)
+    context = observation_context(workspace, Keyword.put(opts, :materialization_only?, true))
     inspection_command = inspection_command(command, opts)
     path = command.cd || Path.expand(command.id, workspace.root)
 
@@ -128,11 +129,13 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp materialization_roots(_node), do: {[], false}
 
   defp observation_context(workspace, opts) do
+    active = active_roots!(workspace)
+
     %{
       nodes: %{},
-      active: active_roots!(workspace),
+      active: active,
       workspace: workspace,
-      opts: opts,
+      opts: Keyword.put(opts, :active_roots, Map.keys(active)),
       seeds: %{},
       extra: nil
     }
@@ -333,7 +336,6 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp inspect_node(key, public_id, inspection_command, context) do
     {node, context} = observe_locked_node(key, public_id, inspection_command, context)
-    context = %{context | nodes: Map.put(context.nodes, key, node)}
     {edges, context, reasons} = enumerate_edges(node, inspection_command, context, key)
 
     node = %{
@@ -343,7 +345,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         stability_reasons: node.stability_reasons ++ reasons
     }
 
-    {key, %{context | nodes: Map.put(context.nodes, key, node)}}
+    {key, %{context | nodes: Map.put(context.nodes, key, Map.delete(node, :dependency_views))}}
   end
 
   defp observe_locked_node({root, _context_hash} = key, public_id, command, context) do
@@ -364,13 +366,18 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp observe_node(root, public_id, inspection_command, context) do
-    {basic, file_opts} = prepare_basic(root, inspection_command, context)
+    {basic, file_opts, candidate} = prepare_basic(root, inspection_command, context)
     context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
     {extra, context} = workspace_inputs(context, basic)
 
     input_hash = inspection_input_hash(basic, extra, context.opts)
 
-    inspect_opts = Keyword.merge(context.opts, input_hash: input_hash, defer_cache: true)
+    inspect_opts =
+      Keyword.merge(context.opts,
+        input_hash: input_hash,
+        defer_cache: true,
+        inspection_candidate: candidate
+      )
 
     observation =
       if inspection_capacity?(context.opts) do
@@ -441,12 +448,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
     case node.inspection["materialization"] do
       %{"status" => "ok", "path_projects" => %{"status" => "ok", "projects" => projects}} = graph ->
         declarations = Map.new(graph["path_dependencies"], &{&1["app"], &1})
-        roots = Enum.map(projects, & &1["paths"]["root"])
+        path_opts = MixInspector.path_project_opts(node.inspection, context.opts)
 
         {edges, context} =
           Enum.map_reduce(projects, context, fn project, context ->
             declaration = Map.fetch!(declarations, project["app"])
-            observe_dependency(node, command, context, key, project, declaration, roots)
+            observe_dependency(node, command, context, key, project, declaration, path_opts)
           end)
 
         {edges, context, []}
@@ -471,7 +478,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end)
   end
 
-  defp observe_dependency(node, command, context, consumer_key, project, declaration, roots) do
+  defp observe_dependency(node, command, context, consumer_key, project, declaration, path_opts) do
     path = declaration["path"]
     root = project["paths"]["root"]
     id = active_id(root, context.active)
@@ -486,21 +493,16 @@ defmodule Blitz.MixWorkspace.DependencyState do
           unknown_node(root, id, {:dependency_cycle, root})
 
         true ->
-          dependency_node(node, command, context, project, declaration, roots, id)
+          dependency_node(node, command, project, declaration, path_opts, id)
       end
 
     edge = %{identity: declaration, key: key, root: root, direct?: project["direct"]}
     {edge, %{context | nodes: Map.put(context.nodes, key, child)}}
   end
 
-  defp dependency_node(node, command, context, project, declaration, roots, id) do
+  defp dependency_node(node, command, project, declaration, path_opts, id) do
     root = project["paths"]["root"]
-
-    opts =
-      configured_file_opts(context, root, project["paths"])
-      |> Keyword.put(:declared_roots, Enum.sort(Enum.uniq(Map.keys(context.active) ++ roots)))
-
-    basic = FileFingerprint.project(root, ".", opts)
+    basic = dependency_basic(node, project, path_opts)
 
     expected = [
       {project["paths"]["mix"], project["mix_digest"]},
@@ -539,13 +541,24 @@ defmodule Blitz.MixWorkspace.DependencyState do
     }
   end
 
+  defp dependency_basic(node, project, path_opts) do
+    paths = project["paths"]
+    root = paths["root"]
+
+    case node.dependency_views[project["app"]] do
+      %{root: ^root} = view ->
+        FileFingerprint.project_from_observation(view, ".")
+
+      _other ->
+        opts = path_opts ++ FileFingerprint.configured_opts(root, paths)
+        FileFingerprint.project(root, ".", opts)
+    end
+  end
+
   defp build_node(root, id, basic, extra, {:ok, inspection, origin}, command, context) do
-    path_roots =
-      inspection["declarations"] |> Enum.filter(&(&1["kind"] == "path")) |> Enum.map(& &1["path"])
+    opts = inspection_file_opts(context, root, command, inspection)
 
-    opts = node_file_opts(context, root, command, inspection["paths"], path_roots)
-
-    {refined, file_reasons} =
+    {refined, file_reasons, views} =
       refine_observation(basic, opts, extra, inspection, origin, command, context.opts)
 
     missing_locks = missing_dependency_locks(inspection, command)
@@ -560,6 +573,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       edges: [],
       reasons: file_reasons ++ missing_locks ++ materialization_reasons(inspection),
       stability_reasons: file_reasons,
+      dependency_views: views,
       context_hash: context_hash(command, context.opts)
     }
   end
@@ -603,12 +617,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
          opts,
          extra,
          _inspection,
-         {:cached, _},
+         {:cached, _record, views},
          _command,
          _opts
        )
        when basic_opts == opts,
-       do: {basic, basic.unknown_reasons ++ extra.reasons}
+       do: {basic, basic.unknown_reasons ++ extra.reasons, views}
 
   defp refine_observation({basic, _}, opts, extra, inspection, origin, command, context_opts) do
     refined = FileFingerprint.refine(basic, opts)
@@ -619,7 +633,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         do: [:inspection_mutated_inputs | file_reasons],
         else: file_reasons
 
-    file_reasons =
+    {file_reasons, views} =
       if file_reasons == [] do
         full_input_hash = inspection_input_hash(refined, extra, context_opts)
 
@@ -630,14 +644,14 @@ defmodule Blitz.MixWorkspace.DependencyState do
                context_opts,
                origin
              ) do
-          :ok -> []
-          :changed -> [:inspection_mutated_inputs]
+          {:ok, views} -> {[], views}
+          :changed -> {[:inspection_mutated_inputs], %{}}
         end
       else
-        file_reasons
+        {file_reasons, %{}}
       end
 
-    {refined, file_reasons}
+    {refined, file_reasons, views}
   end
 
   defp state(key, public_id, context) do
@@ -915,8 +929,15 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp prepare_basic(root, command, context) do
-    paths = MixInspector.known_paths(%{command | cd: root}, context.opts)
-    opts = node_file_opts(context, root, command, paths, [])
+    candidate = MixInspector.known_observation(%{command | cd: root}, context.opts)
+
+    inspection =
+      case candidate do
+        {:ok, record} -> record["observation"]
+        :miss -> nil
+      end
+
+    opts = inspection_file_opts(context, root, command, inspection)
 
     basic =
       case Map.get(context.seeds, root) do
@@ -924,7 +945,17 @@ defmodule Blitz.MixWorkspace.DependencyState do
         seed -> FileFingerprint.refine(seed, opts)
       end
 
-    {basic, opts}
+    {basic, opts, candidate}
+  end
+
+  defp inspection_file_opts(context, root, command, nil),
+    do: node_file_opts(context, root, command, nil, [])
+
+  defp inspection_file_opts(context, root, command, inspection) do
+    path_roots =
+      inspection["declarations"] |> Enum.filter(&(&1["kind"] == "path")) |> Enum.map(& &1["path"])
+
+    node_file_opts(context, root, command, inspection["paths"], path_roots)
   end
 
   defp node_file_opts(context, root, command, paths, path_roots) do

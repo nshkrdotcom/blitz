@@ -52,13 +52,34 @@ defmodule Blitz.TestState.FileFingerprint do
 
   @spec path_tree(String.t(), keyword()) :: String.t() | nil
   def path_tree(path, opts \\ []) do
-    with {:ok, root} <- canonical_root(path),
-         {:ok, entries, _counters, [], _opts} <- read_snapshot(root, opts, 1),
-         true <- matches_contents?(entries, root, Keyword.get(opts, :expected_contents, [])) do
-      category_hash(entries, "files")
-    else
+    case path_observation(path, opts) do
+      {:ok, observation} -> observation.hash
       _unknown -> nil
     end
+  end
+
+  @doc false
+  def path_observation(path, opts) do
+    with {:ok, root} <- canonical_root(path),
+         {:ok, entries, counters, [], file_opts} <- read_snapshot(root, opts, 1),
+         true <- matches_contents?(entries, root, Keyword.get(opts, :expected_contents, [])) do
+      {:ok,
+       %{
+         root: root,
+         entries: entries,
+         counters: counters,
+         opts: file_opts,
+         hash: category_hash(entries, "files")
+       }}
+    else
+      _unknown -> :unknown
+    end
+  end
+
+  @doc false
+  def project_from_observation(observation, project_path) do
+    %{root: root, entries: entries, counters: counters, opts: opts, hash: hash} = observation
+    build_snapshot(root, project_path, entries, counters, [], opts, hash)
   end
 
   # Only share raw observations within one dependency observation. Arbitrary
@@ -129,6 +150,8 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp read_snapshot(root, opts, retries) do
+    increment(opts, :project_observations, 1)
+
     with {:ok, pattern_counters} <- validate_declared_patterns(root, opts),
          {:ok, opts} <- expand_declared_patterns(root, opts),
          {:ok, files, counters} <- discover(root, opts) do
@@ -597,13 +620,10 @@ defmodule Blitz.TestState.FileFingerprint do
   defp finish_file(_path, _before, {:unknown, reason}, counters, _opts),
     do: {%{status: :unknown, kind: :file, reason: reason}, counters}
 
-  defp build_snapshot(root, project_path, entries, counters, reasons, opts) do
+  defp build_snapshot(root, project_path, entries, counters, reasons, opts, files_hash \\ nil) do
     hashes =
       Map.new(@categories, fn category ->
-        selected =
-          Enum.filter(entries, fn {path, _entry} -> category?(category, path, root, opts) end)
-
-        {hash_key(category), category_hash(selected, Atom.to_string(category))}
+        {hash_key(category), snapshot_category_hash(category, entries, root, opts, files_hash)}
       end)
 
     lockfile = relative_key(root, Path.expand(Keyword.get(opts, :lockfile, "mix.lock"), root))
@@ -628,6 +648,15 @@ defmodule Blitz.TestState.FileFingerprint do
         ),
       mix_lock_hash: category_hash(Map.take(entries, [lockfile]), "mix.lock")
     })
+  end
+
+  defp snapshot_category_hash(:files, _entries, _root, _opts, hash) when is_binary(hash), do: hash
+
+  defp snapshot_category_hash(category, entries, root, opts, _hash) do
+    selected =
+      Enum.filter(entries, fn {path, _entry} -> category?(category, path, root, opts) end)
+
+    category_hash(selected, Atom.to_string(category))
   end
 
   defp category_hash(entries, label) do

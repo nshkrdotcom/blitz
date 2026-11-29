@@ -189,7 +189,15 @@ It cannot authorize a validation skip. Task readiness and verification still
 observe the complete applicable dependency closure independently. A guarded
 configuration hit can use the first file snapshot when its input options already
 match the resolved input surface; fresh project-code evaluation or a changed
-input surface still requires refinement and stability checks.
+input surface still requires refinement and stability checks. The full path
+configuration guard and validation closure use one current file observation
+with identical configured inputs and declared path scope. Validation projects
+its category hashes from those entries without a second inventory traversal.
+Only the configuration observation and guard digest are stored; the file
+entries are local to one preparation or verification worker. A narrower
+explicit configuration guard does not substitute for the full validation
+fingerprint. The `project_observations` counter measures actual project file
+observation attempts, including retries and refinements.
 
 By default, inspection reuse is keyed by the full current observed input surface,
 exact argv/env, toolchain and dependency context. For conventional projects that
