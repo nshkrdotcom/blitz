@@ -352,6 +352,41 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
+  test "inspection cannot hide removal of an untracked input", %{root: root} do
+    fixture(root, "a", [], extra: "build_path: (File.rm(\"lib/removed.ex\"); \"_build\"),")
+
+    Fixture.init_git!(root)
+    path = Path.join(root, "a/lib/removed.ex")
+    File.write!(path, "# untracked input")
+    state = ProjectState.snapshot(workspace(root, ["a"]), command(root, "a"))
+
+    refute File.exists?(path)
+    assert state.status == :unknown
+    assert :inspection_mutated_inputs in state.unknown_reasons
+    assert is_nil(ProjectState.task_hash(state, :test))
+  end
+
+  @tag skip: @inspection_skip
+  test "inspection cannot hide mutation of a workspace invalidator", %{root: root} do
+    fixture(root, "a", [],
+      extra: "build_path: (File.write!(\"../selection\", \"new\"); \"_build\"),"
+    )
+
+    path = Path.join(root, "selection")
+    File.write!(path, "old")
+
+    state =
+      ProjectState.snapshot(workspace(root, ["a"]), command(root, "a"),
+        workspace_invalidators: [path]
+      )
+
+    assert File.read!(path) == "new"
+    assert state.status == :unknown
+    assert :inspection_mutated_inputs in state.unknown_reasons
+    assert is_nil(ProjectState.task_hash(state, :test))
+  end
+
+  @tag skip: @inspection_skip
   test "resolved path roots include projects outside the selected workspace", %{root: root} do
     fixture(root, "workspace/a", [{:b, path: "../../external/b"}])
     fixture(root, "external/b", [{:c, path: "../c"}])
@@ -1087,7 +1122,9 @@ defmodule Blitz.DependencyState4Test do
   end
 
   @tag skip: @inspection_skip
-  test "shared transitive path root is inspected and streamed once per snapshot", %{root: root} do
+  test "fresh inspection rereads consumer files and streams each shared path root once", %{
+    root: root
+  } do
     fixture(root, "a", [{:b, path: "../b"}, {:d, path: "../d"}])
     fixture(root, "b", [{:c, path: "../c"}])
     fixture(root, "d", [{:c, path: "../c"}])
@@ -1102,7 +1139,9 @@ defmodule Blitz.DependencyState4Test do
     assert state.status == :ok, inspect(state.unknown_reasons)
     assert state.transitive_local_dependencies == ["b", "c", "d"]
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
-    assert :ets.lookup_element(counters, :file_opens, 2) == 8
+    # Two consumer files before and after evaluation, plus two files in
+    # each of the three selected path roots. No transitive root is reread.
+    assert :ets.lookup_element(counters, :file_opens, 2) == 10
     assert :ets.lookup_element(counters, :inspector_process_ms, 2) > 0
 
     states =

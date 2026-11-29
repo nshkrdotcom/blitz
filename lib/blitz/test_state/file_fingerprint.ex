@@ -113,7 +113,17 @@ defmodule Blitz.TestState.FileFingerprint do
           keyword()
         ) :: map()
   def refine(%{root: root, project_path: project_path} = seed, opts) do
-    snapshot(root, project_path, Keyword.put(opts, :seed, seed), 0)
+    # Previous snapshots contribute counters, not file content. Only the raw
+    # observation cache can share reads within the current read boundary.
+    snapshot(root, project_path, Keyword.put(opts, :prior_counters, seed.counters), 0)
+  end
+
+  @doc false
+  def lost_input?(before, current) do
+    Enum.any?(before.entries, fn {key, entry} ->
+      entry.status == :present and not Map.has_key?(current.entries, key) and
+        not match?({:ok, _}, File.lstat(absolute_key(before.root, key)))
+    end)
   end
 
   @spec inputs(String.t(), [String.t()], keyword()) :: map()
@@ -149,7 +159,7 @@ defmodule Blitz.TestState.FileFingerprint do
         |> Enum.map(&Path.expand(&1, root))
         |> Enum.uniq()
 
-      observation = inputs(root, paths, Keyword.delete(opts, :seed))
+      observation = inputs(root, paths, opts)
       counters = Map.merge(observation.counters, counts, fn _key, left, right -> left + right end)
       %{observation | counters: counters}
     else
@@ -217,7 +227,7 @@ defmodule Blitz.TestState.FileFingerprint do
 
       if changed? and retries > 0 do
         reset_observation(opts)
-        read_snapshot(root, Keyword.delete(opts, :seed), retries - 1)
+        read_snapshot(root, Keyword.delete(opts, :prior_counters), retries - 1)
       else
         {:ok, entries, counters, reasons, Keyword.put(opts, :discovered_paths, files)}
       end
@@ -502,14 +512,7 @@ defmodule Blitz.TestState.FileFingerprint do
       {entries, counters, reasons}
     else
       path = absolute_key(root, relative)
-      seed_entry = get_in(Keyword.get(opts, :seed, %{}), [:entries, relative])
-
-      {entry, counts} =
-        if reusable_seed?(seed_entry, path) do
-          {seed_entry, counters}
-        else
-          observe(path, root, counters, opts)
-        end
+      {entry, counts} = observe(path, root, counters, opts)
 
       reason = Map.get(entry, :reason)
       reasons = if reason, do: [{reason, relative} | reasons], else: reasons
@@ -675,7 +678,7 @@ defmodule Blitz.TestState.FileFingerprint do
       unknown_reasons: reasons,
       entries: entries,
       discovered_paths: MapSet.new(Keyword.get(opts, :discovered_paths, [])),
-      counters: combine_counters(counters, Keyword.get(opts, :seed)),
+      counters: combine_counters(counters, Keyword.get(opts, :prior_counters)),
       mix_exs_hash:
         category_hash(
           Map.take(entries, [
@@ -814,33 +817,6 @@ defmodule Blitz.TestState.FileFingerprint do
     path in Keyword.get(opts, :declared_roots, []) and File.dir?(path)
   end
 
-  defp reusable_seed?(%{kind: :file, status: :present, identity: identity}, path) do
-    case File.lstat(path, time: :posix) do
-      {:ok, stat} -> signature(stat) == identity
-      {:error, _reason} -> false
-    end
-  end
-
-  defp reusable_seed?(
-         %{
-           kind: :symlink,
-           status: :present,
-           identity: identity,
-           target: target,
-           target_identity: target_identity
-         },
-         path
-       ) do
-    with {:ok, link_stat} <- File.lstat(path, time: :posix),
-         {:ok, target_stat} <- File.lstat(target, time: :posix) do
-      signature(link_stat) == identity and signature(target_stat) == target_identity
-    else
-      _other -> false
-    end
-  end
-
-  defp reusable_seed?(_entry, _path), do: false
-
   defp signature(stat),
     do:
       Map.take(stat, [:type, :size, :mtime, :ctime, :inode, :major_device, :minor_device, :mode])
@@ -913,10 +889,10 @@ defmodule Blitz.TestState.FileFingerprint do
     })
   end
 
-  defp combine_counters(counters, %{counters: previous}),
+  defp combine_counters(counters, previous) when is_map(previous),
     do: Map.merge(previous, counters, fn _key, left, right -> left + right end)
 
-  defp combine_counters(counters, _seed), do: counters
+  defp combine_counters(counters, nil), do: counters
 
   defp increment(opts, key, count) do
     case Keyword.get(opts, :counters) do

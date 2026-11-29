@@ -254,6 +254,24 @@ defmodule Blitz.IdentityTest do
     end
   end
 
+  test "refinement reads bytes even when a previous stat identity matches", %{root: root} do
+    path = Path.join(root, "value.ex")
+    File.write!(path, "old")
+    previous = FileFingerprint.project(root, ".")
+    File.write!(path, "new")
+    current = FileFingerprint.project(root, ".")
+
+    # Simulate a same-size, same-timestamp edit without a wall-clock race.
+    seed =
+      put_in(previous, [:entries, "value.ex", :identity], current.entries["value.ex"].identity)
+
+    refined = FileFingerprint.refine(seed, [])
+
+    assert refined.entries["value.ex"].content_digest == Hash.bytes("new")
+    assert refined.files_hash == current.files_hash
+    refute refined.files_hash == previous.files_hash
+  end
+
   test "directory aliases resolve to a single canonical node", %{root: root} do
     File.mkdir_p!(Path.join(root, "actual"))
 

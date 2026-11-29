@@ -174,7 +174,10 @@ ownership, exclusions and gitlink checks still apply. Regular-file content reads
 can also be shared by a configuration guard and validation fingerprint within
 that observation; category views and symlink authorization remain caller-specific.
 Evaluating project code or retrying a snapshot discards both shared inventories
-and content reads. Task readiness and post-execution verification each construct
+and content reads. Refinement after evaluation rereads the consumer's file
+contents rather than trusting a previous stat signature, detects removed inputs,
+and rechecks declared workspace invalidators. Task readiness and post-execution
+verification each construct
 a fresh observation. File contents and configuration guards are not replaced by
 a clean-Git shortcut.
 

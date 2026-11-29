@@ -415,8 +415,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp observe_inputs(root, command, context, candidate) do
     {basic, file_opts} = prepare_basic(root, command, context, candidate)
-    context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
-    {extra, context} = workspace_inputs(context, basic)
+    {extra, context} = workspace_inputs(context)
 
     inspect_opts =
       Keyword.merge(context.opts,
@@ -433,8 +432,27 @@ defmodule Blitz.MixWorkspace.DependencyState do
         {:unknown, :inspection_capacity_unavailable}
       end
 
+    {extra, context} = verify_workspace_inputs(extra, context, observation)
     {basic, file_opts, extra, observation, context}
   end
+
+  # Project code may read or change declared workspace inputs outside the
+  # consumer's own inventory. Observe those inputs again after evaluation;
+  # the inspector has already discarded the previous raw observation cache.
+  defp verify_workspace_inputs(extra, context, {:ok, _inspection, :fresh}) do
+    {current, context} = workspace_inputs(%{context | extra: nil})
+
+    if extra.hash == current.hash and extra.reasons == current.reasons do
+      {current, context}
+    else
+      {%{current | reasons: [:inspection_mutated_inputs | current.reasons]}, context}
+    end
+  end
+
+  defp verify_workspace_inputs(extra, context, {:unknown, _reason}),
+    do: {extra, %{context | extra: nil}}
+
+  defp verify_workspace_inputs(extra, context, _cached), do: {extra, context}
 
   defp inspect_project(command, opts) do
     case Keyword.fetch(opts, :inspector) do
@@ -934,10 +952,10 @@ defmodule Blitz.MixWorkspace.DependencyState do
     min(System.schedulers_online(), min(cpu_slots, memory_slots))
   end
 
-  defp workspace_inputs(%{extra: extra} = context, _basic) when is_map(extra),
+  defp workspace_inputs(%{extra: extra} = context) when is_map(extra),
     do: {extra, context}
 
-  defp workspace_inputs(context, basic) do
+  defp workspace_inputs(context) do
     paths =
       [
         Path.join(context.workspace.root, "mix.exs")
@@ -946,8 +964,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       |> Enum.uniq()
 
     root = Path.expand(context.workspace.root)
-    seed = Map.get(context.seeds, root) || if(basic.root == root, do: basic, else: %{})
-    extra = FileFingerprint.inputs(root, paths, Keyword.put(context.opts, :seed, seed))
+    extra = FileFingerprint.inputs(root, paths, context.opts)
     {extra, %{context | extra: extra}}
   end
 
@@ -1199,7 +1216,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         :error ->
           MapSet.member?(after_snapshot.discovered_paths, path) and entry.status == :present
       end
-    end)
+    end) or FileFingerprint.lost_input?(before, after_snapshot)
   end
 
   defp with_observation_cache(opts, fun) do

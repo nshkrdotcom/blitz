@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reobserve file contents and workspace invalidators after fresh Mix evaluation;
+  reject removed inputs and do not trust a previous stat signature across evaluation.
 - Reuse canonical file-entry encoding across validation categories and validate
   normalized advisory inspection records when admitting them to the invocation
   memo. Retain exact v2 category identities and fresh input guards.
