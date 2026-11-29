@@ -10,7 +10,23 @@ defmodule Blitz.Bench.Representative do
   @scenarios ~w(force cold warm leaf transitive config missing-checkout)
 
   def run([phase, fixture, result, count, scenario, mode, pipeline]) do
+    run([phase, fixture, result, count, scenario, mode, pipeline, "all"])
+  end
+
+  def run([phase, fixture, result, count, scenario, mode, pipeline, max_cpu_arg]) do
     count = String.to_integer(count)
+
+    max_cpu =
+      case max_cpu_arg do
+        "all" ->
+          nil
+
+        raw ->
+          case Integer.parse(raw) do
+            {n, ""} when n > 0 -> n
+            _ -> raise("invalid max_cpu parameter: #{inspect(raw)}")
+          end
+      end
 
     unless count in 10..30 and scenario in @scenarios and mode in ~w(default elastic trace pss) and
              pipeline in ~w(dev heavy),
@@ -26,7 +42,7 @@ defmodule Blitz.Bench.Representative do
 
       "sample" ->
         tasks = if pipeline == "heavy", do: @dev_tasks ++ [:dialyzer, :docs], else: @dev_tasks
-        sample(fixture, root, projects, config, count, scenario, mode, result, tasks)
+        sample(fixture, root, projects, config, count, scenario, mode, result, tasks, max_cpu)
 
       _ ->
         raise("expected setup or sample")
@@ -219,11 +235,15 @@ defmodule Blitz.Bench.Representative do
     """
   end
 
-  defp sample(fixture, root, projects, config, count, scenario, mode, output, tasks) do
+  defp sample(fixture, root, projects, config, count, scenario, mode, output, tasks, max_cpu) do
     unless File.read!(Path.join(fixture, ".blitz-benchmark-owned")) == "representative-v1\n",
       do: raise("not a generated representative fixture")
 
-    runner_opts = [announce?: false, emit_output?: false]
+    runner_opts =
+      [announce?: false, emit_output?: false]
+      |> then(fn opts ->
+        if is_integer(max_cpu), do: Keyword.put(opts, :budget, cpu: max_cpu), else: opts
+      end)
 
     if scenario not in ["cold", "force"],
       do: Impact.run_many!(config, tasks, runner_opts: runner_opts)
