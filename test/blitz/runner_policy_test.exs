@@ -11,19 +11,22 @@ defmodule Blitz.RunnerPolicyTest do
     owner = self()
     platform = Keyword.get(opts, :platform, {:unix, :linux})
 
-    {:ok, fixture} =
-      Agent.start_link(fn ->
-        %{
-          now: 0,
-          headroom: Keyword.get(opts, :headroom, 3000),
-          cpu: Keyword.get(opts, :cpu, 2000),
-          probes: 0,
-          pressure_probes: 0,
-          block_probe?: false
-        }
-      end)
+    fixture =
+      start_supervised!(
+        {Agent,
+         fn ->
+           %{
+             now: 0,
+             headroom: Keyword.get(opts, :headroom, 3000),
+             cpu: Keyword.get(opts, :cpu, 2000),
+             probes: 0,
+             pressure_probes: 0,
+             block_probe?: false
+           }
+         end},
+        id: make_ref()
+      )
 
-    on_exit(fn -> if Process.alive?(fixture), do: Agent.stop(fixture) end)
     clock = fn -> Agent.get(fixture, & &1.now) end
 
     provider = %{
