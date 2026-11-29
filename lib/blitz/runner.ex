@@ -1372,12 +1372,6 @@ defmodule Blitz.Runner do
     end
   end
 
-  defp skip_prepared(state, item, %{prepared_successor: successor} = metadata) do
-    state
-    |> skip_prepared(item, Map.delete(metadata, :prepared_successor))
-    |> retain_successor(item, successor)
-  end
-
   defp skip_prepared(state, item, metadata) do
     state = state |> remove_pending(item) |> update_stats(%{skipped: 1})
 
@@ -1392,38 +1386,6 @@ defmodule Blitz.Runner do
         success: MapSet.put(state.success, item.index)
     }
   end
-
-  # The adapter may prepare a static validation while observing its no-op
-  # prerequisite. Only the actual next same-ID occurrence is eligible. Its
-  # observation must have the same read scope and no write scope; otherwise
-  # ordinary preparation establishes its own ready-boundary state.
-  defp retain_successor(state, item, preparation) do
-    {outcome, metadata} = successor_outcome(preparation)
-
-    with true <- split_preparation?(state),
-         true <- function_exported?(state.adapter, :prepared_conflict, 3),
-         %{index: index} = successor <- Enum.find(state.pending, &(&1.predecessor == item.index)),
-         false <- MapSet.member?(state.current_scopes, index),
-         false <- preparing?(successor, state),
-         %{writes: [], prepare_read_only?: true} = scope <-
-           state.adapter.prepared_conflict(successor, metadata, state.context),
-         true <- scope == state.scopes[item.index] do
-      state = %{
-        state
-        | scopes: Map.put(state.scopes, index, scope),
-          current_scopes: MapSet.put(state.current_scopes, index)
-      }
-
-      state = refresh_conflicts(state, index)
-      retain_prepared(state, state.items[index], outcome, metadata)
-    else
-      _other -> state
-    end
-  end
-
-  defp successor_outcome({:skip, metadata}), do: {:skip, metadata}
-
-  defp successor_outcome({:run, command, metadata}), do: {{:run, Command.new(command)}, metadata}
 
   # One changed scope affects only edges incident to that item.
   defp refresh_conflicts(state, changed) do

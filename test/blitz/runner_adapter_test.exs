@@ -41,28 +41,6 @@ defmodule Blitz.RunnerAdapterTest do
     end
   end
 
-  defmodule SuccessorAdapter do
-    alias Blitz.RunnerAdapterTest.Adapter
-
-    defdelegate conflict(item, context), to: Adapter
-    defdelegate prepared_conflict(item, metadata, context), to: Adapter
-    defdelegate finish(item, result, metadata, context), to: Adapter
-    def before_command(_metadata, _context), do: :ok
-
-    def prepare(item, context) do
-      result = Adapter.prepare(item, context)
-      successor = Map.get(context.successors, item.index)
-
-      case {result, successor} do
-        {{:skip, metadata}, preparation} when not is_nil(preparation) ->
-          {:skip, Map.put(metadata, :prepared_successor, preparation)}
-
-        _other ->
-          result
-      end
-    end
-  end
-
   defp command(id, label, resources \\ []) do
     Command.new(id: id, command: "fixture", args: [label], resources: resources)
   end
@@ -150,7 +128,7 @@ defmodule Blitz.RunnerAdapterTest do
       Runner.run_with_adapter(
         stages,
         Keyword.merge([announce?: false, emit_output?: false], options),
-        Map.get(context, :adapter, Adapter),
+        Adapter,
         context,
         provider: provider(budget),
         executor: executor(owner),
@@ -176,66 +154,6 @@ defmodule Blitz.RunnerAdapterTest do
     assert outcomes[0].result == nil
     assert outcomes[1].metadata.finalized?
     refute_received {:execute, "cached", _}
-  end
-
-  test "a no-op prerequisite can prepare its immediate same-scope successor" do
-    reader = %{reads: [:shared], writes: [], prepare_read_only?: true}
-    unknown = %{reads: :all, writes: :all, prepare_read_only?: true}
-    next = command("a", "next")
-
-    task =
-      run(
-        [%{commands: [command("a", "prerequisite")]}, %{commands: [next]}],
-        %{
-          adapter: SuccessorAdapter,
-          scopes: %{0 => unknown, 1 => unknown},
-          prepared_scopes: %{0 => reader, 1 => reader},
-          skips: [0],
-          successors: %{0 => {:run, next, %{index: 1}}}
-        }
-      )
-
-    assert_receive {:prepare, 0, _, true}, 30_000
-    assert_receive {:execute, "next", child}, 30_000
-    send(child, {:finish, 0})
-    assert {:ok, [[], [_]], outcomes} = Task.await(task, 30_000)
-    assert outcomes[0].status == :skipped
-    assert outcomes[1].status == :executed
-    refute_received {:prepare, 1, _, _}
-  end
-
-  test "an intervening conflicting writer invalidates a shared successor preparation" do
-    reader = %{reads: [:shared], writes: [], prepare_read_only?: true}
-    unknown = %{reads: :all, writes: :all, prepare_read_only?: true}
-    writer_scope = %{reads: [], writes: [:shared], prepare_read_only?: true}
-
-    stages = [
-      %{commands: [command("a", "prerequisite"), command("b", "writer")]},
-      %{commands: [command("a", "next")]}
-    ]
-
-    task =
-      run(stages, %{
-        adapter: SuccessorAdapter,
-        scopes: %{0 => unknown, 1 => unknown, 2 => unknown},
-        prepared_scopes: %{0 => reader, 1 => writer_scope, 2 => reader},
-        skips: [0],
-        successors: %{0 => {:skip, %{index: 2}}},
-        block_prepare: 1
-      })
-
-    assert_receive {:prepare, 0, _, true}, 30_000
-    assert_receive {:prepare, 1, preparation, true}, 30_000
-    assert_receive {:blitz_event, :admission_blocked, %{item: 2, reason: :conflict}}, 30_000
-    send(preparation, :continue)
-    assert_receive {:execute, "writer", writer}, 30_000
-    send(writer, {:finish, 0})
-    assert_receive {:verify, 1, _, true}, 30_000
-    assert_receive {:prepare, 2, _, true}, 30_000
-    assert_receive {:execute, "next", child}, 30_000
-    send(child, {:finish, 0})
-    assert {:ok, [[_], [_]], outcomes} = Task.await(task, 30_000)
-    assert outcomes[2].status == :executed
   end
 
   test "observed failure cancels a blocked preparation and finalizes before returning" do

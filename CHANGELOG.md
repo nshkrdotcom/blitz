@@ -53,9 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recompiling its implementation for every child VM. Distinct runtimes compile
   the same source in the child; inspection identity includes the implementation
   and build runtime.
-- Prepare a static reusable validation from its no-op prerequisite observation
-  when the read scopes agree; keep normal writer invalidation and independent
-  preparation for dynamic callbacks, unknown inputs and actual acquisition.
 - Preserve exact executable and argv; use explicit color flags instead of
   implicit Mix-to-Elixir invocation rewriting.
 

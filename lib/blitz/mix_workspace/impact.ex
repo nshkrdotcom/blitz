@@ -473,18 +473,16 @@ defmodule Blitz.MixWorkspace.Impact do
   defp prepare_task(entry, context) do
     entry = refresh_command(entry, context)
     state = ready_snapshot(entry, context)
-    metadata = task_metadata(entry, state, context)
-    explain(metadata.decision, entry.opts)
-    task_preparation(metadata)
+    decision = decide(entry, state, context)
+    metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
+    explain(decision, entry.opts)
+
+    if decision.decision == :skip do
+      {:skip, metadata}
+    else
+      {:run, entry.command, metadata}
+    end
   end
-
-  defp task_metadata(entry, state, context) do
-    %{entry: entry, state: state, decision: decide(entry, state, context), occurrence?: true}
-  end
-
-  defp task_preparation(%{decision: %{decision: :skip}} = metadata), do: {:skip, metadata}
-
-  defp task_preparation(metadata), do: {:run, metadata.entry.command, metadata}
 
   defp prepare_preflight(entry, context) do
     dependent = refresh_command(entry.dependent, context)
@@ -536,57 +534,9 @@ defmodule Blitz.MixWorkspace.Impact do
         }
 
         if match?({:unknown, _}, status), do: explain(metadata.decision, entry.opts)
-        {:skip, prepare_successor(metadata, dependent, status, context)}
+        {:skip, metadata}
     end
   end
-
-  # A no-op prerequisite and a static validation can share one ready
-  # observation. The runner retains the successor only under the same read
-  # scope, and invalidates it just like any independently prepared command.
-  defp prepare_successor(
-         %{state: %{status: :ok} = state} = metadata,
-         entry,
-         {:ok, :present},
-         context
-       ) do
-    config = MixWorkspace.task_config!(context.workspace, entry.task)
-
-    if static_validation?(entry, config) do
-      prepared = task_metadata(entry, state, context)
-
-      if reusable_validation?(prepared.decision),
-        do: Map.put(metadata, :prepared_successor, task_preparation(prepared)),
-        else: metadata
-    else
-      metadata
-    end
-  end
-
-  defp prepare_successor(metadata, _entry, _status, _context), do: metadata
-
-  defp static_validation?(entry, config) do
-    is_nil(entry.opts[:command_mapper]) and entry.opts[:explain] != true and
-      not is_function(config.env) and not is_tuple(config.env) and
-      config.required_outputs == [] and
-      ImpactPolicy.standard_task(entry.command) in [
-        :compile,
-        :test,
-        :credo,
-        :dialyzer,
-        :docs,
-        :format
-      ]
-  end
-
-  defp reusable_validation?(%{
-         known?: true,
-         materialization: {:ok, :present},
-         outputs: :none,
-         classification: %{kind: :validation, reusable?: true, unknown_read_scope?: false}
-       }),
-       do: true
-
-  defp reusable_validation?(_decision), do: false
 
   defp preflight_decision(%{classification: %{kind: :acquisition}} = decision), do: decision
 

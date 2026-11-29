@@ -166,12 +166,8 @@ Repository inventory is shared only within a dependency observation. A single
 NUL-delimited Git query supplies tracked modes, index stages and untracked
 paths; caller-specific ownership, exclusions and gitlink checks still apply.
 Evaluating project code discards that inventory, and task readiness and
-post-execution verification each construct a fresh observation. A materialized
-preflight for a static, reusable validation may prepare that validation from
-its same observation when the read scopes agree. Intervening conflicting
-writers invalidate this preparation. Dynamic callbacks, required outputs,
-unknown inputs and real acquisition retain independent preparation. File
-contents and configuration guards are not replaced by a clean-Git shortcut.
+post-execution verification each construct a fresh observation. File contents
+and configuration guards are not replaced by a clean-Git shortcut.
 
 By default, inspection reuse is keyed by the full current observed input surface,
 exact argv/env, toolchain and dependency context. For conventional projects that

@@ -674,31 +674,6 @@ defmodule Blitz.TestState4Test do
     end)
   end
 
-  test "materialized preflight shares a static validation observation at readiness" do
-    workspace(fn root, config ->
-      config = put_task(config, :test, args: ["test"], mix_env: "test", preflight?: true)
-      init_git(root)
-      parent = self()
-
-      sink = fn
-        :impact_metrics, fields -> send(parent, {:preflight_metrics, fields})
-        _name, _fields -> :ok
-      end
-
-      opts = [impact_policy: [inspection_inputs: []], runner_opts: @quiet]
-      run = fn -> Impact.run_many_internal!(config, [:test], opts, event_sink: sink) end
-
-      assert [%{selected: 1, skipped: 0}] = run.()
-      assert_received {:preflight_metrics, _}
-      assert [%{selected: 0, skipped: 1}] = run.()
-      assert_received {:preflight_metrics, %{git_subprocesses: 2, inspector_subprocesses: 0}}
-
-      File.write!(Path.join(root, "lib/sample.ex"), "# source edit\n", [:append])
-      assert [%{selected: 1, skipped: 0}] = run.()
-      assert_received {:preflight_metrics, %{inspector_subprocesses: 0}}
-    end)
-  end
-
   test "live warm and source-only runs reuse configuration but not stale validation" do
     workspace(fn root, config ->
       File.write!(Path.join(root, "test/sample_test.exs"), """
