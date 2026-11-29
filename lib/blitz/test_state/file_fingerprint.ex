@@ -458,7 +458,7 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp read_entry(root, relative, entries, counters, reasons, opts) do
-    if Map.has_key?(entries, relative) do
+    if Map.has_key?(entries, relative) or not observed_entry?(relative, root, opts) do
       {entries, counters, reasons}
     else
       path = absolute_key(root, relative)
@@ -484,6 +484,23 @@ defmodule Blitz.TestState.FileFingerprint do
 
       {Map.put(entries, relative, entry), counts, reasons}
     end
+  end
+
+  # Materialization under the declared configuration contract needs exactly
+  # the same config/mix/lock entries as the full validation snapshot, not
+  # the contents of unrelated validation inputs. Discovery and explicit path
+  # expansion still run so new configuration files cannot disappear.
+  defp observed_entry?(relative, root, opts) do
+    case opts[:inspection_projection] do
+      :configuration -> configuration_entry?(relative, root, opts)
+      _other -> true
+    end
+  end
+
+  defp configuration_entry?(relative, root, opts) do
+    mix = relative_key(root, Path.expand(Keyword.get(opts, :mixfile, "mix.exs"), root))
+    lock = relative_key(root, Path.expand(Keyword.get(opts, :lockfile, "mix.lock"), root))
+    relative in ["mix.exs", mix, lock] or config?(relative, root, opts)
   end
 
   defp observe(path, root, counters, opts) do
@@ -622,7 +639,7 @@ defmodule Blitz.TestState.FileFingerprint do
 
   defp build_snapshot(root, project_path, entries, counters, reasons, opts, files_hash \\ nil) do
     hashes =
-      Map.new(@categories, fn category ->
+      Map.new(observation_categories(opts), fn category ->
         {hash_key(category), snapshot_category_hash(category, entries, root, opts, files_hash)}
       end)
 
@@ -650,7 +667,18 @@ defmodule Blitz.TestState.FileFingerprint do
     })
   end
 
+  defp observation_categories(opts) do
+    case opts[:inspection_projection] do
+      :all_files -> [:files]
+      :configuration -> [:config]
+      _other -> @categories
+    end
+  end
+
   defp snapshot_category_hash(:files, _entries, _root, _opts, hash) when is_binary(hash), do: hash
+
+  defp snapshot_category_hash(:files, entries, _root, _opts, _hash),
+    do: category_hash(entries, "files")
 
   defp snapshot_category_hash(category, entries, root, opts, _hash) do
     selected =
@@ -672,7 +700,6 @@ defmodule Blitz.TestState.FileFingerprint do
     end
   end
 
-  defp category?(:files, _path, _root, _opts), do: true
   defp category?(:source, path, root, opts), do: source?(path, root, opts)
 
   defp category?(:test, path, root, opts),

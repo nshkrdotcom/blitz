@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Avoid unused validation category hashes during default materialization
+  checks; guarded declared-input hits need only configuration files, while
+  cache misses retain complete pre-inspection observations.
 - Resolve the dependency graph in the already evaluated consumer project,
   applying the validated lockfile override without re-entering project/0.
 

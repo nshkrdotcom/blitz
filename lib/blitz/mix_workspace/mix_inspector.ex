@@ -36,13 +36,21 @@ defmodule Blitz.MixWorkspace.MixInspector do
           {:ok, observation, {:cached, record, views}}
 
         :miss ->
-          observe_fresh(command, root, pair, restriction, opts)
+          observe_cache_miss(command, root, pair, restriction, opts)
       end
     end
   rescue
     error -> {:unknown, {:inspector_error, error.__struct__}}
   catch
     :exit, _reason -> {:unknown, :inspector_exit}
+  end
+
+  defp observe_cache_miss(command, root, pair, restriction, opts) do
+    if opts[:cached_only?] do
+      {:unknown, :inspection_cache_miss}
+    else
+      observe_fresh(command, root, pair, restriction, opts)
+    end
   end
 
   defp observe_fresh(command, root, pair, restriction, opts) do

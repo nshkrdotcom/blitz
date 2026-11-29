@@ -102,6 +102,69 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
+  test "declared materialization checks only guarded configuration on a hit", %{root: root} do
+    fixture(root, "a", [])
+    fixture(root, "b", [])
+    File.write!(Path.join(root, "a/selection"), "none")
+
+    File.write!(Path.join(root, "a/mix.exs"), """
+    defmodule A.MixProject do
+      use Mix.Project
+      def project do
+        choice = File.read!("selection")
+        if choice == "mutate", do: File.write!("lib/created_by_inspection.ex", "# new input")
+        deps = if choice == "b", do: [{:b, path: "../b"}], else: []
+        [app: :a, version: "1.0.0", deps: deps]
+      end
+    end
+    """)
+
+    Fixture.init_git!(root)
+    workspace = workspace(root, ["a", "b"])
+    effective = command(root, "a")
+    counters = :ets.new(:projection_counts, [:set, :public])
+
+    opts = [
+      memo: :ets.new(:projection_memo, [:set, :public]),
+      counters: counters,
+      inspection_inputs: ["selection"]
+    ]
+
+    initial = ProjectState.snapshot(workspace, effective, opts)
+    assert initial.status == :ok
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+    :ets.insert(counters, {:file_opens, 0})
+    warm = ProjectState.snapshot(workspace, effective, opts)
+    full_opens = :ets.lookup_element(counters, :file_opens, 2)
+    assert ProjectState.task_hash(warm, :test) == ProjectState.task_hash(initial, :test)
+
+    File.write!(Path.join(root, "a/lib/value.ex"), "# changed source")
+    :ets.insert(counters, {:file_opens, 0})
+    materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
+    assert materialized.status == :ok
+    assert required_apps(materialized.inspection) == []
+    assert :ets.lookup_element(counters, :file_opens, 2) < full_opens
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+
+    changed = ProjectState.snapshot(workspace, effective, opts)
+    refute ProjectState.task_hash(changed, :test) == ProjectState.task_hash(warm, :test)
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+
+    File.write!(Path.join(root, "a/selection"), "b")
+    materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
+    assert materialized.status == :ok
+    assert required_apps(materialized.inspection) == ["b"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
+
+    File.write!(Path.join(root, "a/selection"), "mutate")
+    materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
+    assert File.regular?(Path.join(root, "a/lib/created_by_inspection.ex"))
+    assert materialized.status == :unknown
+    assert materialized.reason == :inspection_mutated_inputs
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 3
+  end
+
+  @tag skip: @inspection_skip
   test "materialization observes a dynamic transitive graph without constructing task identity",
        %{
          root: root

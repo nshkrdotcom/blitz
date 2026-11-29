@@ -365,39 +365,60 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end
   end
 
-  defp observe_node(root, public_id, inspection_command, context) do
-    {basic, file_opts, candidate} = prepare_basic(root, inspection_command, context)
+  defp observe_node(root, public_id, command, context) do
+    candidate = MixInspector.known_observation(%{command | cd: root}, context.opts)
+
+    {basic, file_opts, extra, observation, context} =
+      prepare_observation(root, command, context, candidate)
+
+    node = build_node(root, public_id, {basic, file_opts}, extra, observation, command, context)
+    {node, context}
+  end
+
+  # A declared configuration guard can be checked without reading unrelated
+  # validation files, but only when no project code executes. On a miss use
+  # the complete pre-inspection snapshot, preserving the mutation checks.
+  defp prepare_observation(root, command, context, candidate) do
+    if projected_materialization?(context.opts, candidate) do
+      projected = %{context | opts: Keyword.put(context.opts, :projected_materialization?, true)}
+
+      case observe_inputs(root, command, projected, candidate) do
+        {_, _, _, {:ok, _, {:cached, _, _}}, _} = result -> result
+        _miss -> observe_inputs(root, command, context, candidate)
+      end
+    else
+      observe_inputs(root, command, context, candidate)
+    end
+  end
+
+  defp projected_materialization?(opts, {:ok, _record}) do
+    opts[:materialization_only?] == true and is_list(opts[:inspection_inputs]) and
+      is_nil(opts[:inspector])
+  end
+
+  defp projected_materialization?(_opts, _candidate), do: false
+
+  defp observe_inputs(root, command, context, candidate) do
+    {basic, file_opts} = prepare_basic(root, command, context, candidate)
     context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
     {extra, context} = workspace_inputs(context, basic)
 
-    input_hash = inspection_input_hash(basic, extra, context.opts)
-
     inspect_opts =
       Keyword.merge(context.opts,
-        input_hash: input_hash,
+        input_hash: inspection_input_hash(basic, extra, context.opts),
         defer_cache: true,
-        inspection_candidate: candidate
+        inspection_candidate: candidate,
+        cached_only?: context.opts[:projected_materialization?] == true
       )
 
     observation =
       if inspection_capacity?(context.opts) do
-        inspect_project(%{inspection_command | cd: root}, inspect_opts)
+        inspect_project(%{command | cd: root}, inspect_opts)
       else
         {:unknown, :inspection_capacity_unavailable}
       end
 
-    node =
-      build_node(
-        root,
-        public_id,
-        {basic, file_opts},
-        extra,
-        observation,
-        inspection_command,
-        context
-      )
-
-    {node, context}
+    {basic, file_opts, extra, observation, context}
   end
 
   defp inspect_project(command, opts) do
@@ -928,9 +949,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
     {extra, %{context | extra: extra}}
   end
 
-  defp prepare_basic(root, command, context) do
-    candidate = MixInspector.known_observation(%{command | cd: root}, context.opts)
-
+  defp prepare_basic(root, command, context, candidate) do
     inspection =
       case candidate do
         {:ok, record} -> record["observation"]
@@ -945,7 +964,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
         seed -> FileFingerprint.refine(seed, opts)
       end
 
-    {basic, opts, candidate}
+    {basic, opts}
   end
 
   defp inspection_file_opts(context, root, command, nil),
@@ -983,8 +1002,16 @@ defmodule Blitz.MixWorkspace.DependencyState do
     do: file_opts(context, root) ++ FileFingerprint.configured_opts(root, paths)
 
   defp file_opts(context, _root) do
-    Keyword.take(context.opts, [:store_dir, :counters, :git_options, :observation_cache]) ++
-      [declared_roots: Map.keys(context.active)]
+    opts =
+      Keyword.take(context.opts, [:store_dir, :counters, :git_options, :observation_cache]) ++
+        [declared_roots: Map.keys(context.active)]
+
+    case {context.opts[:materialization_only?], context.opts[:inspection_inputs],
+          context.opts[:projected_materialization?]} do
+      {true, nil, _} -> Keyword.put(opts, :inspection_projection, :all_files)
+      {true, _, true} -> Keyword.put(opts, :inspection_projection, :configuration)
+      _other -> opts
+    end
   end
 
   defp inspection_command(command, opts) do

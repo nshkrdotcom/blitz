@@ -103,6 +103,47 @@ defmodule Blitz.IdentityTest do
              projected.source_hash
   end
 
+  @tag skip:
+         if(Blitz.ProcessExecution.supported?(),
+           do: false,
+           else: "bounded Git cleanup is unavailable"
+         )
+  test "inspection projections preserve the exact applicable guard hashes", %{root: root} do
+    File.mkdir_p!(Path.join(root, "lib/nested"))
+    File.mkdir_p!(Path.join(root, "settings"))
+    File.write!(Path.join(root, "lib/value.ex"), "ordinary source")
+    File.write!(Path.join(root, "lib/nested/.formatter.exs"), "[]")
+    File.write!(Path.join(root, "settings/config.exs"), "ignored configuration")
+    File.write!(Path.join(root, "custom.lock"), "%{}")
+    File.write!(Path.join(root, ".gitignore"), "settings/\ncustom.lock\n")
+    Fixture.init_git!(root)
+
+    opts = [lockfile: "custom.lock", config_paths: ["settings", ".formatter.exs", ".credo.exs"]]
+    full = FileFingerprint.project(root, ".", opts)
+    all_files = FileFingerprint.project(root, ".", opts ++ [inspection_projection: :all_files])
+    config_opts = opts ++ [inspection_projection: :configuration]
+    config = FileFingerprint.project(root, ".", config_opts)
+
+    assert full.status == :ok
+    assert all_files.status == :ok
+    assert all_files.entries == full.entries
+    assert all_files.files_hash == full.files_hash
+    refute Map.has_key?(all_files, :source_hash)
+    assert config.status == :ok
+    assert config.mix_exs_hash == full.mix_exs_hash
+    assert config.mix_lock_hash == full.mix_lock_hash
+    assert config.config_hash == full.config_hash
+    assert config.counters.file_opens < full.counters.file_opens
+    assert Map.has_key?(config.entries, "settings/config.exs")
+    assert Map.has_key?(config.entries, "lib/nested/.formatter.exs")
+    refute Map.has_key?(config.entries, "lib/value.ex")
+
+    File.write!(Path.join(root, "lib/.formatter.exs"), "[inputs: []]")
+    changed = FileFingerprint.project(root, ".", config_opts)
+    assert changed.config_hash == FileFingerprint.project(root, ".", opts).config_hash
+    refute changed.config_hash == config.config_hash
+  end
+
   test "nonrepo traversal prunes artifacts and nested ownership before reading", %{root: root} do
     for path <- ["_build/a", "deps/a", "doc/a", "apps/nested", "docs", "test", "fixtures"] do
       File.mkdir_p!(Path.join(root, path))
