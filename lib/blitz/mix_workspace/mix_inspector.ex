@@ -4,10 +4,12 @@ defmodule Blitz.MixWorkspace.MixInspector do
   import Kernel, except: [inspect: 1, inspect: 2]
 
   alias Blitz.Command
+  alias Blitz.MixWorkspace.IsolatedInspector
   alias Blitz.TestState.{FileFingerprint, Git, Hash, Probe, Store}
 
   @schema "blitz-mix-inspection-v2"
   @script Path.join(__DIR__, "inspector.exs")
+  @source Path.join(__DIR__, "isolated_inspector.ex")
   @maximum_response 8 * 1024 * 1024
 
   @spec inspect(Command.t(), keyword()) :: {:ok, map()} | {:unknown, term()}
@@ -153,21 +155,28 @@ defmodule Blitz.MixWorkspace.MixInspector do
            {:ok, elixir} <- companion_path(mix),
            :ok <- verify_shebang(shebang, elixir, command),
            {:ok, elixir_contents} <- Probe.read(elixir, 1024 * 1024),
-           {:ok, inspector} <- File.read(@script) do
+           {:ok, launcher} <- File.read(@script),
+           {:ok, source} <- File.read(@source),
+           {IsolatedInspector, beam, _path} <- :code.get_object_code(IsolatedInspector) do
+        runtime = IsolatedInspector.compiled_runtime()
+
         {:ok,
          %{
            mix: mix,
            elixir: elixir,
+           inspector_beam: beam,
+           inspector_runtime: runtime,
            identity:
              Hash.hash(
                "inspector-toolchain",
                {mix, Hash.bytes(contents), elixir, Hash.bytes(elixir_contents),
-                Hash.bytes(inspector)}
+                Hash.bytes(launcher), Hash.bytes(source), Hash.bytes(beam), runtime}
              )
          }}
       else
         {:unknown, _reason} = unknown -> unknown
         {:error, reason} -> {:unknown, {:toolchain_read, reason}}
+        :error -> {:unknown, :inspector_artifact_unavailable}
       end
     else
       {:unknown, :nonstandard_mix_executable}
@@ -200,8 +209,14 @@ defmodule Blitz.MixWorkspace.MixInspector do
   defp run_inspector(command, root, pair, restriction, opts) do
     Probe.with_temp(fn directory ->
       response = Path.join(directory, "response.json")
-      request = request(command, restriction, opts)
+
+      request =
+        command
+        |> request(restriction, opts)
+        |> Map.put("inspector_runtime", pair.inspector_runtime)
+
       File.write!(response <> ".request", JSON.encode!(request))
+      File.write!(response <> ".beam", pair.inspector_beam, [:binary, :exclusive])
       increment(opts, :inspector_subprocesses)
 
       child =

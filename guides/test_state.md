@@ -74,8 +74,10 @@ snapshot, with best-effort before/after identity checks and one retry.
 Dependency declarations are evaluated in a disposable paired Elixir VM through
 supported direct Mix project APIs, in effective env/target. Task aliases,
 application startup and runtime configuration are not invoked. A fixed script
-receives its response filename through argv, emits bounded normalized JSON,
-and validates lockfiles as literal AST in the child. It does not evaluate lock
+receives its response filename through argv, loads the inspector's compiled
+module when Elixir/OTP/ERTS match its build (otherwise compiles the same source
+in the child), emits bounded normalized JSON, and validates lockfiles as literal
+AST in the child. It does not evaluate lock
 expressions or create dependency-name atoms in the parent. Unsupported wrappers,
 unverified toolchain pairing, malformed locks and unmodeled dynamic values run
 without reusable evidence. Trusted `mix.exs` code is still code, not a sandbox.

@@ -235,6 +235,58 @@ defmodule Blitz.DependencyState2Test do
   end
 
   @tag skip: @inspection_skip
+  test "inspector bootstrap uses built code or the same source on another runtime", %{root: root} do
+    fixture(root, "a", [])
+    effective = command(root, "a")
+    assert {:ok, pair} = MixInspector.toolchain(effective)
+
+    directory = Path.expand("../../lib/blitz/mix_workspace", __DIR__)
+    source = File.read!(Path.join(directory, "isolated_inspector.ex"))
+
+    compiled =
+      bootstrap_inspection(effective, pair, %{
+        runtime: pair.inspector_runtime,
+        beam: pair.inspector_beam,
+        source: "raise \"matching runtime must use compiled inspector\""
+      })
+
+    from_source =
+      bootstrap_inspection(effective, pair, %{
+        runtime: Map.put(pair.inspector_runtime, "elixir", "different"),
+        beam: "invalid beam",
+        source: source
+      })
+
+    assert compiled == from_source
+  end
+
+  defp bootstrap_inspection(command, pair, artifact) do
+    Probe.with_temp(fn directory ->
+      script = Path.join(directory, "inspector.exs")
+      source_script = Path.expand("../../lib/blitz/mix_workspace/inspector.exs", __DIR__)
+      File.cp!(source_script, script)
+      File.write!(Path.join(directory, "isolated_inspector.ex"), artifact.source)
+      response = Path.join(directory, "response.json")
+      File.write!(response <> ".beam", artifact.beam)
+
+      request = %{
+        "schema" => "blitz-mix-inspection-v2",
+        "args" => command.args,
+        "mix_env" => Map.new(command.env)["MIX_ENV"],
+        "mix_target" => Map.new(command.env)["MIX_TARGET"],
+        "acquisition" => false,
+        "inspector_runtime" => artifact.runtime
+      }
+
+      File.write!(response <> ".request", JSON.encode!(request))
+      child = %{command | command: pair.elixir, args: [script, "--", response]}
+      assert {:ok, _result} = Probe.execute(child)
+      assert {:ok, decoded} = MixInspector.decode_response(File.read!(response), command.cd)
+      decoded
+    end)
+  end
+
+  @tag skip: @inspection_skip
   test "response and cleanup transport supports paths with spaces", %{root: root} do
     fixture(root, "with space", [])
     assert {:ok, data} = MixInspector.inspect(command(root, "with space"))
