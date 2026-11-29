@@ -60,9 +60,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recompiling its implementation for every child VM. Distinct runtimes compile
   the same source in the child; inspection identity includes the implementation
   and build runtime.
-- Discover unresolved prerequisite scopes alongside a preparing peer when its
-  immediate successor would otherwise be fenced; retain fresh readiness checks
-  and existing writer/admission fences.
 - Preserve exact executable and argv; use explicit color flags instead of
   implicit Mix-to-Elixir invocation rewriting.
 

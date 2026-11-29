@@ -128,11 +128,7 @@ An opaque unkeyed environment callback, mapper or custom writer conservatively
 invalidates the store and holds an internal mutation fence. Declare `read_only?: true`
 when an unkeyed task and its callbacks do not mutate validation inputs; it
 still cannot reuse evidence without the required semantic keys. Ordinary
-independent read-only pipelines retain overlap. When a ready peer is preparing,
-its immediate successor may already need an earlier unresolved potential writer
-scope. Discover that scope concurrently under the existing resource budget,
-without retaining a speculative execution or skip decision. The actual
-same-ID predecessor must still finalize before readiness preparation.
+independent read-only pipelines retain overlap.
 
 At readiness, current inputs are checked and a known attempted key is marked
 pending before execution. After child completion, a monitored resource-accounted
