@@ -189,7 +189,7 @@ the source repositories. Each arm starts from the same provisioned bytes.
 The comparison rejects unequal work and reports matched wall-time samples.
 Inspect `status.tsv`, `comparison.txt` and the sample JSON in the printed
 results directory. The first output includes the exact command for following
-`progress.log`. The terminal also shows builds, completed fixture projects,
+`details.log`. The terminal also shows builds, completed fixture projects,
 and sample status.
 
 Separate Cold development runs sample process-tree PSS from Linux

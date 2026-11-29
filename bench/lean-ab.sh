@@ -21,16 +21,28 @@ run=$(mktemp -d "${root}/.blitz/bench/lean.XXXXXXXX")
 log="$run/logs"
 mkdir "$log"
 progress_log="$log/progress.log"
-touch "$progress_log"
+details_log="$log/details.log"
+touch "$progress_log" "$details_log"
 printf 'Results: %s\n' "$log"
-printf 'Watch this run from another terminal: tail -f %q\n' "$progress_log"
+printf 'Watch this run from another terminal: tail -f %q\n' "$details_log"
 
-progress() { printf '%s\n' "$*" | tee -a "$progress_log"; }
+progress() { printf '%s\n' "$*" | tee -a "$progress_log" "$details_log"; }
+
+capture() {
+  local output=$1
+  shift
+  "$@" 2>&1 | tee "$output" | tee -a "$details_log"
+}
+
+build() (
+  cd "$1"
+  mix deps.get && sha256sum -c <<< "$2" && mix compile --warnings-as-errors
+)
 if $local_smoke; then
   for scenario in workspace-warm workspace-dirty workspace-missing-deps; do
     progress "Running $scenario"
-    mix run bench/run.exs -- --mode nominal --scenario "$scenario" --repeats 1 \
-      --output "$log/$scenario.ndjson" |& tee -a "$log/$scenario.log" "$progress_log"
+    capture "$log/$scenario.log" mix run bench/run.exs -- --mode nominal --scenario "$scenario" --repeats 1 \
+      --output "$log/$scenario.ndjson" | tee -a "$progress_log"
   done
   exit 0
 fi
@@ -80,7 +92,7 @@ for i in 0 1 2 3; do
     paths+=("$path")
     status=0
     locked=$(sha256sum "$path/mix.lock")
-    (cd "$path"; mix deps.get && sha256sum -c <<< "$locked" && mix compile --warnings-as-errors) > "$log/${names[i]}-setup.log" 2>&1 || status=$?
+    capture "$log/${names[i]}-setup.log" build "$path" "$locked" > /dev/null || status=$?
     setup_status+=("$status")
     if ((status)); then progress "Setup failed for ${names[i]}. See $log/${names[i]}-setup.log"; else progress "Built ${names[i]}"; fi
   fi
@@ -88,16 +100,11 @@ for i in 0 1 2 3; do
 done
 progress "Checking candidate dependencies and build"
 locked=$(sha256sum mix.lock)
-{
-  mix deps.get
-  sha256sum -c <<< "$locked"
-  mix compile --warnings-as-errors
-} > "$log/candidate-setup.log" 2>&1
+capture "$log/candidate-setup.log" build "$root" "$locked" > /dev/null
 progress "Preparing $count fixture projects and Dialyzer PLTs"
 touch "$log/fixture-setup.log"
 progress "Full fixture setup log: tail -f $(printf '%q' "$log/fixture-setup.log")"
-mix run --no-compile bench/representative.exs -- setup "$fixture" /dev/null "$count" cold default heavy |& \
-  tee "$log/fixture-setup.log" | \
+capture "$log/fixture-setup.log" mix run --no-compile bench/representative.exs -- setup "$fixture" /dev/null "$count" cold default heavy | \
   awk '/^Fixture project |^Provisioned |^\*\*/ {print; fflush()}' | tee -a "$progress_log"
 mv "$fixture" "$workload/provisioned"
 
@@ -125,7 +132,7 @@ run_arm() {
     if [[ $mode == pss ]]; then
       cmd=(python3 "$root/bench/pss_measure.py" --output "$log/$label.pss.json" -- "${cmd[@]}")
     fi
-    (cd "${paths[i]}"; "${cmd[@]}") > "$log/$label.log" 2>&1 || status=$?
+    (cd "${paths[i]}"; capture "$log/$label.log" "${cmd[@]}" > /dev/null) || status=$?
   fi
   printf '%s\t%s\t%s\n' "$label" "$status" "$((SECONDS-start))" >> "$log/status.tsv"
   if ((status == 0)); then
@@ -151,4 +158,4 @@ for i in 0 1 2 3; do run_arm dev cold 1 "$i" pss; done
 run_arm dev config 1 0 trace
 snapshot > "$log/candidate-after.tree"
 cmp "$log/candidate.tree" "$log/candidate-after.tree"
-python3 bench/lean_report.py "$log" "$repeats" | tee "$log/comparison.txt" | tee -a "$progress_log"
+capture "$log/comparison.txt" python3 bench/lean_report.py "$log" "$repeats" | tee -a "$progress_log"
