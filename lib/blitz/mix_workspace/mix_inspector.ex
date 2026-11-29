@@ -803,9 +803,8 @@ defmodule Blitz.MixWorkspace.MixInspector do
   end
 
   defp dependency_files(root, paths, opts, declared) do
-    defaults = ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"]
-    configured = if paths, do: [paths["mix"], paths["lock"] | paths["config"]], else: []
-    input = FileFingerprint.inputs(root, defaults ++ configured ++ List.wrap(declared), opts)
+    file_opts = if paths, do: opts ++ FileFingerprint.configured_opts(root, paths), else: opts
+    input = FileFingerprint.configuration_inputs(root, List.wrap(declared), file_opts)
     expected = Keyword.get(opts, :expected_contents, [])
 
     if input.reasons == [] and FileFingerprint.matches_contents?(input.entries, root, expected),

@@ -108,40 +108,70 @@ defmodule Blitz.IdentityTest do
            do: false,
            else: "bounded Git cleanup is unavailable"
          )
-  test "inspection projections preserve the exact applicable guard hashes", %{root: root} do
+  test "declared configuration reads resolved and explicit inputs without a Git inventory", %{
+    root: root
+  } do
     File.mkdir_p!(Path.join(root, "lib/nested"))
     File.mkdir_p!(Path.join(root, "settings"))
     File.write!(Path.join(root, "lib/value.ex"), "ordinary source")
     File.write!(Path.join(root, "lib/nested/.formatter.exs"), "[]")
     File.write!(Path.join(root, "settings/config.exs"), "ignored configuration")
     File.write!(Path.join(root, "custom.lock"), "%{}")
-    File.write!(Path.join(root, ".gitignore"), "settings/\ncustom.lock\n")
+    File.write!(Path.join(root, ".gitignore"), "settings/\ncustom.lock\nlib/ignored/\n")
     Fixture.init_git!(root)
 
-    opts = [lockfile: "custom.lock", config_paths: ["settings", ".formatter.exs", ".credo.exs"]]
+    counters = :ets.new(:configuration_counts, [:set, :public])
+
+    opts = [
+      lockfile: "custom.lock",
+      config_paths: ["settings", ".formatter.exs", ".credo.exs"],
+      format_patterns: ["lib/*/.formatter.exs"],
+      counters: counters
+    ]
+
     full = FileFingerprint.project(root, ".", opts)
     all_files = FileFingerprint.project(root, ".", opts ++ [inspection_projection: :all_files])
-    config_opts = opts ++ [inspection_projection: :configuration]
-    config = FileFingerprint.project(root, ".", config_opts)
-
     assert full.status == :ok
     assert all_files.status == :ok
     assert all_files.entries == full.entries
     assert all_files.files_hash == full.files_hash
     refute Map.has_key?(all_files, :source_hash)
-    assert config.status == :ok
-    assert config.mix_exs_hash == full.mix_exs_hash
-    assert config.mix_lock_hash == full.mix_lock_hash
-    assert config.config_hash == full.config_hash
+
+    :ets.insert(counters, {:git_subprocesses, 0})
+    config = FileFingerprint.configuration_inputs(root, [], opts)
+    assert config.reasons == []
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 0
     assert config.counters.file_opens < full.counters.file_opens
     assert Map.has_key?(config.entries, "settings/config.exs")
+    assert Map.has_key?(config.entries, "custom.lock")
     assert Map.has_key?(config.entries, "lib/nested/.formatter.exs")
     refute Map.has_key?(config.entries, "lib/value.ex")
 
-    File.write!(Path.join(root, "lib/.formatter.exs"), "[inputs: []]")
-    changed = FileFingerprint.project(root, ".", config_opts)
-    assert changed.config_hash == FileFingerprint.project(root, ".", opts).config_hash
-    refute changed.config_hash == config.config_hash
+    File.write!(Path.join(root, "lib/value.ex"), "changed source")
+    assert FileFingerprint.configuration_inputs(root, [], opts).hash == config.hash
+    refute FileFingerprint.project(root, ".", opts).source_hash == full.source_hash
+
+    File.mkdir_p!(Path.join(root, "lib/ignored"))
+    File.write!(Path.join(root, "lib/ignored/.formatter.exs"), "[inputs: []]")
+    changed = FileFingerprint.configuration_inputs(root, [], opts)
+    assert changed.reasons == []
+    assert Map.has_key?(changed.entries, "lib/ignored/.formatter.exs")
+    refute changed.hash == config.hash
+  end
+
+  test "incidental nested configuration remains a validation input", %{root: root} do
+    File.mkdir_p!(Path.join(root, "lib/nested"))
+    path = "lib/nested/.credo.exs"
+    File.write!(Path.join(root, path), "original")
+
+    guard = FileFingerprint.configuration_inputs(root, [], [])
+    explicit = FileFingerprint.configuration_inputs(root, [path], [])
+    validation = FileFingerprint.project(root, ".")
+
+    File.write!(Path.join(root, path), "changed")
+    assert FileFingerprint.configuration_inputs(root, [], []).hash == guard.hash
+    refute FileFingerprint.configuration_inputs(root, [path], []).hash == explicit.hash
+    refute FileFingerprint.project(root, ".").config_hash == validation.config_hash
   end
 
   test "nonrepo traversal prunes artifacts and nested ownership before reading", %{root: root} do

@@ -390,9 +390,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
     {node, context}
   end
 
-  # A declared configuration guard can be checked without reading unrelated
-  # validation files, but only when no project code executes. On a miss use
-  # the complete pre-inspection snapshot, preserving the mutation checks.
+  # A declared configuration guard has its own explicit input observation.
+  # A materialization hit needs no validation inventory. On a miss take the
+  # complete pre-inspection snapshot before any project code executes.
   defp prepare_observation(root, command, context, candidate) do
     if projected_materialization?(root, context.opts, candidate) do
       projected = %{context | opts: Keyword.put(context.opts, :projected_materialization?, true)}
@@ -420,7 +420,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     inspect_opts =
       Keyword.merge(context.opts,
-        input_hash: inspection_input_hash(basic, extra, context.opts),
+        input_hash: inspection_input_hash(basic, extra),
         defer_cache: true,
         inspection_candidate: candidate,
         cached_only?: context.opts[:projected_materialization?] == true
@@ -453,26 +453,18 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end
   end
 
-  defp inspection_input_hash(%{status: :ok} = basic, %{hash: hash}, opts) when is_binary(hash) do
-    case MixInspector.inspection_inputs_for(basic.root, opts) do
-      nil -> Hash.hash("inspection-inputs", {basic.files_hash, hash})
-      paths -> config_input_hash(basic, hash, FileFingerprint.inputs(basic.root, paths, opts))
-    end
-  end
+  defp inspection_input_hash(
+         %{status: :ok, declared_configuration: %{hash: inputs_hash}},
+         %{hash: hash}
+       )
+       when is_binary(inputs_hash) and is_binary(hash),
+       do: Hash.hash("inspection-declared-inputs", {inputs_hash, hash})
 
-  defp inspection_input_hash(_basic, _extra, _opts), do: nil
+  defp inspection_input_hash(%{status: :ok, files_hash: files_hash}, %{hash: hash})
+       when is_binary(files_hash) and is_binary(hash),
+       do: Hash.hash("inspection-inputs", {files_hash, hash})
 
-  defp config_input_hash(basic, hash, %{reasons: [], hash: inputs_hash}) do
-    Hash.hash("inspection-config-inputs", {
-      basic.mix_exs_hash,
-      basic.mix_lock_hash,
-      basic.config_hash,
-      inputs_hash,
-      hash
-    })
-  end
-
-  defp config_input_hash(_basic, _hash, _inputs), do: nil
+  defp inspection_input_hash(_basic, _extra), do: nil
 
   # The child returns the converged path closure in the consumer's context.
   # A dependency node is a current file observation plus that metadata, not a
@@ -659,18 +651,28 @@ defmodule Blitz.MixWorkspace.DependencyState do
        when basic_opts == opts,
        do: {basic, basic.unknown_reasons ++ extra.reasons, views}
 
-  defp refine_observation({basic, _}, opts, extra, inspection, origin, command, context_opts) do
-    refined = FileFingerprint.refine(basic, opts)
+  defp refine_observation(
+         {basic, before_opts},
+         opts,
+         extra,
+         inspection,
+         origin,
+         command,
+         context_opts
+       ) do
+    refined = basic |> FileFingerprint.refine(opts) |> declared_configuration(opts, context_opts)
     file_reasons = refined.unknown_reasons ++ extra.reasons
 
+    changed? =
+      inspection_changed?(basic, refined) or
+        declared_configuration_changed?(basic, refined, before_opts, opts, context_opts)
+
     file_reasons =
-      if inspection_changed?(basic, refined),
-        do: [:inspection_mutated_inputs | file_reasons],
-        else: file_reasons
+      if changed?, do: [:inspection_mutated_inputs | file_reasons], else: file_reasons
 
     {file_reasons, views} =
       if file_reasons == [] do
-        full_input_hash = inspection_input_hash(refined, extra, context_opts)
+        full_input_hash = inspection_input_hash(refined, extra)
 
         case MixInspector.cache_observation(
                %{command | cd: basic.root},
@@ -688,6 +690,30 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     {refined, file_reasons, views}
   end
+
+  # Recheck the same pre-evaluation declaration, even when Mix has returned
+  # different configured paths. This also detects edits to ignored explicit
+  # inputs that the ordinary validation inventory could not have discovered.
+  defp declared_configuration_changed?(
+         %{declared_configuration: before, root: root},
+         refined,
+         before_opts,
+         opts,
+         context_opts
+       ) do
+    current =
+      if before_opts == opts do
+        refined.declared_configuration
+      else
+        declared = MixInspector.inspection_inputs_for(root, context_opts)
+        FileFingerprint.configuration_inputs(root, declared, before_opts)
+      end
+
+    before.hash != current.hash or before.reasons != current.reasons
+  end
+
+  defp declared_configuration_changed?(_basic, _refined, _before_opts, _opts, _context_opts),
+    do: false
 
   defp state(key, public_id, context) do
     node = Map.fetch!(context.nodes, key)
@@ -707,6 +733,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     state =
       node.basic
+      |> Map.delete(:declared_configuration)
       |> Map.merge(%{
         project_path: public_id,
         status: if(reasons == [], do: :ok, else: :unknown),
@@ -933,13 +960,47 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     opts = inspection_file_opts(context, root, command, inspection)
 
-    basic =
+    basic = basic_observation(root, opts, context)
+    {declared_configuration(basic, opts, context.opts), opts}
+  end
+
+  defp basic_observation(root, opts, context) do
+    if context.opts[:projected_materialization?] do
+      %{
+        root: root,
+        project_path: ".",
+        status: :ok,
+        entries: %{},
+        counters: %{},
+        discovered_paths: MapSet.new(),
+        unknown_reasons: [],
+        reason: nil
+      }
+    else
       case Map.get(context.seeds, root) do
         nil -> FileFingerprint.project(root, ".", opts)
         seed -> FileFingerprint.refine(seed, opts)
       end
+    end
+  end
 
-    {basic, opts}
+  defp declared_configuration(basic, file_opts, context_opts) do
+    case MixInspector.inspection_inputs_for(basic.root, context_opts) do
+      nil ->
+        basic
+
+      declared ->
+        guard = FileFingerprint.configuration_inputs(basic.root, declared, file_opts)
+        reasons = basic.unknown_reasons ++ guard.reasons
+
+        basic
+        |> Map.put(:declared_configuration, Map.take(guard, [:hash, :reasons]))
+        |> Map.merge(%{
+          unknown_reasons: reasons,
+          reason: List.first(reasons),
+          status: if(reasons == [], do: basic.status, else: :unknown)
+        })
+    end
   end
 
   defp inspection_file_opts(context, root, command, nil),
@@ -983,12 +1044,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     declared = MixInspector.inspection_inputs_for(root, context.opts)
 
-    case {context.opts[:materialization_only?], declared,
-          context.opts[:projected_materialization?]} do
-      {true, nil, _} -> Keyword.put(opts, :inspection_projection, :all_files)
-      {true, _, true} -> Keyword.put(opts, :inspection_projection, :configuration)
-      _other -> opts
-    end
+    if context.opts[:materialization_only?] == true and is_nil(declared),
+      do: Keyword.put(opts, :inspection_projection, :all_files),
+      else: opts
   end
 
   defp inspection_command(command, opts) do

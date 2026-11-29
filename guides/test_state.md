@@ -197,13 +197,15 @@ A standard live prerequisite checks the guarded resolved materialization graph
 and current required paths, without constructing validation identities.
 It cannot authorize a validation skip. The default guard reads the full root
 input surface but does not construct unused validation category hashes. A
-cached-only check under the explicit `inspection_inputs` contract projects
-only the root configuration, Mix and lock entries (with the same discovery
-and configured input expansion) and checks the explicit inputs separately.
+cached-only check under the explicit `inspection_inputs` contract observes
+its declared configuration inputs directly, including current selections of
+formatter child configs. It does not enumerate the Git validation inventory.
 A miss falls back to the complete pre-inspection file observation before
-executing Mix code; no projected view can certify validation or a fresh
-inspection. Task readiness and verification still observe the complete
-applicable dependency closure independently. A guarded
+executing Mix code. The declared input set is also checked before and after
+fresh inspection, including ignored explicit inputs. A configuration guard
+cannot certify validation or replace the full pre-inspection observation. Task
+readiness and verification still observe the complete applicable dependency
+closure independently. A guarded
 configuration hit can use the first file snapshot when its input options already
 match the resolved input surface; fresh project-code evaluation or a changed
 input surface still requires refinement and stability checks. The full path
@@ -223,9 +225,14 @@ By default, inspection reuse is keyed by the full current observed input surface
 exact argv/env, toolchain and dependency context. For conventional projects that
 do not inspect arbitrary source/test files in `project/0` or config helpers,
 `impact_policy: [inspection_inputs: []]` opts into a narrower configuration
-contract. Mix files, locks, config and discovered formatter/Credo configuration
-remain inputs, including the resolved path projects' configured input paths; list additional files or directories read by configuration,
-relative to each inspected project. Workspace invalidators still apply. This
+contract. The direct guard includes `mix.exs`, `mix.lock`, `config`, the root
+`.formatter.exs` and `.credo.exs`, the inspector's resolved configuration
+paths, and currently selected formatter child configuration files. List all
+additional files or directories read by configuration relative to each
+inspected project, including any other nested formatter/Credo configuration
+read by project code. Unlike the earlier projected guard, incidental nested
+configuration files discovered only by the validation inventory are not
+implicit inspection inputs. Workspace invalidators still apply. This
 contract only narrows configuration inspection, never task fingerprints. The
 list form applies to the entire inspected closure; only use it when the
 contract is valid for all selected path projects, including external projects.

@@ -125,7 +125,9 @@ untouched for rollback, and explicit roots now contain a `v2` child directory.
 For conventional Mix configurations, declare configuration inputs per known
 workspace project, for example `impact_policy: [inspection_inputs: %{"apps/api" => []}]`,
 after verifying `project/0` and its helpers read only the normal config inputs.
-List any additional configuration inputs explicitly. Unlisted path projects
+List any additional configuration inputs explicitly, including nested
+formatter/Credo files read by project code outside the resolved configuration
+selection. Unlisted path projects
 retain the default complete guard; a global list opts the entire closure into
 the narrower contract. Never use either form to ignore test or source changes
 in actual validation identity. An unkeyed read-only

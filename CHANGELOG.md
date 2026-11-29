@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Observe declared configuration inputs directly without a Git validation
+  inventory for cached materialization; bind resolved configuration selections
+  and verify declared ignored inputs across fresh inspection. Additional
+  configuration reads outside those selections must be explicitly declared.
 - Construct validation closure identities directly from the flat resolved path
   graph, retaining the existing evidence hashes; reuse validated index records
   during lease-owned inventory scans instead of rereading them.

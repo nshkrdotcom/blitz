@@ -139,11 +139,13 @@ defmodule Blitz.DependencyStateTest do
     assert ProjectState.task_hash(warm, :test) == ProjectState.task_hash(initial, :test)
 
     File.write!(Path.join(root, "a/lib/value.ex"), "# changed source")
-    :ets.insert(counters, {:file_opens, 0})
+    :ets.insert(counters, [{:file_opens, 0}, {:git_subprocesses, 0}, {:project_observations, 0}])
     materialized = DependencyState.materialization_snapshot(workspace, effective, opts)
     assert materialized.status == :ok
     assert required_apps(materialized.inspection) == []
     assert :ets.lookup_element(counters, :file_opens, 2) < full_opens
+    assert :ets.lookup_element(counters, :git_subprocesses, 2) == 0
+    assert :ets.lookup_element(counters, :project_observations, 2) == 0
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
 
     changed = ProjectState.snapshot(workspace, effective, opts)
@@ -162,6 +164,80 @@ defmodule Blitz.DependencyStateTest do
     assert materialized.status == :unknown
     assert materialized.reason == :inspection_mutated_inputs
     assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 3
+  end
+
+  @tag skip: @inspection_skip
+  test "declared ignored inputs cannot change during fresh Mix inspection", %{root: root} do
+    fixture(root, "a", [])
+    project = Path.join(root, "a")
+    selection = Path.join(project, "selection")
+    File.write!(selection, "stable")
+    File.write!(Path.join(project, ".gitignore"), "selection\n")
+
+    File.write!(Path.join(project, "mix.exs"), """
+    defmodule A.MixProject do
+      use Mix.Project
+      def project do
+        if File.read!("selection") == "mutate", do: File.write!("selection", "changed")
+        [app: :a, version: "1.0.0"]
+      end
+    end
+    """)
+
+    Fixture.init_git!(root)
+    workspace = workspace(root, ["a"])
+    effective = command(root, "a")
+    counters = :ets.new(:ignored_mutation_counts, [:set, :public])
+
+    opts = [
+      memo: :ets.new(:ignored_mutation_memo, [:set, :public]),
+      counters: counters,
+      inspection_inputs: %{"a" => ["selection"]}
+    ]
+
+    initial = ProjectState.snapshot(workspace, effective, opts)
+    assert initial.status == :ok, inspect(initial.unknown_reasons)
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+
+    File.write!(selection, "mutate")
+    changed = DependencyState.materialization_snapshot(workspace, effective, opts)
+    assert File.read!(selection) == "changed"
+    assert changed.status == :unknown
+    assert changed.reason == :inspection_mutated_inputs
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
+  end
+
+  @tag skip: @inspection_skip
+  test "new ignored formatter child configs invalidate a declared observation", %{root: root} do
+    fixture(root, "a", [])
+    project = Path.join(root, "a")
+    File.write!(Path.join(project, ".formatter.exs"), ~s([subdirectories: ["lib/*"]]))
+    File.write!(Path.join(project, ".gitignore"), "lib/ignored/\n")
+    File.mkdir_p!(Path.join(project, "lib/initial"))
+    File.write!(Path.join(project, "lib/initial/.formatter.exs"), "[]")
+    Fixture.init_git!(root)
+
+    workspace = workspace(root, ["a"])
+    effective = command(root, "a")
+    counters = :ets.new(:formatter_selection_counts, [:set, :public])
+
+    opts = [
+      memo: :ets.new(:formatter_selection_memo, [:set, :public]),
+      counters: counters,
+      inspection_inputs: %{"a" => []}
+    ]
+
+    initial = ProjectState.snapshot(workspace, effective, opts)
+    assert initial.status == :ok, inspect(initial.unknown_reasons)
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 1
+
+    new_config = Path.join(project, "lib/ignored/.formatter.exs")
+    File.mkdir_p!(Path.dirname(new_config))
+    File.write!(new_config, "[]")
+    changed = DependencyState.materialization_snapshot(workspace, effective, opts)
+    assert changed.status == :ok, inspect(changed.reason)
+    assert new_config in changed.inspection["paths"]["config"]
+    assert :ets.lookup_element(counters, :inspector_subprocesses, 2) == 2
   end
 
   @tag skip: @inspection_skip

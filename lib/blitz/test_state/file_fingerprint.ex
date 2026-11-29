@@ -130,6 +130,46 @@ defmodule Blitz.TestState.FileFingerprint do
     }
   end
 
+  # An explicit inspection-input declaration describes configuration reads,
+  # not the validation inventory. Include the inspector's resolved config paths
+  # and newly selected formatter child configs even when Git ignores them.
+  @doc false
+  def configuration_inputs(root, declared, opts) do
+    patterns =
+      opts
+      |> Keyword.get(:format_patterns, [])
+      |> Enum.filter(&(Path.basename(&1) == ".formatter.exs"))
+
+    pattern_opts = Keyword.merge(opts, format_patterns: patterns, credo_patterns: [])
+
+    with {:ok, counts} <- validate_declared_patterns(root, pattern_opts),
+         {:ok, expanded} <- expand_declared_patterns(root, pattern_opts) do
+      paths =
+        (configuration_paths(opts) ++ expanded[:format_paths] ++ declared)
+        |> Enum.map(&Path.expand(&1, root))
+        |> Enum.uniq()
+
+      observation = inputs(root, paths, Keyword.delete(opts, :seed))
+      counters = Map.merge(observation.counters, counts, fn _key, left, right -> left + right end)
+      %{observation | counters: counters}
+    else
+      {:unknown, reason} ->
+        %{entries: %{}, hash: nil, reasons: [reason], counters: %{}}
+    end
+  end
+
+  defp configuration_paths(opts) do
+    [
+      "mix.exs",
+      "mix.lock",
+      "config",
+      ".formatter.exs",
+      ".credo.exs",
+      Keyword.get(opts, :mixfile, "mix.exs"),
+      Keyword.get(opts, :lockfile, "mix.lock")
+    ] ++ Keyword.get(opts, :config_paths, [])
+  end
+
   @doc false
   def matches_contents?(entries, root, expected) do
     Enum.all?(expected, fn {path, digest} ->
@@ -458,7 +498,7 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp read_entry(root, relative, entries, counters, reasons, opts) do
-    if Map.has_key?(entries, relative) or not observed_entry?(relative, root, opts) do
+    if Map.has_key?(entries, relative) do
       {entries, counters, reasons}
     else
       path = absolute_key(root, relative)
@@ -484,23 +524,6 @@ defmodule Blitz.TestState.FileFingerprint do
 
       {Map.put(entries, relative, entry), counts, reasons}
     end
-  end
-
-  # Materialization under the declared configuration contract needs exactly
-  # the same config/mix/lock entries as the full validation snapshot, not
-  # the contents of unrelated validation inputs. Discovery and explicit path
-  # expansion still run so new configuration files cannot disappear.
-  defp observed_entry?(relative, root, opts) do
-    case opts[:inspection_projection] do
-      :configuration -> configuration_entry?(relative, root, opts)
-      _other -> true
-    end
-  end
-
-  defp configuration_entry?(relative, root, opts) do
-    mix = relative_key(root, Path.expand(Keyword.get(opts, :mixfile, "mix.exs"), root))
-    lock = relative_key(root, Path.expand(Keyword.get(opts, :lockfile, "mix.lock"), root))
-    relative in ["mix.exs", mix, lock] or config?(relative, root, opts)
   end
 
   defp observe(path, root, counters, opts) do
@@ -670,7 +693,6 @@ defmodule Blitz.TestState.FileFingerprint do
   defp observation_categories(opts) do
     case opts[:inspection_projection] do
       :all_files -> [:files]
-      :configuration -> [:config]
       _other -> @categories
     end
   end
