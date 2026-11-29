@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workspace projects can reuse configuration without narrowing the guards of
   undeclared transitive or external path projects.
 
+- Add explicit inspector-only scheduler sizing for configurations that declare
+  scheduler invariance across the inspected closure. Verify the child profile
+  and partition observation/evidence identities; default launch and actual
+  commands are unchanged.
+
 ### Changed
 
 - Reobserve file contents and workspace invalidators after fresh Mix evaluation;

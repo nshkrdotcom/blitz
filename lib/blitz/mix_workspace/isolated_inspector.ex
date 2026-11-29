@@ -29,15 +29,19 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
         request = Map.put(request, "response_path", response)
 
         true = request["schema"] == @schema
+        verify_scheduler_profile!(request["inspection_schedulers"])
         System.argv(request["args"])
         Mix.start()
         set_context(request)
 
-        Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
-          {data, lock} = project(Mix.Project.config(), request)
-          materialization = materialization(data["declarations"], lock, data["paths"], request)
-          Map.put(data, "materialization", materialization)
-        end)
+        data =
+          Mix.Project.in_project(:blitz_isolated_inspector, File.cwd!(), [], fn _module ->
+            {data, lock} = project(Mix.Project.config(), request)
+            materialization = materialization(data["declarations"], lock, data["paths"], request)
+            Map.put(data, "materialization", materialization)
+          end)
+
+        verified_profile(data, request["inspection_schedulers"])
       rescue
         error -> unknown("inspection_failed:" <> Atom.to_string(error.__struct__))
       catch
@@ -53,6 +57,20 @@ defmodule Blitz.MixWorkspace.IsolatedInspector do
         else: JSON.encode!(unknown("response_too_large"))
 
     File.write!(response, encoded, [:binary, :exclusive])
+  end
+
+  defp verify_scheduler_profile!(nil), do: :ok
+
+  defp verify_scheduler_profile!(count) do
+    unless :erlang.system_info(:schedulers) === count and System.schedulers_online() === count,
+      do: fail("inspection_scheduler_profile_mismatch")
+  end
+
+  defp verified_profile(data, nil), do: data
+
+  defp verified_profile(data, count) do
+    verify_scheduler_profile!(count)
+    Map.put(data, "inspection_schedulers", count)
   end
 
   defp set_context(request) do

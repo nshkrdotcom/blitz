@@ -134,6 +134,13 @@ in actual validation identity. An unkeyed read-only
 callback may use `read_only?: true` to avoid a global mutation fence without
 allowing result reuse.
 
+An independent, opt-in `impact_policy: [inspection_schedulers: 2]` requests
+that scheduler count only for the isolated inspection VM. Use it only if all
+configuration in the inspected dependency closure is invariant to the VM
+runtime differences caused by scheduler sizing. Actual commands, their
+resource estimates, and host admission are unchanged. See the explicit
+contract in [Test state](test_state.md); do not treat it as a universal default.
+
 Validate an actual consumer workload: cold and warm runs, dirty docs/test/source,
 a transitive/sibling change, required checkout deletion, callback keys, forced
 failure and subsequent rerun, output bytes and argv passthrough. Run full normal

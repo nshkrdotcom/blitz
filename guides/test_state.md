@@ -261,6 +261,25 @@ project IDs and invalid values are rejected before taking a store lease.
 Do not opt in for dynamic configuration that reads undeclared inputs. Keep
 external checkout contents consistent with their locks and explicit env contracts.
 
+### Explicit inspector VM sizing
+
+A separate VM is necessary for each distinct dynamic Mix context. When all
+configuration evaluated in the entire inspected closure is invariant to the
+BEAM scheduler configuration (including transitive and external projects), an
+operator may explicitly choose `impact_policy: [inspection_schedulers: 2]`.
+The positive integer requests that many total and online normal schedulers
+using the paired Elixir launcher's `--erl +S n:n` option. It applies only to
+inspection; actual commands retain their exact executable, argv and environment.
+It is independent of `inspection_inputs`, does not change admission capacity
+or reservations, and defaults to `nil` (no added VM flags). Do not use it if
+project code reads or depends on scheduler count, dirty scheduler configuration,
+VM arguments, or other runtime properties affected by the requested scheduler
+configuration. The caller asserts equivalence; Blitz cannot prove it for
+arbitrary project code. Incompatible inherited flags or a changed scheduler
+count cause an unknown inspection rather than a guessed configuration. The
+requested and verified profile is bound into observation and evidence identity;
+no records from another profile authorize a skip.
+
 ## Leases, ordering and retention
 
 Non-dry runs acquire an atomic local-filesystem `.lease` directory before

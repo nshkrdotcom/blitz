@@ -571,7 +571,23 @@ defmodule Blitz.TestState3Test do
         Impact.run!(config, :test, [], impact_policy: [inspection_inputs: %{"." => :all}])
       end
 
+      assert_raise ArgumentError, ~r/inspection_schedulers must be a positive integer/, fn ->
+        Impact.run!(config, :test, [], impact_policy: [inspection_schedulers: 0])
+      end
+
       refute File.exists?(Store.new(root).root)
+    end)
+  end
+
+  test "explicit inspection scheduler profile flows through live evidence reuse" do
+    workspace(fn _root, config ->
+      opts = [impact_policy: [inspection_schedulers: 2], runner_opts: @quiet]
+
+      assert %{selected: 1, executed_results: [%{reusable: true}]} =
+               Impact.run!(config, :compile, [], opts)
+
+      assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
+      assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], runner_opts: @quiet)
     end)
   end
 
