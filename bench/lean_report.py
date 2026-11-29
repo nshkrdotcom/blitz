@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject unlike work and report paired wall/charged-memory deltas."""
+"""Reject unlike work and report paired wall-time deltas and sampled PSS."""
 import json
 from pathlib import Path
 import statistics
@@ -63,76 +63,80 @@ def main(directory, repeats):
     directory = Path(directory)
     samples = {}
     invalid = []
+    diagnostics = []
     groups = set()
+    pss_runs = {}
     for line in (directory / "status.tsv").read_text().splitlines()[1:]:
         label, status, _ = line.split("\t")
         workload, rest = label.split("-", 1)
         scenario, pair, arm, mode = rest.rsplit("-", 3)
         key = (workload, scenario, mode, int(pair), arm)
-        if mode != "trace":
+        if mode not in ("trace", "pss"):
             groups.add((workload, scenario, mode))
         files = [directory / (label + ext) for ext in (".json", ".ndjson")]
         path = next((p for p in files if p.exists()), None)
         if status != "0" or path is None:
-            invalid.append(f"{label}: exit={status}; missing or failed proof; see sample log")
+            issues = diagnostics if mode == "pss" else invalid
+            issues.append(f"{label}: exit={status}; missing or failed proof; see sample log")
             continue
         row = load(path)
         if not row.get("work_equivalent"):
-            invalid.append(f"{label}: unequal work")
+            issues = diagnostics if mode == "pss" else invalid
+            issues.append(f"{label}: unequal work")
             continue
         if mode == "trace":
             events = directory / (label + ".json.events.ndjson")
             if not events.exists() or not profile(events, row):
                 invalid.append(f"{label}: missing trace or unsettled inspectors")
             continue
-        memory_path = directory / (label + ".cgroup.json")
-        memory = load(memory_path) if memory_path.exists() else None
-        if memory:
-            scope = Path(memory.get("scope", "")).name
-            receipts = row.get("receipts", [])
-            members = bool(scope) and all(
-                any(line.startswith("0::") and line.endswith("/" + scope)
-                    for line in receipt.get("cgroups") or [])
-                for receipt in receipts
-            )
-            if not memory.get("valid") or not members:
-                invalid.append(f"{label}: invalid attributable memory or receipt membership")
+        if mode == "pss":
+            pss_path = directory / (label + ".pss.json")
+            reading = load(pss_path) if pss_path.exists() else {}
+            peak = reading.get("peak")
+            if not peak or reading.get("returncode") != 0:
+                diagnostics.append(f"{label}: no usable PSS samples")
                 continue
-        samples[key] = (row, memory)
+            pss_runs[arm] = (row, peak, reading)
+            continue
+        samples[key] = row
     regressions = []
     for workload, scenario, mode in sorted(groups):
         arms = ("candidate",) if mode == "elastic" else ("retained", "fresh", "released")
         for arm in arms:
-            left, right, peaks_a, peaks_b, deltas = [], [], [], [], []
+            left, right, deltas = [], [], []
             for pair in range(1, repeats + 1):
                 a = samples.get((workload, scenario, mode, pair, "candidate"))
                 b = samples.get((workload, scenario, "default", pair, arm))
-                if not a or not b or identity(a[0]) != identity(b[0]):
+                if not a or not b or identity(a) != identity(b):
                     invalid.append(f"{workload}/{scenario}/{mode} pair {pair} vs {arm}: missing or unequal identity/work")
                     continue
-                x, y = a[0]["elapsed_ms"], b[0]["elapsed_ms"]
+                x, y = a["elapsed_ms"], b["elapsed_ms"]
                 left.append(x); right.append(y); deltas.append(100 * (x / y - 1))
-                if a[1] and b[1]:
-                    peaks_a.append(a[1]["peak_bytes"]); peaks_b.append(b[1]["peak_bytes"])
             if len(left) != repeats:
                 continue
             delta = 100 * (median(left) / median(right) - 1)
             print(f"{workload}/{scenario}/{mode} vs {arm}: n={repeats}, wall {median(left):.2f} vs {median(right):.2f} ms, range {min(left):.2f}..{max(left):.2f} vs {min(right):.2f}..{max(right):.2f}, delta {delta:+.2f}%; pairs {deltas}")
             if repeats >= 3 and delta > 10:
                 regressions.append(f"wall {workload}/{scenario}/{mode}/{arm}: {delta:+.2f}%")
-            if len(peaks_a) == repeats:
-                peak_delta = 100 * (median(peaks_a) / median(peaks_b) - 1)
-                print(f"  attributable peak bytes {median(peaks_a)} vs {median(peaks_b)} ({peak_delta:+.2f}%)")
-                if repeats >= 3 and peak_delta > 20:
-                    regressions.append(f"memory {workload}/{scenario}/{mode}/{arm}: {peak_delta:+.2f}%")
-            else:
-                print("  attributable peak unavailable; no memory signoff")
+    if pss_runs:
+        print("Cold development sample: process-tree PSS in MiB")
+        candidate = pss_runs.get("candidate")
+        for arm, (row, peak, reading) in pss_runs.items():
+            equivalent = bool(candidate and identity(candidate[0]) == identity(row))
+            relation = "" if equivalent else "; work differs or candidate unavailable"
+            baseline = reading["baseline"]["pss_bytes"] / 1024**2
+            print(
+                f"  {arm}: {peak['pss_bytes'] / 1024**2:.1f} MiB sampled max, "
+                f"{baseline:.1f} MiB at start, "
+                f"{peak['processes']} processes at max, {reading['samples']} sweeps, "
+                f"{reading['missing_process_reads']} missed reads{relation}"
+            )
+    for issue in diagnostics:
+        print("PSS UNAVAILABLE:", issue)
     for reason in invalid:
         print("REJECTED:", reason)
     for reason in regressions:
         print("INVESTIGATE:", reason)
-    if not any(p.name.endswith(".cgroup.json") for p in directory.iterdir()):
-        print("Attributable memory unqualified: see cgroup-self-test.json")
     if repeats < 3:
         print("SMOKE ONLY; not performance acceptance")
     return int(bool(invalid or regressions))

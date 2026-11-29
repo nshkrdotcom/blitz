@@ -20,11 +20,17 @@ mkdir -p "$root/.blitz/bench"
 run=$(mktemp -d "${root}/.blitz/bench/lean.XXXXXXXX")
 log="$run/logs"
 mkdir "$log"
+progress_log="$log/progress.log"
+touch "$progress_log"
 printf 'Results: %s\n' "$log"
+printf 'Watch this run from another terminal: tail -f %q\n' "$progress_log"
+
+progress() { printf '%s\n' "$*" | tee -a "$progress_log"; }
 if $local_smoke; then
   for scenario in workspace-warm workspace-dirty workspace-missing-deps; do
+    progress "Running $scenario"
     mix run bench/run.exs -- --mode nominal --scenario "$scenario" --repeats 1 \
-      --output "$log/$scenario.ndjson" |& tee "$log/$scenario.log"
+      --output "$log/$scenario.ndjson" |& tee -a "$log/$scenario.log" "$progress_log"
   done
   exit 0
 fi
@@ -57,17 +63,8 @@ snapshot > "$log/candidate.tree"
   printf 'ERL_FLAGS=%q\n' "${ERL_FLAGS-<unset>}"
   printf 'ERL_AFLAGS=%q\n' "${ERL_AFLAGS-<unset>}"
   printf 'ERL_ZFLAGS=%q\n' "${ERL_ZFLAGS-<unset>}"
-  sha256sum bench/{representative,measurement}.exs bench/{cgroup_measure,lean_report}.py mix.lock
+  sha256sum bench/{representative,measurement}.exs bench/{pss_measure,lean_report}.py mix.lock
 } > "$log/host.txt"
-
-memory=false
-if python3 bench/cgroup_measure.py --self-test --output "$log/cgroup-self-test.json" > "$log/cgroup-self-test.log" 2>&1; then
-  memory=true
-else
-  status=$?
-  if ((status != 77)); then cat "$log/cgroup-self-test.log" >&2; exit "$status"; fi
-  printf 'Private cgroup unavailable. Wall samples will run without attributable memory.\n'
-fi
 
 printf 'arm\trevision\ttree\n' > "$log/revisions.tsv"
 for i in 0 1 2 3; do
@@ -76,6 +73,7 @@ for i in 0 1 2 3; do
   if ((i == 0)); then
     tree=$(cat "$log/candidate.tree")
   else
+    progress "Building ${names[i]} ($revision)"
     path="$run/${names[i]}"
     mkdir "$path"
     git archive "$revision" | tar -x -C "$path"
@@ -84,40 +82,59 @@ for i in 0 1 2 3; do
     locked=$(sha256sum "$path/mix.lock")
     (cd "$path"; mix deps.get && sha256sum -c <<< "$locked" && mix compile --warnings-as-errors) > "$log/${names[i]}-setup.log" 2>&1 || status=$?
     setup_status+=("$status")
-    if ((status)); then printf 'Setup failed for %s. See %s.\n' "${names[i]}" "$log"; fi
+    if ((status)); then progress "Setup failed for ${names[i]}. See $log/${names[i]}-setup.log"; else progress "Built ${names[i]}"; fi
   fi
   printf '%s\t%s\t%s\n' "${names[i]}" "$revision" "$tree" >> "$log/revisions.tsv"
 done
+progress "Checking candidate dependencies and build"
 locked=$(sha256sum mix.lock)
 {
   mix deps.get
   sha256sum -c <<< "$locked"
   mix compile --warnings-as-errors
 } > "$log/candidate-setup.log" 2>&1
-mix run --no-compile bench/representative.exs -- setup "$fixture" /dev/null "$count" cold default heavy > "$log/fixture-setup.log" 2>&1
+progress "Preparing $count fixture projects and Dialyzer PLTs"
+touch "$log/fixture-setup.log"
+progress "Full fixture setup log: tail -f $(printf '%q' "$log/fixture-setup.log")"
+mix run --no-compile bench/representative.exs -- setup "$fixture" /dev/null "$count" cold default heavy |& \
+  tee "$log/fixture-setup.log" | \
+  awk '/^Fixture project |^Provisioned |^\*\*/ {print; fflush()}' | tee -a "$progress_log"
 mv "$fixture" "$workload/provisioned"
 
+repeats=3
+total=128
+if $smoke; then
+  repeats=1
+  total=22
+fi
+sample_number=0
+progress "Running $total samples, including separate memory and trace runs"
 printf 'sample\tstatus\telapsed_seconds_including_setup\n' > "$log/status.tsv"
 run_arm() {
   local pipeline=$1 scenario=$2 pair=$3 i=$4 mode=$5
   local label="$pipeline-$scenario-$pair-${names[i]}-$mode" status="${setup_status[i]}" start=$SECONDS
   local -a cmd=(mix run --no-compile "$root/bench/representative.exs" -- sample "$fixture" "$log/$label.json" "$count" "$scenario" "$mode" "$pipeline")
+  sample_number=$((sample_number + 1))
+  progress "[$sample_number/$total] Starting $label"
   if ((status == 0)); then
     if [[ -d $fixture ]]; then
       # Preserve prior diagnostic inputs only until the next sample takes its place.
       python3 -c 'from pathlib import Path; import shutil,sys; p=Path(sys.argv[1]); assert (p/".blitz-benchmark-owned").is_file(); shutil.rmtree(p)' "$fixture"
     fi
     cp -a "$workload/provisioned" "$fixture"
-    if $memory && [[ $mode != trace ]]; then
-      cmd=(python3 "$root/bench/cgroup_measure.py" --output "$log/$label.cgroup.json" -- "${cmd[@]}")
+    if [[ $mode == pss ]]; then
+      cmd=(python3 "$root/bench/pss_measure.py" --output "$log/$label.pss.json" -- "${cmd[@]}")
     fi
     (cd "${paths[i]}"; "${cmd[@]}") > "$log/$label.log" 2>&1 || status=$?
   fi
-  printf '%s\t%s\t%s\n' "$label" "$status" "$((SECONDS-start))" | tee -a "$log/status.tsv"
+  printf '%s\t%s\t%s\n' "$label" "$status" "$((SECONDS-start))" >> "$log/status.tsv"
+  if ((status == 0)); then
+    progress "$label finished in $((SECONDS-start))s including setup and proof"
+  else
+    progress "$label failed (exit $status). See $log/$label.log"
+  fi
 }
 
-repeats=3
-if $smoke; then repeats=1; fi
 for pipeline in dev heavy; do
   if [[ $pipeline == dev ]]; then scenarios=(force cold warm leaf transitive config missing-checkout); else scenarios=(cold warm transitive); fi
   if $smoke; then scenarios=(cold warm); fi
@@ -129,7 +146,9 @@ for pipeline in dev heavy; do
     done
   done
 done
+progress "Sampling process-tree PSS on separate Cold development runs"
+for i in 0 1 2 3; do run_arm dev cold 1 "$i" pss; done
 run_arm dev config 1 0 trace
 snapshot > "$log/candidate-after.tree"
 cmp "$log/candidate.tree" "$log/candidate-after.tree"
-python3 bench/lean_report.py "$log" "$repeats" | tee "$log/comparison.txt"
+python3 bench/lean_report.py "$log" "$repeats" | tee "$log/comparison.txt" | tee -a "$progress_log"

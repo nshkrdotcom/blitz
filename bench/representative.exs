@@ -12,7 +12,7 @@ defmodule Blitz.Bench.Representative do
   def run([phase, fixture, result, count, scenario, mode, pipeline]) do
     count = String.to_integer(count)
 
-    unless count in 10..30 and scenario in @scenarios and mode in ~w(default elastic trace) and
+    unless count in 10..30 and scenario in @scenarios and mode in ~w(default elastic trace pss) and
              pipeline in ~w(dev heavy),
            do: raise("invalid representative benchmark parameters")
 
@@ -175,16 +175,20 @@ defmodule Blitz.Bench.Representative do
   end
 
   defp provision_project!(config, root, project, lock) do
+    IO.puts("Fixture project #{project}: fetching locked dependencies")
     command!(config, project, :compile, ["deps.get", "--check-locked"], false)
     command!(config, project, :test, ["deps.get", "--check-locked"], false)
+    IO.puts("Fixture project #{project}: compiling dependencies")
     command!(config, project, :compile, ["deps.compile"], false)
     command!(config, project, :test, ["deps.compile"], false)
     command!(config, project, :format, ["format"], false)
+    IO.puts("Fixture project #{project}: preparing Dialyzer PLT")
     command!(config, project, :dialyzer, ["dialyzer", "--plt"], false)
 
     unless File.read!(Path.join([root, project, "mix.lock"])) == lock,
       do: raise("fixture lock changed: #{project}")
 
+    IO.puts("Fixture project #{project}: ready")
     :ok
   end
 
@@ -208,8 +212,7 @@ defmodule Blitz.Bench.Representative do
         env = Map.new(~w(MIX_ENV MIX_TARGET MIX_BUILD_PATH MIX_DEPS_PATH HEX_OFFLINE), &{&1, System.get_env(&1)})
         receipt = %{project: "apps/" <> Path.basename(__DIR__), argv: argv, cwd: File.cwd!(), env: env,
           mix: System.find_executable("mix"), elixir: System.version(), otp: System.otp_release(),
-          schedulers: :erlang.system_info(:schedulers), online: System.schedulers_online(),
-          cgroups: if(System.get_env("BLITZ_MEASURE_CHANNEL"), do: File.read!("/proc/self/cgroup") |> String.split("\n", trim: true))}
+          schedulers: :erlang.system_info(:schedulers), online: System.schedulers_online()}
         File.write!(Path.join(proof, "#{Path.basename(__DIR__)}-#{hd(argv)}-#{System.pid()}.json"), JSON.encode!(receipt))
       end
     end

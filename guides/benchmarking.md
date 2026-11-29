@@ -290,5 +290,6 @@ For the representative Linux comparison, run
 `bash bench/lean-ab.sh --representative --count 20` from the repository.
 Add `--smoke` to check one Cold and Warm sample for each pipeline. The driver
 prints its output directory and records work-equivalence failures separately
-from paired timing results. A delegated cgroup v2 directory supplied in
-`BLITZ_CGROUP_PARENT` enables attributable peak measurement.
+from paired timing results. It prints an exact command to follow progress.
+Separate Cold development runs report sampled process-tree PSS from Linux
+`/proc` as a userspace memory estimate.

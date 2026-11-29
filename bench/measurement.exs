@@ -1,11 +1,12 @@
 defmodule Blitz.Bench.Measurement do
   @moduledoc false
 
-  # Controller is outside the charged workload scope. Setup and proof are
-  # deliberately outside the reset/read handshake.
+  # Sample only the invocation, excluding fixture setup and proof.
   def start do
     if path = System.get_env("BLITZ_MEASURE_CHANNEL") do
-      File.write!(Path.join(path, "ready"), System.pid())
+      pending = Path.join(path, "ready.tmp")
+      File.write!(pending, System.pid())
+      File.rename!(pending, Path.join(path, "ready"))
       await(Path.join(path, "go"))
     end
   end
