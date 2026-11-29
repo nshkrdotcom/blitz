@@ -1,9 +1,96 @@
-defmodule Blitz.DependencyStateTest do
-  use ExUnit.Case, async: false
-
+defmodule Blitz.TestSupport.DependencyFixture do
+  import ExUnit.Assertions
   alias Blitz.Command
-  alias Blitz.MixWorkspace.{Acquisition, DependencyState, MixInspector, ProjectState}
-  alias Blitz.TestState.{FileFingerprint, Hash, Probe}
+
+  def release_snapshots(0, _width), do: :ok
+
+  def release_snapshots(remaining, width) do
+    batch =
+      for _index <- 1..min(remaining, width) do
+        assert_receive {:file_snapshot_started, pid, _root}, 5_000
+        pid
+      end
+
+    Enum.each(batch, &send(&1, :release_snapshot))
+    release_snapshots(remaining - length(batch), width)
+  end
+
+  def scope(root, options \\ []) do
+    Map.merge(
+      %{
+        root: root,
+        env: "test",
+        target: "host",
+        deps_path: Path.join(root, "deps"),
+        lockfile: Path.join(root, "mix.lock"),
+        only: nil,
+        acquisition?: false,
+        declarations_hash: "same"
+      },
+      Map.new(options)
+    )
+  end
+
+  def hex_lock(app, dependencies),
+    do:
+      {:hex, app, "1.0.0", String.duplicate("a", 64), [:mix], dependencies, "hexpm",
+       String.duplicate("b", 64)}
+
+  def required_apps(inspection),
+    do: inspection["materialization"]["required"] |> Enum.map(& &1["app"]) |> Enum.sort()
+
+  def git!(root, args) do
+    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
+    assert status == 0, output
+  end
+
+  def fixture(root, path, deps, opts \\ []) do
+    directory = Path.join(root, path)
+    File.mkdir_p!(Path.join(directory, "lib"))
+    File.write!(Path.join(directory, "lib/value.ex"), "defmodule Value do\nend\n")
+
+    File.write!(Path.join(directory, "mix.exs"), """
+    defmodule #{Keyword.get(opts, :module, Macro.camelize(Path.basename(path) |> String.replace(" ", "_")))}.MixProject do
+      use Mix.Project
+      def project do
+        [app: #{inspect(String.to_atom(Path.basename(path) |> String.replace(" ", "_")))}, version: "1.0.0", #{Keyword.get(opts, :extra, "")}
+         deps: #{inspect(deps)}]
+      end
+      def application, do: raise("application callback invoked")
+    end
+    """)
+  end
+
+  def command(root, project, env \\ "test") do
+    bin = Path.expand("../../bin", to_string(:code.lib_dir(:mix)))
+    executable = Path.join(bin, "mix")
+    path = bin <> ":" <> (System.get_env("PATH") || "")
+
+    Command.new(%{
+      id: project,
+      command: executable,
+      args: ["test"],
+      cd: Path.join(root, project),
+      env: [{"MIX_ENV", env}, {"PATH", path}]
+    })
+  end
+
+  def workspace(root, projects) do
+    Blitz.MixWorkspace.load!(
+      root: root,
+      projects: projects,
+      tasks: [test: [args: ["test"], mix_env: "test"], deps_get: [args: ["deps.get"]]]
+    )
+  end
+end
+
+defmodule Blitz.DependencyStateTest do
+  use ExUnit.Case, async: true
+
+  import Blitz.TestSupport.DependencyFixture
+  alias Blitz.MixWorkspace.DependencyState
+  alias Blitz.MixWorkspace.MixInspector
+  alias Blitz.MixWorkspace.ProjectState
 
   @inspection_skip if Blitz.ProcessExecution.supported?(),
                      do: false,
@@ -160,6 +247,32 @@ defmodule Blitz.DependencyStateTest do
     unknown = put_in(state.inspection["materialization"]["status"], "unknown")
     assert {:unknown, _} = DependencyState.materialization(unknown)
   end
+end
+
+defmodule Blitz.DependencyState2Test do
+  use ExUnit.Case, async: true
+
+  import Blitz.TestSupport.DependencyFixture
+  alias Blitz.MixWorkspace.Acquisition
+  alias Blitz.MixWorkspace.DependencyState
+  alias Blitz.MixWorkspace.MixInspector
+  alias Blitz.MixWorkspace.ProjectState
+  alias Blitz.TestState.Hash
+  alias Blitz.TestState.Probe
+  alias Blitz.Command
+
+  @inspection_skip if Blitz.ProcessExecution.supported?(),
+                     do: false,
+                     else: "bounded child cleanup is unavailable"
+
+  setup do
+    root =
+      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    %{root: root}
+  end
 
   test "companion mismatch and arbitrary Mix wrappers are unknown", %{root: root} do
     wrapper = Path.join(root, "mix")
@@ -315,6 +428,29 @@ defmodule Blitz.DependencyStateTest do
 
     assert_receive :dependency_env_evaluated
     refute_receive :dependency_env_evaluated
+  end
+end
+
+defmodule Blitz.DependencyState3Test do
+  use ExUnit.Case, async: true
+
+  import Blitz.TestSupport.DependencyFixture
+  alias Blitz.MixWorkspace.MixInspector
+  alias Blitz.MixWorkspace.ProjectState
+  alias Blitz.TestState.FileFingerprint
+  alias Blitz.Command
+
+  @inspection_skip if Blitz.ProcessExecution.supported?(),
+                     do: false,
+                     else: "bounded child cleanup is unavailable"
+
+  setup do
+    root =
+      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    %{root: root}
   end
 
   @tag skip: @inspection_skip
@@ -526,6 +662,28 @@ defmodule Blitz.DependencyStateTest do
     assert_received {:selected_seed, "a"}
     refute_received {:selected_seed, "b"}
   end
+end
+
+defmodule Blitz.DependencyState4Test do
+  use ExUnit.Case, async: true
+
+  import Blitz.TestSupport.DependencyFixture
+  alias Blitz.MixWorkspace.MixInspector
+  alias Blitz.MixWorkspace.ProjectState
+  alias Blitz.TestState.Probe
+
+  @inspection_skip if Blitz.ProcessExecution.supported?(),
+                     do: false,
+                     else: "bounded child cleanup is unavailable"
+
+  setup do
+    root =
+      Path.join(System.tmp_dir!(), "blitz-dependencies-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    %{root: root}
+  end
 
   @tag skip: @inspection_skip
   @tag timeout: 30_000
@@ -553,7 +711,10 @@ defmodule Blitz.DependencyStateTest do
     """)
 
     command = %{command(root, "a") | args: ["test", root]}
-    assert {:unknown, {:probe_exit, :timeout, nil}} = MixInspector.inspect(command)
+
+    assert {:unknown, {:probe_exit, :timeout, nil}} =
+             MixInspector.inspect(command, inspector_timeout: 2_000)
+
     [pid, temporary] = pidfile |> File.read!() |> JSON.decode!()
     {_output, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
     refute status == 0
@@ -725,86 +886,5 @@ defmodule Blitz.DependencyStateTest do
              MixInspector.inspect(%{command | env: command.env ++ [{"MIX_TARGET", "board"}]})
 
     assert inspected["context"]["target"] == "board"
-  end
-
-  defp release_snapshots(0, _width), do: :ok
-
-  defp release_snapshots(remaining, width) do
-    batch =
-      for _index <- 1..min(remaining, width) do
-        assert_receive {:file_snapshot_started, pid, _root}, 5_000
-        pid
-      end
-
-    Enum.each(batch, &send(&1, :release_snapshot))
-    release_snapshots(remaining - length(batch), width)
-  end
-
-  defp scope(root, options \\ []) do
-    Map.merge(
-      %{
-        root: root,
-        env: "test",
-        target: "host",
-        deps_path: Path.join(root, "deps"),
-        lockfile: Path.join(root, "mix.lock"),
-        only: nil,
-        acquisition?: false,
-        declarations_hash: "same"
-      },
-      Map.new(options)
-    )
-  end
-
-  defp hex_lock(app, dependencies),
-    do:
-      {:hex, app, "1.0.0", String.duplicate("a", 64), [:mix], dependencies, "hexpm",
-       String.duplicate("b", 64)}
-
-  defp required_apps(inspection),
-    do: inspection["materialization"]["required"] |> Enum.map(& &1["app"]) |> Enum.sort()
-
-  defp git!(root, args) do
-    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-    assert status == 0, output
-  end
-
-  defp fixture(root, path, deps, opts \\ []) do
-    directory = Path.join(root, path)
-    File.mkdir_p!(Path.join(directory, "lib"))
-    File.write!(Path.join(directory, "lib/value.ex"), "defmodule Value do\nend\n")
-
-    File.write!(Path.join(directory, "mix.exs"), """
-    defmodule #{Keyword.get(opts, :module, Macro.camelize(Path.basename(path) |> String.replace(" ", "_")))}.MixProject do
-      use Mix.Project
-      def project do
-        [app: #{inspect(String.to_atom(Path.basename(path) |> String.replace(" ", "_")))}, version: "1.0.0", #{Keyword.get(opts, :extra, "")}
-         deps: #{inspect(deps)}]
-      end
-      def application, do: raise("application callback invoked")
-    end
-    """)
-  end
-
-  defp command(root, project, env \\ "test") do
-    bin = Path.expand("../../bin", to_string(:code.lib_dir(:mix)))
-    executable = Path.join(bin, "mix")
-    path = bin <> ":" <> (System.get_env("PATH") || "")
-
-    Command.new(%{
-      id: project,
-      command: executable,
-      args: ["test"],
-      cd: Path.join(root, project),
-      env: [{"MIX_ENV", env}, {"PATH", path}]
-    })
-  end
-
-  defp workspace(root, projects) do
-    Blitz.MixWorkspace.load!(
-      root: root,
-      projects: projects,
-      tasks: [test: [args: ["test"], mix_env: "test"], deps_get: [args: ["deps.get"]]]
-    )
   end
 end

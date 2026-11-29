@@ -120,11 +120,12 @@ a declared aggregate docs producer.
 
 ## Ready-boundary verification and overlap
 
-The scheduler retains every task, even a provisional skip, plus conditional
-preflight slots. A validated skip releases same-ID successors without creating a
-`Result`. At most one monitored asynchronous preparation/finalization worker
-performs expensive snapshots, isolated Mix inspection and store I/O under the
-same CPU/memory policy. Child completions, owner shutdown, deadlines, heartbeats
+The live scheduler retains every task plus conditional preflight slots without
+first constructing an advisory plan. A validated skip releases same-ID
+successors without creating a `Result`. Independent monitored preparation and
+finalization workers perform snapshots and isolated Mix inspection under the
+same CPU/memory policy; store publication is serialized by the lease owner.
+Configuration observations may be reused with current guards (see Test state). Child completions, owner shutdown, deadlines, heartbeats
 and fail-fast remain responsive while that work runs. Actual OS completion
 releases the child's reservations; logical successors wait until evidence is
 finalized. Finalization has priority over new preparation.
@@ -135,9 +136,10 @@ Input changes or uncertainty produce an actual non-reusable result. A forced
 failure defeats any earlier pass; no baseline escape exists. `cache?: false`
 invalidates the known read-only task's own scope without unnecessarily revoking
 unrelated evidence. Unknown-scope callbacks and custom writers conservatively
-fence/invalidate all affected work. Known writers also revoke project scopes for
-configured but unselected potential dependents whose current graph was not
-established. See [Test state](test_state.md) for keys and leases.
+fence/invalidate all affected work. Known scoped writers revoke their owned project scope; dependent tasks must
+establish their current closure before reusing evidence. Unrelated and unchanged
+unselected scopes need not be erased. `read_only?: true` on an unkeyed task
+asserts read-only inputs without granting a reusable result. See [Test state](test_state.md) for keys and leases.
 
 Internal input-oriented conflicts order related readers/writers: an earlier
 formatter or acquisition must finish before a dependent reader is skipped or
@@ -182,7 +184,9 @@ narrow contract. Custom aliases/mappers cannot silently inherit it. Writing
 formatters and arbitrary mutators never certify a new post-tree as validated.
 
 Build BEAMs, PLTs and docs outputs are not guaranteed by validation evidence.
-Producers needed for downstream `--no-compile`/`--no-deps-check` workflows should
-use `cache?: false`, force or non-impact bootstrap. Always provision the artifacts
+For specific generated regular files, declare `required_outputs` on the producer;
+Blitz checks their current content and requires successful materialization.
+For undeclared artifacts needed by `--no-compile`/`--no-deps-check`, use
+`cache?: false`, force or non-impact bootstrap. Always provision the artifacts
 those flags require. Real examples and benchmarks exercise actual Mix projects;
 a no-op mapper is only a storage/ordering fixture, not proof of Mix correctness.

@@ -4,7 +4,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
   import Kernel, except: [inspect: 1, inspect: 2]
 
   alias Blitz.Command
-  alias Blitz.TestState.{FileFingerprint, Hash, Probe}
+  alias Blitz.TestState.{FileFingerprint, Hash, Probe, Store}
 
   @schema "blitz-mix-inspection-v2"
   @script Path.join(__DIR__, "inspector.exs")
@@ -18,9 +18,21 @@ defmodule Blitz.MixWorkspace.MixInspector do
          {:ok, restriction} <- acquisition_restriction(command.args) do
       cache_key = cache_key(command, root, pair, restriction, opts)
 
-      case cached(Keyword.get(opts, :memo), cache_key) do
-        {:ok, observation} -> {:ok, observation}
-        :miss -> run_inspector(command, root, pair, restriction, cache_key, opts)
+      slot = cache_slot(command, root, restriction, opts)
+
+      case cached(slot, cache_key, root, opts) do
+        {:ok, observation} ->
+          {:ok, observation}
+
+        :miss ->
+          result = run_inspector(command, root, pair, restriction, opts)
+
+          with {:ok, observation} <- result,
+               false <- Keyword.get(opts, :defer_cache, false) do
+            cache_observation(command, observation, Keyword.get(opts, :input_hash), opts)
+          end
+
+          result
       end
     end
   rescue
@@ -66,43 +78,52 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   @spec known_paths(Command.t(), keyword()) :: map() | nil
   def known_paths(command, opts) do
-    case Keyword.get(opts, :memo) do
-      nil ->
-        nil
-
-      table ->
-        key = path_context(command)
-
-        case :ets.lookup(table, {:mix_inspection_paths, key}) do
-          [{{:mix_inspection_paths, ^key}, paths}] -> paths
-          [] -> nil
-        end
+    with {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
+         {:ok, restriction} <- acquisition_restriction(command.args),
+         slot = cache_slot(command, root, restriction, opts),
+         {:ok, record} <- cached_record(slot, opts),
+         %{"observation" => observation, "digest" => digest} <- record,
+         true <- digest == Hash.hash("inspection-observation", observation),
+         :ok <- validate_response(observation, root) do
+      observation["paths"]
+    else
+      _other -> nil
     end
   end
 
-  @spec cache_observation(Command.t(), map(), String.t() | nil, keyword()) :: :ok
+  @spec cache_observation(Command.t(), map(), String.t() | nil, keyword()) :: :ok | :changed
   def cache_observation(command, observation, input_hash, opts) do
-    case acquisition_restriction(command.args) do
-      {:ok, restriction} ->
-        root = Path.expand(command.cd || File.cwd!())
-        pair = %{identity: observation["toolchain_identity"]}
+    with true <- cache_enabled?(opts),
+         true <- reusable_observation?(observation),
+         {:ok, restriction} <- acquisition_restriction(command.args),
+         {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
+         pair = %{identity: observation["toolchain_identity"]},
+         key when is_binary(key) <-
+           cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash)),
+         slot = cache_slot(command, root, restriction, opts) do
+      guard = dependency_guard(observation, opts)
 
-        key =
-          cache_key(command, root, pair, restriction, Keyword.put(opts, :input_hash, input_hash))
+      record = %{
+        "key" => key,
+        "guard" => guard,
+        "observation" => observation,
+        "digest" => Hash.hash("inspection-observation", observation)
+      }
 
-        remember_observation(command, observation, key, opts)
+      case observation_hit(slot, opts) do
+        {:ok, previous} ->
+          if previous == record, do: :ok, else: :changed
 
-      _unknown ->
-        :ok
+        :miss ->
+          if is_binary(guard) and cached_record(slot, opts) != {:ok, record} do
+            remember(slot, record, opts)
+          end
+
+          :ok
+      end
+    else
+      _other -> :ok
     end
-  end
-
-  defp remember_observation(command, observation, key, opts) do
-    if reusable_observation?(observation),
-      do: remember(Keyword.get(opts, :memo), key, observation)
-
-    remember_paths(command, observation, opts)
-    :ok
   end
 
   @spec toolchain(Command.t()) :: {:ok, map()} | {:unknown, term()}
@@ -158,7 +179,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
   defp acquisition_args(_args, _restriction), do: {:unknown, :unsupported_acquisition_arguments}
 
-  defp run_inspector(command, root, pair, restriction, cache_key, opts) do
+  defp run_inspector(command, root, pair, restriction, opts) do
     Probe.with_temp(fn directory ->
       response = Path.join(directory, "response.json")
       request = request(command, restriction, opts)
@@ -175,17 +196,16 @@ defmodule Blitz.MixWorkspace.MixInspector do
           resources: %{cpu: 1, memory_mib: 128}
         })
 
-      read_inspection(child, response, root, {command, pair, cache_key, opts})
+      read_inspection(child, response, root, pair, opts)
     end)
   end
 
-  defp read_inspection(child, response, root, {command, pair, cache_key, opts}) do
-    with {:ok, _result} <- Probe.execute(child, timeout: 10_000),
+  defp read_inspection(child, response, root, pair, opts) do
+    with {:ok, _result} <-
+           Probe.execute(child, timeout: Keyword.get(opts, :inspector_timeout, 10_000)),
          {:ok, bytes} <- Probe.read(response, @maximum_response),
          {:ok, decoded} <- decode_response(bytes, root) do
-      observation = Map.put(decoded, "toolchain_identity", pair.identity)
-      remember_observation(command, observation, cache_key, opts)
-      {:ok, observation}
+      {:ok, Map.put(decoded, "toolchain_identity", pair.identity)}
     end
   end
 
@@ -449,46 +469,171 @@ defmodule Blitz.MixWorkspace.MixInspector do
     end
   end
 
+  # A slot replaces its previous observation. The content key additionally binds
+  # the full current inputs, exact argv, effective environment and paired VM.
+  defp cache_slot(command, root, restriction, opts) do
+    Hash.hash("mix-inspection-slot", {
+      root,
+      Map.new(command.env),
+      command.args,
+      Keyword.get(opts, :project_argv, command.args),
+      restriction,
+      Keyword.get(opts, :resolution_lockfile),
+      Keyword.get(opts, :inspection_inputs)
+    })
+  end
+
   defp cache_key(command, root, pair, restriction, opts) do
     case Keyword.get(opts, :input_hash) do
       nil ->
         nil
 
       input_hash ->
-        Hash.hash(
-          "mix-inspection-cache",
-          {root, input_hash, pair.identity, Map.new(command.env), command.args,
-           Keyword.get(opts, :project_argv, command.args), restriction,
-           Keyword.get(opts, :resolution_lockfile), Keyword.get(opts, :resolution_lock_hash),
-           Keyword.get(opts, :generation, 0)}
+        Hash.hash("mix-inspection-cache-v2", {
+          cache_slot(command, root, restriction, opts),
+          input_hash,
+          pair.identity,
+          Keyword.get(opts, :resolution_lock_hash),
+          System.version(),
+          System.otp_release()
+        })
+    end
+  end
+
+  defp cached(_slot, nil, _root, _opts), do: :miss
+
+  defp cached(slot, key, root, opts) do
+    with {:ok,
+          %{"key" => ^key, "guard" => guard, "observation" => observation, "digest" => digest}} <-
+           cached_record(slot, opts),
+         true <- digest == Hash.hash("inspection-observation", observation),
+         :ok <- validate_response(observation, root),
+         true <- reusable_observation?(observation),
+         true <- is_binary(guard) and dependency_guard(observation, opts) == guard do
+      if table = opts[:observation_cache] do
+        :ets.insert(
+          table,
+          {{:inspection_hit, slot},
+           %{
+             "key" => key,
+             "guard" => guard,
+             "observation" => observation,
+             "digest" => digest
+           }}
         )
+      end
+
+      {:ok, observation}
+    else
+      _other -> :miss
     end
   end
 
-  defp cached(nil, _key), do: :miss
-  defp cached(_table, nil), do: :miss
+  defp observation_hit(slot, opts) do
+    case opts[:observation_cache] do
+      nil ->
+        :miss
 
-  defp cached(table, key) do
-    case :ets.lookup(table, {:mix_inspection, key}) do
-      [{{:mix_inspection, ^key}, observation}] -> {:ok, observation}
-      [] -> :miss
+      table ->
+        case :ets.take(table, {:inspection_hit, slot}) do
+          [{{:inspection_hit, ^slot}, record}] -> {:ok, record}
+          [] -> :miss
+        end
     end
   end
 
-  defp remember(nil, _key, _value), do: :ok
-  defp remember(_table, nil, _value), do: :ok
-  defp remember(table, key, value), do: :ets.insert(table, {{:mix_inspection, key}, value})
+  defp cache_enabled?(opts),
+    do: not is_nil(opts[:memo]) or not is_nil(opts[:inspection_store])
 
-  defp path_context(command),
-    do:
-      Hash.hash(
-        "inspection-path-context",
-        {Path.expand(command.cd || File.cwd!()), Map.new(command.env)}
-      )
+  defp cached_record(slot, opts) do
+    case Keyword.get(opts, :memo) do
+      nil ->
+        disk_record(slot, opts)
 
-  defp remember_paths(command, observation, opts) do
+      table ->
+        case :ets.lookup(table, {:mix_inspection, slot}) do
+          [{{:mix_inspection, ^slot}, record}] ->
+            record
+
+          [] ->
+            record = disk_record(slot, opts)
+            :ets.insert(table, {{:mix_inspection, slot}, record})
+            record
+        end
+    end
+  end
+
+  defp disk_record(slot, opts) do
+    case Keyword.get(opts, :inspection_store) do
+      %Store{} = store -> Store.inspection(store, slot)
+      _other -> :miss
+    end
+  end
+
+  defp remember(slot, record, opts) do
     if table = Keyword.get(opts, :memo) do
-      :ets.insert(table, {{:mix_inspection_paths, path_context(command)}, observation["paths"]})
+      :ets.insert(table, {{:mix_inspection, slot}, {:ok, record}})
+    end
+
+    # Only a live authorized worker may publish. Plans never write a cache.
+    case Keyword.get(opts, :inspection_store) do
+      %Store{lease: lease, worker_token: token} = store
+      when is_pid(lease) and is_reference(token) ->
+        # Raw dependency declarations can contain credentials. Keep observations
+        # with explicit dependency environments in the invocation-local memo only.
+        declarations =
+          record["observation"]["declarations"] ++
+            record["observation"]["materialization"]["path_dependencies"]
+
+        if Enum.all?(declarations, &(&1["system_env"] == [])) and
+             byte_size(JSON.encode!(record)) < @maximum_response - 1 do
+          Store.put_inspection!(store, slot, record)
+        end
+
+      _other ->
+        :ok
+    end
+  end
+
+  # Mix's resolved graph is not solely a function of the top-level mix.exs.
+  # Guard every previously resolved checkout. For path dependencies use their
+  # current contents by default; remote checkouts are lock-identified inputs.
+  # An explicit config-input contract may narrow local reads, but the actual
+  # validation fingerprint is always the complete task input fingerprint.
+  defp dependency_guard(observation, opts) do
+    required = observation["materialization"]["required"]
+    roots = Enum.map(required, & &1["path"])
+    file_opts = Keyword.take(opts, [:store_dir, :counters, :observation_cache])
+
+    required
+    |> Enum.sort_by(& &1["path"])
+    |> Enum.reduce_while([], fn entry, acc ->
+      root = entry["path"]
+      declared = Keyword.get(opts, :inspection_inputs)
+
+      digest =
+        with {:ok, canonical} <- FileFingerprint.canonical_root(root) do
+          options = Keyword.put(file_opts, :declared_roots, roots)
+
+          if entry["kind"] == "path" and is_nil(declared) do
+            FileFingerprint.path_tree(canonical, options)
+          else
+            paths =
+              ["mix.exs", "mix.lock", "config", ".formatter.exs", ".credo.exs"] ++
+                List.wrap(declared)
+
+            input = FileFingerprint.inputs(canonical, paths, options)
+            if input.reasons == [], do: input.hash
+          end
+        else
+          _other -> nil
+        end
+
+      if is_binary(digest), do: {:cont, [{root, digest} | acc]}, else: {:halt, nil}
+    end)
+    |> case do
+      nil -> nil
+      values -> Hash.hash("mix-inspection-dependencies", values)
     end
   end
 

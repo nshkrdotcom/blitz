@@ -68,6 +68,20 @@ defmodule Blitz.MixWorkspace.DependencyState do
     state(key, command.id, context)
   end
 
+  @doc false
+  def acquisition_observation(command, opts) do
+    with {:ok, root} <- FileFingerprint.canonical_root(command.cd || File.cwd!()),
+         {:ok, inspection} <- MixInspector.inspect(command, opts) do
+      %{
+        inspection: inspection,
+        aliases: inspection["aliases"],
+        acquisition_scope: scope(%{root: root, command: command, inspection: inspection})
+      }
+    else
+      _unknown -> %{inspection: nil, aliases: [], acquisition_scope: nil}
+    end
+  end
+
   @spec materialization(map(), Command.t() | nil) ::
           {:ok, :present} | {:missing, [term()]} | {:unknown, term()}
   def materialization(state, command \\ nil) do
@@ -252,16 +266,37 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp inspect_node({root, _context_hash} = key, public_id, inspection_command, context, visiting) do
+    observe = fn -> observe_node(root, public_id, inspection_command, context) end
+
+    # One inspection per identical invocation-local context; independent roots
+    # and contexts never hold this lock while recursively visiting children.
+    {node, context} =
+      case context.opts[:memo] do
+        nil ->
+          observe.()
+
+        memo ->
+          case :global.trans({{__MODULE__, memo, key}, self()}, observe, [node()]) do
+            :aborted -> observe.()
+            result -> result
+          end
+      end
+
+    context = %{context | nodes: Map.put(context.nodes, key, node)}
+    visiting = Map.put(visiting, root, true)
+    {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
+    node = %{node | edges: edges}
+    {key, %{context | nodes: Map.put(context.nodes, key, node)}}
+  end
+
+  defp observe_node(root, public_id, inspection_command, context) do
     basic = prepare_basic(root, inspection_command, context)
     context = %{context | seeds: Map.put_new(context.seeds, root, basic)}
     {extra, context} = workspace_inputs(context, basic)
 
-    input_hash =
-      if basic.files_hash && extra.hash,
-        do: Hash.hash("inspection-inputs", {basic.files_hash, extra.hash}),
-        else: nil
+    input_hash = inspection_input_hash(basic, extra, context.opts)
 
-    inspect_opts = Keyword.put(context.opts, :input_hash, input_hash)
+    inspect_opts = Keyword.merge(context.opts, input_hash: input_hash, defer_cache: true)
     inspector = Keyword.get(context.opts, :inspector, &MixInspector.inspect/2)
 
     observation =
@@ -271,12 +306,29 @@ defmodule Blitz.MixWorkspace.DependencyState do
         {:unknown, :inspection_capacity_unavailable}
       end
 
-    node = build_node(root, public_id, basic, extra, observation, inspection_command, context)
-    context = %{context | nodes: Map.put(context.nodes, key, node)}
-    visiting = Map.put(visiting, root, true)
-    {edges, context} = enumerate_edges(node, inspection_command, context, visiting)
-    node = %{node | edges: edges}
-    {key, %{context | nodes: Map.put(context.nodes, key, node)}}
+    {build_node(root, public_id, basic, extra, observation, inspection_command, context), context}
+  end
+
+  defp inspection_input_hash(basic, extra, opts) do
+    if basic.status == :ok and is_binary(extra.hash) do
+      case Keyword.get(opts, :inspection_inputs) do
+        nil ->
+          Hash.hash("inspection-inputs", {basic.files_hash, extra.hash})
+
+        paths ->
+          inputs = FileFingerprint.inputs(basic.root, paths, opts)
+
+          if inputs.reasons == [] do
+            Hash.hash("inspection-config-inputs", {
+              basic.mix_exs_hash,
+              basic.mix_lock_hash,
+              basic.config_hash,
+              inputs.hash,
+              extra.hash
+            })
+          end
+      end
+    end
   end
 
   defp enumerate_edges(%{inspection: nil}, _command, context, _visiting), do: {[], context}
@@ -349,16 +401,22 @@ defmodule Blitz.MixWorkspace.DependencyState do
     file_reasons =
       if inspection_changed?, do: [:inspection_mutated_inputs | file_reasons], else: file_reasons
 
-    if file_reasons == [] do
-      full_input_hash = Hash.hash("inspection-inputs", {refined.files_hash, extra.hash})
+    file_reasons =
+      if file_reasons == [] do
+        full_input_hash = inspection_input_hash(refined, extra, context.opts)
 
-      MixInspector.cache_observation(
-        %{command | cd: root},
-        inspection,
-        full_input_hash,
-        context.opts
-      )
-    end
+        case MixInspector.cache_observation(
+               %{command | cd: root},
+               inspection,
+               full_input_hash,
+               context.opts
+             ) do
+          :ok -> []
+          :changed -> [:inspection_mutated_inputs]
+        end
+      else
+        file_reasons
+      end
 
     missing_locks =
       for dep <- inspection["declarations"],

@@ -111,6 +111,25 @@ defmodule Blitz.TestState.Store do
   def revoke_worker(store, pid) when is_pid(pid),
     do: request!(store, {:revoke_worker, pid})
 
+  @doc false
+  def inspection(store, slot) do
+    read_json(inspection_path(store, slot), 8 * 1024 * 1024)
+  end
+
+  @doc false
+  def put_inspection!(store, slot, value) do
+    request!(store, {:inspection, slot, value})
+  end
+
+  @doc false
+  def clear_inspections!(store), do: request!(store, :clear_inspections)
+
+  defp inspection_path(store, slot) do
+    unless valid_hash?(slot), do: raise(ArgumentError, "invalid inspection slot")
+    "sha256:" <> digest = slot
+    Path.join([store.root, "inspection", digest <> ".json"])
+  end
+
   @spec covered?(t(), map()) :: boolean()
   def covered?(store, expected) do
     case lookup(store, expected) do
@@ -243,6 +262,19 @@ defmodule Blitz.TestState.Store do
   defp dispatch({:lookup, expected}, state, _access) do
     {result, state} = cached_lookup(state, expected.task_state_hash)
     {match_identity(result, expected), state}
+  end
+
+  defp dispatch({:inspection, slot, value}, state, access) do
+    path = inspection_path(state.store, slot)
+    atomic_write!(path, value, state, access)
+    File.chmod!(path, 0o600)
+    {:ok, state}
+  end
+
+  defp dispatch(:clear_inspections, state, {token, capability, caller}) do
+    guard!(state, token, capability, caller)
+    File.rm_rf!(Path.join(state.store.root, "inspection"))
+    {:ok, state}
   end
 
   defp dispatch({:pending, expected}, state, access),

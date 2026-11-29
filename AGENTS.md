@@ -13,7 +13,8 @@
   Pending revokes before attempts; failed/unverified outcomes defeat old passes.
   Verify inputs at readiness and after validation; never certify an untested
   post-pipeline tree. Standard acquisition alone has a verified post-lock and
-  materialization contract. Build/docs/PLT artifacts are not implied by evidence.
+  materialization contract. Generated files are not implied by evidence unless
+  explicitly declared with `required_outputs`; never restore artifacts.
 - Keep canonical transitive/external dependency identity and tagged uncertainty.
   Inspect dynamic trusted Mix config in a verified paired child Elixir VM using
   direct Mix APIs, a fixed script and argv response path. Normalize bounded JSON;
@@ -22,10 +23,13 @@
 - Opaque env callbacks/MFAs and command mappers require explicit semantic keys.
   Consumers declare repository-specific invalidators and external state. Keep
   cache eligibility separate from mutation scope: known read-only opt-out revokes
-  its own scope; known writers affect dependents; unknown writers fence safely.
-- Internal semantic conflict gates are input-oriented. At most one monitored
-  asynchronous preparation/verification worker shares CPU/memory admission;
-  do not block the coordinator with snapshots, probes or store IO. Release child
+  its own scope; known writers revoke their owned scope and dependents check
+  current closure; unknown writers fence safely. `read_only?` is not a cache key.
+- Internal semantic conflict gates are input-oriented. Independent monitored
+  preparation/verification workers share CPU/memory admission. Live runs do not
+  eagerly construct an advisory plan. Configuration observations are advisory
+  and require current input guards; no cached observation authorizes a skip.
+  Do not block the coordinator with snapshots, probes or store IO. Release child
   reservations on OS completion, finalize evidence before releasing successors,
   and prevent canceled/stale workers from publishing under the run's lease.
 - Resource estimates describe command demand, not developer machines. Maintain
@@ -52,7 +56,7 @@
   Keep historical version links, SVG/badges/license and zero third-party runtime
   dependencies. Do not claim unmeasured performance gains.
 - Run targeted regressions while editing, then `bash scripts/ci.sh`: formatting,
-  warnings-as-errors dev/test compilation and full tests, strict Credo, Dialyzer,
+  warnings-as-errors compilation and full tests, strict Credo, Dialyzer,
   warning-free ExDoc, actual examples and Hex content checks. Execute benchmarks
   per `guides/benchmarking.md`; distinguish synthetic policy from hardware data.
   Fix defects and rerun final gates. Report unavailable/unexecuted checks honestly.

@@ -612,7 +612,7 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp config?(path, root, opts) do
-    path in [".formatter.exs", ".credo.exs"] or
+    Path.basename(path) in [".formatter.exs", ".credo.exs"] or
       path_under?(path, ["config" | Keyword.get(opts, :config_paths, [])], root)
   end
 

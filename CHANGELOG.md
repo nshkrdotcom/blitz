@@ -115,9 +115,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ancestors, detached process sessions and separate invocations are not contained.
   The CPU experiment remains disabled by default on every platform; unsupported
   or inconsistent pressure scopes fall back to nominal admission.
-- Performance changes require equivalent-work measurements. The repository
-  includes qualification and benchmark infrastructure without measured speedup
-  claims or promotion of deferred artifact-cache/profiling/control features.
+- Live impact execution builds lightweight scheduling slots instead of eagerly
+  computing a provisional full plan. Concurrent resource-accounted observation
+  workers and guarded local configuration reuse avoid repeated child inspection;
+  current task fingerprints and pending/pass publication remain authoritative.
+- Add opt-in `inspection_inputs` for conventional configuration dependencies,
+  `read_only?: true` to separate mutation scope from reuse, and `required_outputs`
+  to bind validation reuse to declared generated regular files. No artifact
+  restoration or implicit output inference is introduced.
+- Limit scoped writer invalidation to owned project evidence. Transitive exact
+  fingerprints continue to protect dependent tasks, including external projects.
+- Run independent fixture modules asynchronously, bound integration concurrency,
+  shorten the actual inspector deadline fixture and retain real process cleanup.
+- Run equivalent-work benchmark point gates before one full release check per
+  supported toolchain. Keep broader stress experiments opt-in; unavailable
+  attributable memory is reported without a memory acceptance claim. No measured
+  speedup is claimed.
 
 ## [0.5.0] - 2026-11-27
 

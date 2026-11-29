@@ -134,9 +134,10 @@ Zero means no empty-active wait. Expiry produces `:memory_headroom_timeout` or
 Collect-all considers other ready chains without granting each a new allowance.
 Fail-fast stops after its first deterministic failure.
 
-A completed child releases its reservation before impact verification. At most
-one monitored preparation/verification worker reserves 1 CPU (clamped) and
-384 MiB through the same policy. If no active work and this probe cannot fit,
+A completed child releases its reservation before impact verification. Each
+monitored preparation/verification worker reserves 1 CPU (clamped) and 384 MiB
+through the same policy. Independent observations can overlap; known writers
+and their affected readers remain ordered. Store publication remains serialized. If no active work and this probe cannot fit,
 impact may use a valid current memo or execute without reusable evidence;
 inspection does not create a deadlock. Heartbeats do not trigger memory probes.
 macOS sample reuse is bounded to 250 ms and retains the same observation debit.

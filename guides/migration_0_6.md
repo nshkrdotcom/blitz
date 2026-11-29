@@ -17,7 +17,7 @@ single scheduler remain. There is no legacy skip adapter.
 | Callback name/arity considered identity | Nonempty `cache_key` for task env callback/MFA, `command_mapper_cache_key` for mapper |
 | Custom/alias tasks assumed by friendly name | Explicit stable-validation contract or no reuse; full custom input surface |
 | Writing formatter reusable | Never reusable; check-only format with safe supported args remains eligible |
-| Passed evidence used as artifact assumption | Dependency materialization checked; build/PLT/docs must be provisioned explicitly |
+| Passed evidence used as artifact assumption | Dependency materialization checked; generated files may be declared with `required_outputs` or provisioned explicitly |
 | Automatic Mix-to-Elixir ANSI rewrite | Exact requested executable/argv; opt into supported color explicitly |
 | Universal Mix resource prior | Argument-aware priors and preserved partial overrides |
 | Whole-CPU quota floor and parent scheduler cap | Authoritative mCPU and OS/affinity/quota capacity |
@@ -32,9 +32,13 @@ resolved materialized state. Deleting a required checkout prevents an old pass
 from suppressing required fetches. Scope includes env/target, paths, declarations
 and supported acquisition restrictions; prod-only and test scopes are distinct.
 
-Use `cache?: false` for producers whose actual generated artifacts are needed.
-A non-cacheable known reader invalidates its own task; known writers invalidate
-related scopes, and unknown-scope writers fence/invalidate conservatively.
+Use `required_outputs` for explicitly named generated files, or `cache?: false`
+for producers whose undeclared generated artifacts are needed. A non-cacheable
+known reader invalidates its own task; `read_only?: true` can declare that scope
+for unkeyed callbacks without enabling reuse. Known writers revoke their owned
+scope; dependent input identities are rechecked. Unknown-scope writers still
+fence/invalidate conservatively. Configuration observations may be reused across
+invocations, but they never substitute for current validation input evidence.
 Unknown inspection always runs without reusable evidence. Forced failures and
 pending crashes defeat prior passes; there is no alternate baseline escape.
 

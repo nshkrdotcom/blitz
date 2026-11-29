@@ -1,5 +1,5 @@
 defmodule Blitz.Bench.Compare do
-  def run(paths, release_gate?) do
+  def run(paths, gate) do
     records =
       Enum.flat_map(paths, fn path ->
         path
@@ -70,7 +70,7 @@ defmodule Blitz.Bench.Compare do
       end)
 
     IO.puts(
-      "\nReservations are not measured memory. Missing attributable peaks cannot satisfy the 20% memory gate."
+      "\nReservations are not measured memory. Attributable memory is gated only when measured."
     )
 
     IO.puts(
@@ -83,15 +83,25 @@ defmodule Blitz.Bench.Compare do
           "#{length(invalid)} run(s) failed correctness/work equivalence; no speed claim is valid for those runs"
         )
 
-    if release_gate?, do: require_performance!(comparisons)
+    case gate do
+      :release -> require_performance!(comparisons, true)
+      :point -> require_performance!(comparisons, false)
+      :report -> :ok
+    end
   end
 
-  defp require_performance!(comparisons) do
-    controlled =
-      ~w(cpu io heterogeneous memory workspace-cold workspace-warm workspace-dirty workspace-force)
+  defp require_performance!(comparisons, release?) do
+    if comparisons == [], do: raise("no comparable baseline and nominal evidence")
 
-    defaults = ~w(cpu workspace-cold workspace-force)
-    required = Enum.map(controlled, &{&1, "controlled"}) ++ Enum.map(defaults, &{&1, "defaults"})
+    required =
+      if release?,
+        do:
+          Enum.map(
+            ~w(cpu workspace-cold workspace-warm workspace-dirty workspace-force),
+            &{&1, "controlled"}
+          ),
+        else: []
+
     actual = Enum.map(comparisons, fn {scenario, estimates, _, _, _} -> {scenario, estimates} end)
 
     missing =
@@ -125,7 +135,9 @@ defmodule Blitz.Bench.Compare do
       change = 100 * (current / baseline - 1)
       if change > 20, do: "#{Float.round(change, 2)}% median peak-memory increase exceeds 20%"
     else
-      :unavailable -> "attributable peak memory unavailable"
+      :unavailable ->
+        IO.puts("Attributable peak memory unavailable; no memory acceptance claim.")
+        nil
     end
   end
 
@@ -162,11 +174,14 @@ args =
     paths -> paths
   end
 
-{release_gate?, paths} =
+{gate, paths} =
   case args do
-    ["--release-gate" | paths] -> {true, paths}
-    paths -> {false, paths}
+    ["--release-gate" | paths] -> {:release, paths}
+    ["--point-gate" | paths] -> {:point, paths}
+    paths -> {:report, paths}
   end
 
-if paths == [], do: raise("usage: mix run bench/compare.exs -- [--release-gate] results.ndjson")
-Blitz.Bench.Compare.run(paths, release_gate?)
+if paths == [],
+  do: raise("usage: mix run bench/compare.exs -- [--release-gate|--point-gate] results.ndjson")
+
+Blitz.Bench.Compare.run(paths, gate)

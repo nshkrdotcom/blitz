@@ -125,7 +125,8 @@ Project specs support sibling checkouts. Workspace commands isolate deps and
 build paths, set `MIX_ENV` explicitly and unset `HEX_API_KEY` by default. A custom
 `HEX_HOME` is opt-in. Duplicate directory aliases are rejected. Static `env`
 pairs, a unary callback or an MFA can provide explicit overrides; the last value
-wins, including `nil` to unset. Callback evidence requires a stable `cache_key`.
+wins, including `nil` to unset. Callback evidence requires a stable `cache_key`; `read_only?: true` can
+declare mutation scope without enabling reuse.
 
 The `/4` API accepts all raw runner options:
 
@@ -150,8 +151,13 @@ cleanliness alone cannot skip anything. Recursive local and external path
 inputs, lock/config changes, actual effective argv/env and child toolchain
 identity participate. Unknown inspection runs without reusable evidence.
 
-Live decisions occur after predecessors and relevant writers resolve. Stable
-validation requires equal known before/after identities. A formatter that writes
+Live runs schedule observations without a full preliminary impact plan.
+Independent preparation and verification share the normal resource budget.
+Current task inputs are still observed at readiness and after execution.
+Local configuration observations can be reused across invocations; they are
+not passing evidence. See the optional `inspection_inputs` contract in
+[Test state](guides/test_state.md). Stable validation requires equal known
+before/after input identities. A formatter that writes
 files always runs and cannot certify the resulting tree as tested. Standard
 `deps.get` has a narrower post-acquisition contract: verified declarations,
 resolved lock and applicable physical checkouts may produce a post-state record.
@@ -159,8 +165,10 @@ Conditional preflights share the same scheduler and are checked when ready;
 equivalent already-materialized scopes do not fetch repeatedly.
 
 Passing validation does **not** promise `_build`, a PLT or generated docs still
-exist. Set a producing task's `cache?: false`, force it, or bootstrap outside
-impact when those artifacts are required. Consumers must declare arbitrary
+exist. A producer may declare `required_outputs: ["_build/my-output"]` to bind
+reuse to the current content of specific generated files. Missing or changed
+outputs require execution; Blitz never restores artifacts. For undeclared
+outputs, use `cache?: false`, force, or bootstrap outside impact. Consumers must declare arbitrary
 external/ignored inputs, mutable services and callback semantics, or disable
 reuse. Keep inputs stable while validating; pre/post checks are not filesystem
 snapshot isolation and cannot detect arbitrary edit-and-revert races.
@@ -170,7 +178,7 @@ Read [Impact CI](guides/impact_ci.md), [Test state](guides/test_state.md), and
 
 ## Migration and development
 
-Run the full Linux qualification from a clean commit with
+Run the Linux qualification from a clean commit with
 `bash scripts/qualify-release.sh`. The benchmarking guide describes the
 Docker requirements, checkpoints, benchmark acceptance and failure logs.
 

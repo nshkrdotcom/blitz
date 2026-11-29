@@ -119,11 +119,13 @@ not inferred. Declare them, force execution, or set `cache?: false`.
 
 Cache eligibility and mutation scope are separate. An opted-out known read-only
 validator invalidates its own project/task evidence. A known writer invalidates
-affected project/dependent scopes. Configured but unselected projects whose
-closures were not established in the invocation are potential dependents, so a
-writer also revokes their project scopes. An opaque unkeyed environment callback,
-mapper or custom writer conservatively invalidates the store and holds an
-internal mutation fence. Ordinary independent read-only pipelines retain overlap.
+its owned project scope; dependent evidence is checked against its current
+transitive inputs, including unselected projects on their next invocation.
+An opaque unkeyed environment callback, mapper or custom writer conservatively
+invalidates the store and holds an internal mutation fence. Declare `read_only?: true`
+when an unkeyed task and its callbacks do not mutate validation inputs; it
+still cannot reuse evidence without the required semantic keys. Ordinary
+independent read-only pipelines retain overlap.
 
 At readiness, current inputs are checked and a known attempted key is marked
 pending before execution. After child completion, a monitored resource-accounted
@@ -137,7 +139,36 @@ stable. See [Impact CI](impact_ci.md).
 Keep external inputs stable throughout a run. The checks detect ordinary edits;
 they provide no filesystem snapshot isolation or arbitrary ABA/edit-and-revert
 guarantee. Validation evidence does not promise generated build/PLT/docs files.
-Use `cache?: false` on an artifact producer or bootstrap/force it when needed.
+For an artifact producer, `required_outputs: ["_build/my-output"]` declares
+project-relative regular files. Current content hashes participate in its exact
+identity; missing or changed files cause execution. A successful producer must
+actually materialize every declared file. Output-only changes may publish the
+post-output identity when the validation inputs remained stable. Files must be
+outside the task's tracked input surface (normally ignored generated outputs).
+There is no artifact restoration, directory or glob contract. Use `cache?: false`
+or bootstrap/force when outputs are not explicitly declared.
+
+## Configuration observations
+
+Live runs create a lightweight schedule and inspect configurations under the
+same resource budget as other work. An invocation-local memo and local
+`inspection/` records in the v2 store reuse normalized, guarded observations.
+The records are replaceable and disposable; deleting them causes reinspection,
+not loss of passing evidence. They contain normalized Mix metadata and should
+not be uploaded as audit records. Unknown or malformed observations miss the
+cache. Actual task inputs, dependencies, materialization and latest evidence
+are still checked at readiness; actual execution is verified afterward.
+
+By default, inspection reuse is keyed by the full current observed input surface,
+exact argv/env, toolchain and dependency context. For conventional projects that
+do not inspect arbitrary source/test files in `project/0` or config helpers,
+`impact_policy: [inspection_inputs: []]` opts into a narrower configuration
+contract. Mix files, locks, config and discovered formatter/Credo configuration
+remain inputs; list additional files or directories read by configuration,
+relative to each inspected project. Workspace invalidators still apply. This
+contract only narrows configuration inspection, never task fingerprints. Do not
+opt in for dynamic configuration that reads undeclared inputs. Keep dependency
+checkout contents consistent with their locks and explicit env contracts.
 
 ## Leases, ordering and retention
 

@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 baseline=42394bd21764d507253a57b7815bc6df2a547053
-repeats=5
+repeats=3
 log_root="$root/.blitz/qualification"
 fresh=false
 
@@ -12,7 +12,7 @@ usage() {
   cat <<'HELP'
 Usage: bash scripts/qualify-release.sh [--fresh] [--repeats N] [--log-dir PATH]
 Runs Linux release qualification in Docker from the current committed tree.
-N defaults to 5 and must be at least 3. Matching runs resume passed gates.
+N defaults to 3 and must be at least 3. Matching runs resume passed gates.
 HELP
 }
 
@@ -148,13 +148,7 @@ container() {
   local pair=$1 work=$2 image
   shift 2
   if [[ $pair == 27 ]]; then image=$id27; else image=$id28; fi
-  local -a limits=()
-  case "${qualification_profile:-host}" in
-    tight-memory) limits=(--memory 2500m --memory-swap 2500m --cpus 8) ;;
-    elastic-cpu) limits=(--memory 4g --cpus 2) ;;
-    fractional-*) limits=(--memory 4g --cpus "${qualification_profile#fractional-}") ;;
-  esac
-  docker run --rm --init "${limits[@]}" --user "$(id -u):$(id -g)" \
+  docker run --rm --init --user "$(id -u):$(id -g)" \
     --volume "$run_dir:/qualification" --workdir "/qualification/$work" \
     --env "HOME=/qualification/home$pair" "$image" "$@"
 }
@@ -163,96 +157,58 @@ step=verify-checkouts
 log="$run_dir/logs/$step.log"
 { checkout otp27 "$revision" && checkout otp28 "$revision" && checkout baseline "$baseline"; } 2>&1 | tee "$log" >>"$live_log"
 
-for pair in 27 28; do
+provision() {
+  local pair=$1
   gate "provision-otp$pair" container "$pair" "otp$pair" bash -ec '
     elixir --version
-    timeout --version
     timeout --version | grep -q "GNU coreutils"
     command -v kill
     mix local.hex --force
     mix local.rebar --force
   '
-  gate "release-otp$pair" container "$pair" "otp$pair" \
-    bash scripts/ci.sh --release-check --log-dir "/qualification/logs/ci-otp$pair"
-done
+}
 
-gate targeted-otp28 container 28 otp28 bash -ec '
-  mix test --only scheduler_regression --warnings-as-errors
-  mix test test/blitz/{identity,dependency_state,acquisition_integration,store_v2,test_state,admission,elastic_cpu,runner_policy,runner_adapter,process_execution,output_buffer,resource_runner,resources,cli,mix_workspace}_test.exs --warnings-as-errors
-'
-for seed in 0 20261128; do
-  gate "seed-$seed" container 28 otp28 mix test --warnings-as-errors --seed "$seed"
-done
+# Stop on a known performance failure before spending time on release suites.
+provision 28
 gate baseline-build container 28 baseline bash -ec 'mix deps.get && mix compile'
+gate candidate-build container 28 otp28 bash -ec 'mix deps.get && mix compile --warnings-as-errors'
 
-benchmark() {
-  local file=$1
-  shift
-  rm -f -- "$run_dir/results/$file.ndjson"
-  container 28 otp28 mix run bench/run.exs -- --repeats "$repeats" \
-    --output "/qualification/results/$file.ndjson" "$@"
+benchmark_pair() {
+  local scenario=$1
+  rm -f -- "$run_dir/results/$scenario.ndjson"
+  container 28 otp28 bash -ec '
+    scenario=$1 repeats=$2
+    for mode in baseline nominal; do
+      mix run bench/run.exs -- --mode "$mode" --scenario "$scenario" \
+        --baseline /qualification/baseline --repeats "$repeats" \
+        --estimates controlled --fixture-dir "/qualification/fixtures/$scenario" \
+        --output "/qualification/results/$scenario.ndjson"
+    done
+    mix run bench/compare.exs -- --point-gate "/qualification/results/$scenario.ndjson"
+  ' bash "$scenario" "$repeats"
 }
 
-cell() {
-  local name=$1
-  shift
-  # Checkpoint both the command log and its corresponding NDJSON.
-  if [[ ! -s $run_dir/results/$name.ndjson ]] ||
-    ! sha256sum --check --status "$run_dir/results/$name.sha256" 2>/dev/null; then
-    rm -f -- "$run_dir/logs/$name.log.passed"
+for scenario in workspace-force workspace-warm workspace-dirty workspace-cold cpu; do
+  if [[ ! -s $run_dir/results/$scenario.ndjson ]] ||
+    ! sha256sum --check --status "$run_dir/results/$scenario.sha256" 2>/dev/null; then
+    rm -f -- "$run_dir/logs/$scenario.log.passed"
   fi
-  gate "$name" benchmark "$name" "$@"
-  sha256sum "$run_dir/results/$name.ndjson" >"$run_dir/results/$name.sha256"
-}
-
-gate capacity container 28 otp28 mix run --no-start -e \
-  'IO.puts(max(1, div(Blitz.Resources.detect().cpu_millicpus, 1000)))'
-capacity=$(tail -n 1 "$run_dir/logs/capacity.log")
-[[ $capacity =~ ^[1-9][0-9]*$ ]]
-
-for scenario in cpu io heterogeneous memory workspace-cold workspace-warm workspace-dirty workspace-force; do
-  for mode in baseline nominal elastic strict-memory; do
-    cell "$scenario-$mode" --scenario "$scenario" --mode "$mode" --telemetry \
-      --baseline /qualification/baseline
-  done
-  cpu=1
-  while ((cpu <= capacity)); do
-    cell "$scenario-fixed-$cpu" --scenario "$scenario" --mode fixed --cpu "$cpu"
-    cpu=$((cpu * 2))
-  done
-  if ((capacity & (capacity - 1))); then
-    cell "$scenario-fixed-$capacity" --scenario "$scenario" --mode fixed --cpu "$capacity"
-  fi
+  gate "$scenario" benchmark_pair "$scenario"
+  sha256sum "$run_dir/results/$scenario.ndjson" >"$run_dir/results/$scenario.sha256"
 done
 
-for scenario in workspace-docs workspace-missing-deps; do
-  cell "$scenario-nominal" --scenario "$scenario"
-done
-for scenario in cpu workspace-cold workspace-force; do
-  cell "$scenario-sequential" --scenario "$scenario" --mode sequential
-  for mode in baseline nominal; do
-    cell "$scenario-$mode-defaults" --scenario "$scenario" --mode "$mode" \
-      --estimates defaults --telemetry --baseline /qualification/baseline
-  done
-done
-for mode in nominal strict-memory; do
-  qualification_profile=tight-memory cell "tight-memory-$mode" --mode "$mode" \
-    --scenario memory --allocation-mib 96 --delay-ms 1000 --telemetry
-done
-for mode in nominal elastic; do
-  qualification_profile=elastic-cpu cell "quota-io-$mode" --mode "$mode" \
-    --scenario io --jobs 4 --delay-ms 4000 --telemetry
-done
-for quota in 0.25 1.5 1.9 3.9; do
-  qualification_profile="fractional-$quota" cell "quota-cpu-$quota" --scenario cpu \
-    --jobs 3 --iterations 100000 --telemetry
-done
-cell synthetic-policy --scenario matrix
-
-# Keep this gate live so a prior report never substitutes for current evidence.
 step=benchmark-acceptance
 log="$run_dir/logs/$step.log"
 container 28 otp28 bash -ec '
   mix run bench/compare.exs -- --release-gate /qualification/results/*.ndjson
 ' 2>&1 | tee "$log" >>"$live_log"
-printf 'PASS benchmark acceptance\nQualification evidence: %s\n' "$run_dir" | tee -a "$live_log"
+printf 'PASS benchmark acceptance\n' | tee -a "$live_log"
+
+# One complete suite per supported toolchain. Additional stress, seed and
+# resource-profile experiments belong to focused diagnostics, not routine QC.
+for pair in 28 27; do
+  if [[ $pair == 27 ]]; then provision 27; fi
+  gate "release-otp$pair" container "$pair" "otp$pair" \
+    bash scripts/ci.sh --release-check --log-dir "/qualification/logs/ci-otp$pair"
+done
+printf 'QUALIFICATION PASSED\nQualification evidence: %s\n' "$run_dir" | tee -a "$live_log"

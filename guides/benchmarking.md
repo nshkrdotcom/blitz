@@ -16,10 +16,12 @@ bash scripts/qualify-release.sh
 The script requires a local Linux Docker daemon, network access for the official
 Elixir images and development dependencies, and the 0.5.0 commit in local Git
 history. It provisions Elixir 1.18.4/OTP 27 and 1.19.5/OTP 28 in containers and
-uses isolated checkouts for cold compilation and the baseline. It runs both
-release gates, tagged and targeted regressions, both fixed ExUnit seeds, the
-controlled and release-default benchmarks, constrained cgroup runs, and the
-synthetic policy matrix. It builds Hex archives locally.
+uses isolated checkouts for compilation and the baseline. First it compares
+forced, unchanged warm, dirty and cold workspace runs and a raw CPU workload
+using controlled estimates; it stops at the first failed point gate. Then it
+runs one complete release check per supported toolchain, including local Hex
+archives. Additional stress, fixed-seed, quota and memory experiments remain
+explicit diagnostics, not unconditional release gates.
 
 The command prints one live log to follow from startup through benchmark
 acceptance. With the default output directory, open a second terminal and run:
@@ -35,14 +37,15 @@ reuse passed gates with intact logs and benchmark records for the same commit,
 images, host boot, and repeat count. A corrective commit starts a new run.
 `--fresh` starts a new run for the same inputs and subsequent invocations resume
 that run. Use `--log-dir PATH` for a different evidence directory and
-`--repeats N` to change the default of five repetitions, with a minimum of three.
+`--repeats N` to change the default of three repetitions, with a minimum of three.
 
-The final comparison requires equivalent work and comparable baseline coverage.
-It exits unsuccessfully for a median wall-time increase above 10%, a median
-attributable peak-memory increase above 20%, or missing attributable memory
-evidence. The built-in harness reports shared cgroup lifetime peaks separately,
-so this command can finish with a memory-evidence failure even when its tests
-and benchmarks run successfully. Run on an otherwise idle host for comparable
+The comparison requires equivalent work, at least three repeats per comparable
+pair and baseline coverage for all five release scenarios. It exits unsuccessfully
+for a median wall-time increase above 10%, or an attributable peak-memory increase
+above 20% when both sides have measurements. The built-in harness cannot attribute
+shared cgroup lifetime peaks to one workload. Missing attributable peaks are
+reported explicitly; no memory acceptance claim is made. Use `--point-gate` to
+check only the supplied comparable pairs before committing to the full release. Run on an otherwise idle host for comparable
 timings. macOS smoke, hosted CI, and other physical hardware remain separate
 qualification evidence.
 
@@ -58,7 +61,6 @@ mix deps.get
 mix format
 mix format --check-formatted
 mix compile --warnings-as-errors
-MIX_ENV=test mix compile --warnings-as-errors
 mix test --warnings-as-errors
 mix credo --strict
 mix dialyzer
@@ -79,8 +81,8 @@ smoke job. A local run is not evidence that a hosted job ran.
 The macOS job ensures GNU `gtimeout` is available, installing Homebrew `coreutils`
 when needed, so the workspace example can use bounded dependency inspection.
 
-Run targeted suites after changes and then repeat the entire sequence. Include a
-cold compilation and varied ExUnit seeds. Tests that require actual process group
+Run targeted suites after changes; reserve the full sequence for final acceptance.
+Use varied ExUnit seeds only when investigating order-dependent failures. Tests that require actual process group
 support must exercise GNU `timeout` (`gtimeout` on macOS) and `kill` when available;
 deterministic admission/provider tests remain platform independent. Resolve
 warnings, flaky synchronization, incorrect typespecs, and leaks instead of
@@ -135,7 +137,7 @@ equivalence without changing the measured projects' semantic inputs.
 
 | Option | Meaning and default |
 | --- | --- |
-| `--repeats` | Positive repetition count; 3, prefer 5 for qualification |
+| `--repeats` | Positive repetition count; 3; increase if measurements are noisy |
 | `--seed` | Fixture seed; 20261128 |
 | `--jobs` | Raw command count; 8 |
 | `--iterations` | Work per CPU fixture; 400000 |

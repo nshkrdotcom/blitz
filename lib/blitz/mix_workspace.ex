@@ -5,7 +5,7 @@ defmodule Blitz.MixWorkspace do
 
   Configure `:root`, ordered `:projects`, `:tasks`, and optional `:isolation`.
   Tasks accept `:args`, `:color`, `:env`, `:mix_env`, `:preflight?`, partial
-  `:resources`, `:cache?`, and `:cache_key`. Environment overrides use last-wins
+  `:resources`, `:cache?`, `:cache_key`, `:read_only?`, and `:required_outputs`. Environment overrides use last-wins
   semantics, including nil unsets. A function/MFA environment callback needs a
   nonempty semantic key before impact evidence can be reused.
 
@@ -83,13 +83,16 @@ defmodule Blitz.MixWorkspace do
   @doc "Build stages for one workspace task and any missing dependency preflight."
   @spec plan(workspace_config(), task_name(), [String.t()]) :: [stage()]
   def plan(config, task, args \\ []) do
+    plan_with_budget(config, task, args, [])
+  end
+
+  defp plan_with_budget(config, task, args, ceilings) do
     workspace = load!(config)
     task_config = task!(workspace, task)
-    projects = paths(workspace)
-    commands = Enum.map(projects, &build_command(workspace, &1, task, task_config, args))
-    preflight = if task_config.preflight?, do: preflight(workspace, commands), else: []
+    commands = Enum.map(paths(workspace), &build_command(workspace, &1, task, task_config, args))
+    fetches = if task_config.preflight?, do: preflight(workspace, commands, ceilings), else: []
 
-    [%{task: :deps_get, commands: preflight}, %{task: task, commands: commands}]
+    [%{task: :deps_get, commands: fetches}, %{task: task, commands: commands}]
     |> Enum.reject(&(&1.commands == []))
   end
 
@@ -103,7 +106,8 @@ defmodule Blitz.MixWorkspace do
   @spec run!(workspace_config(), task_name(), [String.t()], [Blitz.option()]) :: :ok
   def run!(config, task, args, runner_opts) do
     Blitz.Runner.validate_options!(runner_opts)
-    config |> plan(task, args) |> Blitz.run!(Keyword.put_new(runner_opts, :fail_fast?, true))
+    stages = plan_with_budget(config, task, args, Keyword.get(runner_opts, :budget, []))
+    Blitz.run!(stages, Keyword.put_new(runner_opts, :fail_fast?, true))
     :ok
   end
 
@@ -111,6 +115,17 @@ defmodule Blitz.MixWorkspace do
   def command(workspace, project, task, args \\ []) do
     workspace = load!(workspace)
     build_command(workspace, project, task, task!(workspace, task), args)
+  end
+
+  @doc false
+  def placeholder_command(workspace, project, task, args) do
+    workspace = load!(workspace)
+    config = task!(workspace, task)
+
+    config =
+      if is_function(config.env) or is_tuple(config.env), do: %{config | env: nil}, else: config
+
+    build_command(workspace, project, task, config, args)
   end
 
   @doc false
@@ -212,7 +227,18 @@ defmodule Blitz.MixWorkspace do
 
     validate_keys!(
       config,
-      [:args, :color, :env, :mix_env, :preflight?, :resources, :cache?, :cache_key],
+      [
+        :args,
+        :color,
+        :env,
+        :mix_env,
+        :preflight?,
+        :resources,
+        :cache?,
+        :cache_key,
+        :read_only?,
+        :required_outputs
+      ],
       "tasks.#{name}"
     )
 
@@ -227,6 +253,15 @@ defmodule Blitz.MixWorkspace do
     unless is_list(Map.get(config, :args)),
       do: Mix.raise("tasks.#{name}.args must be a list")
 
+    outputs = Map.get(config, :required_outputs, [])
+
+    unless is_list(outputs) and
+             Enum.all?(outputs, fn path ->
+               is_binary(path) and path != "" and Path.type(path) == :relative and
+                 not Enum.any?(Path.split(path), &(&1 in ["..", ".", ".git", ".blitz"]))
+             end),
+           do: Mix.raise("tasks.#{name}.required_outputs must be project-relative file paths")
+
     %{
       args: Enum.map(Map.fetch!(config, :args), &to_string/1),
       color: boolean!(config, :color, false),
@@ -235,7 +270,9 @@ defmodule Blitz.MixWorkspace do
       preflight?: boolean!(config, :preflight?, name != :deps_get),
       resources: resources,
       cache?: boolean!(config, :cache?, true),
-      cache_key: key
+      cache_key: key,
+      read_only?: boolean!(config, :read_only?, false),
+      required_outputs: Enum.sort(Enum.uniq(outputs))
     }
   end
 
@@ -325,12 +362,26 @@ defmodule Blitz.MixWorkspace do
         {to_string(key), if(is_nil(value), do: nil, else: to_string(value))}
       end)
 
-  defp preflight(workspace, commands) do
-    Enum.flat_map(commands, fn command ->
-      case Acquisition.needed?(workspace, command) do
-        {{:missing, _reasons}, state} -> [Acquisition.build!(workspace, command, state)]
-        {_known_or_unknown, _state} -> []
-      end
+  defp preflight(workspace, commands, ceilings) do
+    capacity = Blitz.Resources.detect(ceilings)
+    cpu = max(1, div(capacity.cpu_millicpus, 1000))
+    memory = if capacity.memory_mib, do: max(1, div(capacity.memory_mib, 384)), else: 1
+
+    commands
+    |> Task.async_stream(
+      fn command -> {command, Acquisition.needed?(workspace, command)} end,
+      max_concurrency: min(cpu, memory),
+      timeout: :infinity
+    )
+    |> Enum.flat_map(fn
+      {:ok, {command, {{:missing, _reasons}, state}}} ->
+        [Acquisition.build!(workspace, command, state)]
+
+      {:ok, {_command, {_known_or_unknown, _state}}} ->
+        []
+
+      {:exit, reason} ->
+        exit(reason)
     end)
   end
 

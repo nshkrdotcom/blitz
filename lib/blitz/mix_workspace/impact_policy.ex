@@ -84,11 +84,17 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
             "deps_get_lockfile_self_invalidation was removed in 0.6.0; acquisition always includes the lockfile"
     end
 
-    policy = Keyword.validate!(policy, workspace_invalidators: [], aggregate_docs_projects: [])
+    policy =
+      Keyword.validate!(policy,
+        workspace_invalidators: [],
+        aggregate_docs_projects: [],
+        inspection_inputs: nil
+      )
 
     Enum.each(policy, fn {key, paths} ->
-      unless is_list(paths) and Enum.all?(paths, &is_binary/1),
-        do: raise(ArgumentError, "impact_policy #{key} must be a list of paths")
+      unless (key == :inspection_inputs and is_nil(paths)) or
+               (is_list(paths) and Enum.all?(paths, &is_binary/1)),
+             do: raise(ArgumentError, "impact_policy #{key} must be a list of paths")
     end)
 
     policy
@@ -153,10 +159,10 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
     kind =
       task_kind(task, {
-        opaque_env? or opaque_mapper?,
+        (opaque_env? or opaque_mapper?) and not Map.get(config, :read_only?, false),
         mutable_format?,
         owned_targets?,
-        consumer_key?
+        consumer_key? or Map.get(config, :read_only?, false)
       })
 
     reason =
@@ -164,6 +170,11 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
         kind,
         {config.cache?, opaque_env?, opaque_mapper?, mutable_format?, known_targets?}
       )
+
+    reason =
+      if is_nil(task) and not consumer_key? and is_nil(reason),
+        do: "custom or aliased task requires a stable validation cache_key",
+        else: reason
 
     %{
       kind: kind,
@@ -313,7 +324,16 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
       root: workspace.root,
       project_paths: MixWorkspace.project_paths(workspace),
       task: task,
-      task_config: Map.take(config, [:args, :color, :mix_env, :preflight?, :cache_key]),
+      task_config:
+        Map.take(config, [
+          :args,
+          :color,
+          :mix_env,
+          :preflight?,
+          :cache_key,
+          :read_only?,
+          :required_outputs
+        ]),
       isolation: workspace.isolation,
       policy: policy!(Keyword.get(opts, :impact_policy, [])),
       mapper_cache_key: opts[:command_mapper_cache_key],

@@ -109,8 +109,10 @@ pre/post checks are best-effort observations, not filesystem snapshots.
 
 ## Bootstrap and qualification
 
-Exact validation evidence does not restore deleted `_build`, docs or PLTs. Use
-`cache?: false` for required artifact producers or run explicit bootstrap/force.
+Exact validation evidence does not restore deleted `_build`, docs or PLTs.
+Declare `required_outputs` for specific generated regular files to require their
+current contents before reuse. Use `cache?: false` for undeclared required
+artifact producers or run explicit bootstrap/force.
 Acquisition has its own actual lock/deps/env/target/`--only` scope and verifies
 applicable materialization. A successful prod-only fetch cannot certify test
 dependencies. `preflight?: false` assigns bootstrap to the consumer.
@@ -119,6 +121,13 @@ Store leases coordinate evidence only; independent runs have independent resourc
 budgets. Use separate explicit store directories for independent concurrent runs.
 Do not remove `.lease` until verifying no process uses that store. V1 state stays
 untouched for rollback, and explicit roots now contain a `v2` child directory.
+
+For conventional Mix configurations, consider `impact_policy: [inspection_inputs: []]`
+after verifying `project/0` and its helpers read only the normal config inputs.
+List any additional configuration inputs explicitly; never use this contract to
+ignore test or source changes in actual validation identity. An unkeyed read-only
+callback may use `read_only?: true` to avoid a global mutation fence without
+allowing result reuse.
 
 Validate an actual consumer workload: cold and warm runs, dirty docs/test/source,
 a transitive/sibling change, required checkout deletion, callback keys, forced

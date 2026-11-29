@@ -1,5 +1,5 @@
 defmodule Blitz.AcquisitionIntegrationTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Blitz.MixWorkspace.Impact
 

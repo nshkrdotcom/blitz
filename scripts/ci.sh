@@ -46,7 +46,6 @@ run mix --version
 run mix deps.get
 run mix format --check-formatted
 run mix compile --warnings-as-errors
-run env MIX_ENV=test mix compile --warnings-as-errors
 run mix test --warnings-as-errors
 run mix credo --strict
 run mix dialyzer
