@@ -398,37 +398,37 @@ defmodule Blitz.MixWorkspace.Impact do
     %{state | jobs: Map.put(state.jobs, ref, job)}
   end
 
+  defp launch_prepared(state, %{metadata: %{decision: %{decision: :skip}}} = item) do
+    finish_occurrence(state, item, %{status: :skipped, metadata: item.metadata}, nil)
+  end
+
   defp launch_prepared(state, item) do
     metadata = item.metadata
 
-    if metadata.decision.decision == :skip do
-      finish_occurrence(state, item, %{status: :skipped, metadata: metadata}, nil)
-    else
-      unless state.context.ordinary? do
-        profile_span(state.context, :pending_publication, profile_item(item), fn ->
-          revoke_before_attempt!(metadata, state.context)
-        end)
-      end
-
-      state = invalidate_scope(state, item)
-      ref = make_ref()
-
-      command =
-        Environment.execution_command(metadata.entry.command,
-          inherited_env: state.context.inherited_env
-        )
-
-      profile_job(state.context, item, :command, ref)
-
-      :ok =
-        Scheduler.submit(state.scheduler, ref, %{
-          command: command,
-          stage: metadata.entry.spec_index
-        })
-
-      state = put_item(state, %{item | phase: :command})
-      %{state | jobs: Map.put(state.jobs, ref, %{kind: :command, index: item.index})}
+    unless state.context.ordinary? do
+      profile_span(state.context, :pending_publication, profile_item(item), fn ->
+        revoke_before_attempt!(metadata, state.context)
+      end)
     end
+
+    state = invalidate_scope(state, item)
+    ref = make_ref()
+
+    command =
+      Environment.execution_command(metadata.entry.command,
+        inherited_env: state.context.inherited_env
+      )
+
+    profile_job(state.context, item, :command, ref)
+
+    :ok =
+      Scheduler.submit(state.scheduler, ref, %{
+        command: command,
+        stage: metadata.entry.spec_index
+      })
+
+    state = put_item(state, %{item | phase: :command})
+    %{state | jobs: Map.put(state.jobs, ref, %{kind: :command, index: item.index})}
   end
 
   defp invalidate_scope(state, %{scope: %{writes: []}}), do: state
@@ -637,16 +637,18 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp declared_reader?(_entry, _config), do: false
 
+  defp publish_inspections(state, []), do: state
+
+  defp publish_inspections(%{context: %{ordinary?: true}} = state, _records), do: state
+
+  defp publish_inspections(%{failed?: true, fail_fast?: true} = state, _records), do: state
+
   defp publish_inspections(state, records) do
-    if not state.context.ordinary? and not (state.failed? and state.fail_fast?) do
-      unless records == [] do
-        profile_span(state.context, :inspection_publication, %{count: length(records)}, fn ->
-          Enum.each(records, fn {slot, record} ->
-            Store.put_inspection!(state.context.store, slot, record)
-          end)
-        end)
-      end
-    end
+    profile_span(state.context, :inspection_publication, %{count: length(records)}, fn ->
+      Enum.each(records, fn {slot, record} ->
+        Store.put_inspection!(state.context.store, slot, record)
+      end)
+    end)
 
     state
   end

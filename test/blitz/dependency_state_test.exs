@@ -929,6 +929,7 @@ defmodule Blitz.DependencyState3Test do
   alias Blitz.MixWorkspace.MixInspector
   alias Blitz.MixWorkspace.ProjectState
   alias Blitz.TestState.FileFingerprint
+  alias Blitz.TestState.Hash
   alias Blitz.Command
   alias Blitz.TestSupport.Fixture
 
@@ -988,7 +989,7 @@ defmodule Blitz.DependencyState3Test do
     )
 
     assert_received {:dispatch_identity, before}
-    assert Blitz.TestState.Hash.valid?(before)
+    assert Hash.valid?(before)
 
     File.write!(Path.join(root, "a/new_input.txt"), "changed inventory")
 
@@ -998,7 +999,7 @@ defmodule Blitz.DependencyState3Test do
     )
 
     assert_received {:dispatch_identity, current}
-    assert Blitz.TestState.Hash.valid?(current)
+    assert Hash.valid?(current)
     refute current == before
   end
 
