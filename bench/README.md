@@ -257,7 +257,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench -p 'test_lean_re
 ### Development inspector reuse
 
 Add `--reuse-inspector` to the focused cold comparison to let the candidate
-reuse one invocation-owned inspector process. The historical comparator uses
+reuse one invocation-owned inspector process. Requests waiting for that child
+queue before scheduler admission. The historical comparator uses
 its own standard configuration. Use this experiment on the generated fixtures.
 The normal execution path starts a fresh inspector for each evaluation.
 
