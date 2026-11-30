@@ -25,33 +25,11 @@ defmodule Blitz.Bench.Representative do
         scenario,
         mode,
         pipeline,
-        cpu,
+        max_cpu_arg,
         arm,
         pair,
-        id,
-        "--reuse-inspector"
+        fixture_id
       ]) do
-    run([phase, fixture, result, count, scenario, mode, pipeline, cpu, arm, pair, id], true)
-  end
-
-  def run(args), do: run(args, false)
-
-  defp run(
-         [
-           phase,
-           fixture,
-           result,
-           count,
-           scenario,
-           mode,
-           pipeline,
-           max_cpu_arg,
-           arm,
-           pair,
-           fixture_id
-         ],
-         reuse_inspector?
-       ) do
     count = String.to_integer(count)
 
     max_cpu =
@@ -86,8 +64,7 @@ defmodule Blitz.Bench.Representative do
           pair: pair && String.to_integer(pair),
           pipeline: pipeline,
           fixture_id: fixture_id,
-          requested_cpu: max_cpu,
-          reuse_inspector: reuse_inspector?
+          requested_cpu: max_cpu
         }
 
         if arm do
@@ -382,11 +359,6 @@ defmodule Blitz.Bench.Representative do
             internal =
               if mode == "trace" and identity.arm != "retained",
                 do: Keyword.put(internal, :profile?, true),
-                else: internal
-
-            internal =
-              if identity.reuse_inspector,
-                do: Keyword.put(internal, :reuse_inspector?, true),
                 else: internal
 
             apply(Impact, :run_many_internal!, [config, tasks, opts, internal])

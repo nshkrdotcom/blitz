@@ -73,10 +73,10 @@ class FocusedReportTest(unittest.TestCase):
                              "instrumented:" + hashlib.sha256(patch).hexdigest()]
         self.tsv("revisions.tsv", ["arm", "revision", "tree", "instrumentation"], revisions)
 
-    def report(self, reuse_inspector=False):
+    def report(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = focused_main(self.root, self.pairs, self.arms, self.diagnostics, reuse_inspector)
+            code = focused_main(self.root, self.pairs, self.arms, self.diagnostics)
         return code, output.getvalue()
 
     def test_complete_alternating_matrix(self):
@@ -86,15 +86,15 @@ class FocusedReportTest(unittest.TestCase):
         self.assertEqual(0, code, output)
         self.assertIn("n=3", output)
 
-    def test_reuse_is_required_only_on_the_requested_arm(self):
+    def test_archived_disabled_reuse_is_accepted(self):
+        label = "dev-cold-1-candidate-default"
         self.setup_matrix()
-        self.mutate("dev-cold-1-candidate-default",
+        self.mutate(label,
+                    lambda row: row["sample"].update(reuse_inspector=False))
+        self.assertEqual(0, self.report()[0])
+        self.mutate(label,
                     lambda row: row["sample"].update(reuse_inspector=True))
         self.assertEqual(1, self.report()[0])
-        self.assertEqual(0, self.report(reuse_inspector=True)[0])
-        self.mutate("dev-cold-1-retained-default",
-                    lambda row: row["sample"].update(reuse_inspector=True))
-        self.assertEqual(1, self.report(reuse_inspector=True)[0])
 
     def test_missing_required_status(self):
         self.setup_matrix()

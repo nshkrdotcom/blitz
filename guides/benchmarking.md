@@ -306,8 +306,3 @@ budgets. Traces report observed interval coverage and overlap, not additive
 wall time. See the bounded cold comparison section of `bench/README.md` for artifacts and
 interpretation. One pair is smoke only; three matched pairs
 are evidence, not release qualification.
-
-
-The focused comparison also accepts `--reuse-inspector` for a development
-experiment on its generated fixtures. See `bench/README.md` for the reuse
-contract and diagnostic counters.

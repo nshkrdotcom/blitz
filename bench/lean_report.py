@@ -142,7 +142,7 @@ def profile(path, row):
         print(f"  invocation without an observed command reservation: "
               f"{max(0, row['elapsed_ms'] - covered / 1000):.2f} ms")
     for key in ("planning_ms", "inspector_subprocesses", "inspector_cache_hits",
-                "inspector_requests", "inspector_faults", "inspector_process_ms", "inspector_request_ms",
+                "inspector_process_ms",
                 "project_observations", "file_opens", "file_bytes", "tree_visits"):
         print(f"  {key}: {metrics.get(key, 'unavailable')}")
     for key in ("memory_probes", "memory_probe_ms", "preparation_ms", "verification_ms",
@@ -184,7 +184,7 @@ def read_tsv(path):
         return list(csv.DictReader(file, delimiter="\t"))
 
 
-def focused_sample(directory, plan, fixture_id, status, reuse_inspector=False):
+def focused_sample(directory, plan, fixture_id, status):
     label = plan["sample"]
     if status != "0":
         raise ValueError(f"exit={status}; see {label}.log")
@@ -193,8 +193,7 @@ def focused_sample(directory, plan, fixture_id, status, reuse_inspector=False):
                        "pipeline": plan["pipeline"], "fixture_id": fixture_id,
                        "requested_cpu": int(plan["max_cpu"])}
     sample = dict(row.get("sample") or {})
-    expected_reuse = reuse_inspector and plan["arm"] == "candidate"
-    if (sample.pop("reuse_inspector", False) is not expected_reuse or
+    if (sample.pop("reuse_inspector", False) is not False or
             row.get("schema") != "blitz-representative-v1" or sample != expected_sample or
             row.get("scenario") != plan["scenario"] or row.get("mode") != plan["mode"] or
             row.get("count") != int(plan["count"])):
@@ -227,7 +226,7 @@ def focused_sample(directory, plan, fixture_id, status, reuse_inspector=False):
     return row
 
 
-def focused_main(directory, repeats, arms, diagnostics, reuse_inspector=False):
+def focused_main(directory, repeats, arms, diagnostics):
     """Use the planned matrix, not the set of surviving successful samples."""
     directory = Path(directory)
     invalid = []
@@ -289,7 +288,7 @@ def focused_main(directory, repeats, arms, diagnostics, reuse_inspector=False):
                 raise ValueError("missing required plan")
             if label not in status:
                 raise ValueError("missing required process status")
-            samples[label] = focused_sample(directory, plans[label], fixture_id, status[label], reuse_inspector)
+            samples[label] = focused_sample(directory, plans[label], fixture_id, status[label])
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
             invalid.append(f"{label}: {error}")
     budgets_seen = {row["cpu_budgets"][0]["nominal_mcpu"] for row in samples.values()}
@@ -427,14 +426,13 @@ if __name__ == "__main__":
         if len(sys.argv) > 3:
             if sys.argv[3] != "--focused":
                 raise ValueError("unknown report mode")
-            arms = [arg for arg in sys.argv[4:] if arg not in ("--diagnostics", "--reuse-inspector")]
+            arms = [arg for arg in sys.argv[4:] if arg != "--diagnostics"]
             if arms not in (["candidate", "retained"], ["candidate", "retained", "released"]):
                 raise ValueError("invalid focused arms")
             repeats = int(sys.argv[2])
             if repeats not in (1, 3):
                 raise ValueError("invalid focused pair count")
-            sys.exit(focused_main(sys.argv[1], repeats, arms, "--diagnostics" in sys.argv[4:],
-                                  "--reuse-inspector" in sys.argv[4:]))
+            sys.exit(focused_main(sys.argv[1], repeats, arms, "--diagnostics" in sys.argv[4:]))
         sys.exit(main(sys.argv[1], int(sys.argv[2])))
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
         print(f"REJECTED: {error}", file=sys.stderr)

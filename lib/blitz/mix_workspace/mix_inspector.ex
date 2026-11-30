@@ -10,7 +10,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
   @schema "blitz-mix-inspection-v2-config"
   @script Path.join(__DIR__, "inspector.exs")
   @source Path.join(__DIR__, "isolated_inspector.ex")
-  @retained_bootstrap Path.join(__DIR__, "retained_bootstrap.exs")
   @maximum_response 8 * 1024 * 1024
 
   @spec inspect(Command.t(), keyword()) :: {:ok, map()} | {:unknown, term()}
@@ -88,52 +87,8 @@ defmodule Blitz.MixWorkspace.MixInspector do
     end
   end
 
-  def execute_request(input) do
-    case :ets.lookup(input.opts[:memo], :inspector_session_table) do
-      [{_, table}] ->
-        opts = Keyword.put(input.opts, :session_owner, table)
-
-        request =
-          input.command
-          |> request(input.restriction, opts)
-          |> Map.put(
-            "request_id",
-            Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
-          )
-
-        Blitz.MixWorkspace.InspectorSession.request(
-          input.command,
-          input.root,
-          input.pair,
-          request,
-          @retained_bootstrap,
-          opts,
-          fn response ->
-            with {:ok, decoded} <- decode_response(JSON.encode!(response), input.root),
-                 true <- decoded["request_id"] == request["request_id"],
-                 true <- decoded["context"]["env"] == request["mix_env"],
-                 true <- decoded["context"]["target"] == (request["mix_target"] || "host") do
-              {:ok, decoded}
-            else
-              false -> {:unknown, :inspection_context_mismatch}
-              other -> other
-            end
-          end
-        )
-        |> case do
-          {:ok, decoded} ->
-            {:ok,
-             decoded
-             |> Map.drop(["request_id", "runtime"])
-             |> Map.put("toolchain_identity", input.pair.identity)}
-
-          {:unknown, _reason} ->
-            run_inspector(input.command, input.root, input.pair, input.restriction, input.opts)
-        end
-
-      [] ->
-        run_inspector(input.command, input.root, input.pair, input.restriction, input.opts)
-    end
+  def execute_request(request) do
+    run_inspector(request.command, request.root, request.pair, request.restriction, request.opts)
   end
 
   defp finish_observation(command, result, opts) do
@@ -309,7 +264,6 @@ defmodule Blitz.MixWorkspace.MixInspector do
            {:ok, elixir_contents} <- Probe.read(elixir, 1024 * 1024),
            {:ok, launcher} <- File.read(@script),
            {:ok, source} <- File.read(@source),
-           {:ok, retained} <- File.read(@retained_bootstrap),
            {IsolatedInspector, beam, _path} <- :code.get_object_code(IsolatedInspector) do
         runtime = IsolatedInspector.compiled_runtime()
 
@@ -323,8 +277,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
              Hash.hash(
                "inspector-toolchain",
                {mix, Hash.bytes(contents), elixir, Hash.bytes(elixir_contents),
-                Hash.bytes(launcher), Hash.bytes(retained), Hash.bytes(source), Hash.bytes(beam),
-                runtime}
+                Hash.bytes(launcher), Hash.bytes(source), Hash.bytes(beam), runtime}
              )
          }}
       else

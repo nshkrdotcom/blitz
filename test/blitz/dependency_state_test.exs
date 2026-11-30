@@ -82,6 +82,37 @@ defmodule Blitz.DependencyStateTest do
   end
 
   @tag skip: @inspection_skip
+  test "persistent VM state cannot contaminate another project inspection", %{root: root} do
+    fixture(root, "a", [])
+
+    fixture(root, "b", [],
+      extra:
+        ~s|test_paths: [if(:persistent_term.get(:blitz_isolation_marker, false), do: "contaminated", else: "test")],|
+    )
+
+    mixfile = Path.join(root, "a/mix.exs")
+
+    File.write!(
+      mixfile,
+      ":persistent_term.put(:blitz_isolation_marker, true)" <>
+        <<10>> <> File.read!(mixfile)
+    )
+
+    LocalLock.with_table(:persistent_isolation, fn table ->
+      opts = [memo: table, counters: table]
+
+      assert {:ok, before} = MixInspector.inspect(command(root, "b"), opts)
+      assert {:ok, _} = MixInspector.inspect(command(root, "a"), opts)
+      assert {:ok, current} = MixInspector.inspect(command(root, "b"), opts)
+
+      assert before == current
+      assert current["paths"]["test"] == [Path.join(root, "b/test")]
+      assert :ets.lookup_element(table, :inspector_subprocesses, 2) == 3
+      refute :persistent_term.get(:blitz_isolation_marker, false)
+    end)
+  end
+
+  @tag skip: @inspection_skip
   test "a timed-out fresh inspection does not contaminate the next child", %{root: root} do
     fixture(root, "a", [])
     fixture(root, "b", [], extra: ~s|build_path: (Process.sleep(2000); "_build"),|)

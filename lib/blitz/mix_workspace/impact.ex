@@ -127,22 +127,14 @@ defmodule Blitz.MixWorkspace.Impact do
     {_stages, entries} = execution_inputs(plans)
     runner_opts = runner_opts(context.opts)
 
-    {reuse?, internal} = Keyword.pop(context.internal_opts, :reuse_inspector?, false)
-
-    scheduler = Scheduler.start(self(), runner_opts, Keyword.delete(internal, :inspector))
-    session = if reuse?, do: LocalLock.new_table(:blitz_inspector_session)
-    if session, do: :ets.insert(context.memo, {:inspector_session_table, session})
+    scheduler =
+      Scheduler.start(self(), runner_opts, context.internal_opts |> Keyword.drop([:inspector]))
 
     try do
       outcomes = coordinate(entries, scheduler, context, runner_opts)
       if context.ordinary?, do: :ok, else: live_summaries(plans, outcomes, runner_opts)
     after
-      try do
-        if session, do: Blitz.MixWorkspace.InspectorSession.close(session)
-      after
-        Scheduler.close(scheduler)
-        if session, do: LocalLock.delete_table(session)
-      end
+      Scheduler.close(scheduler)
     end
   end
 
@@ -181,9 +173,6 @@ defmodule Blitz.MixWorkspace.Impact do
       item_order: Enum.map(items, &elem(&1, 0)),
       jobs: %{},
       inspections: %{},
-      inspection_queue: :queue.new(),
-      inspection_active?: false,
-      reuse_inspector?: context.internal_opts[:reuse_inspector?] == true,
       outcomes: %{},
       results: [],
       failed?: false,
@@ -365,7 +354,6 @@ defmodule Blitz.MixWorkspace.Impact do
     inline? =
       phase in [:prepare, :verify] and
         not force_dispatch? and
-        not state.reuse_inspector? and
         map_size(resumed) == 0 and
         not aggregate_inspection?(item)
 
@@ -487,8 +475,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     {slot, _key, _before} = request.identity
 
-    waiters
-    |> Enum.reduce(state, fn job, acc ->
+    Enum.reduce(waiters, state, fn job, acc ->
       item = acc.items[job.index]
       profile_event(acc.context, :inspection_resumed, profile_phase(item, job.kind))
       resumed = Map.put(job.resumed, slot, true)
@@ -497,7 +484,6 @@ defmodule Blitz.MixWorkspace.Impact do
         do: put_item(acc, %{item | phase: :blocked}),
         else: enqueue_local(acc, item, job.kind, job.work, resumed)
     end)
-    |> next_inspection()
   end
 
   defp settle(state, %{kind: :command, index: index}, {:ok, %Result{} = result}) do
@@ -543,17 +529,21 @@ defmodule Blitz.MixWorkspace.Impact do
           %{state | inspections: Map.put(state.inspections, request.identity, [job | waiters])}
 
         :error ->
-          state = %{state | inspections: Map.put(state.inspections, request.identity, [job])}
+          ref = make_ref()
+          profile_job(state.context, item, :inspection, ref, job.kind)
 
-          if state.reuse_inspector? and state.inspection_active? do
-            %{
-              state
-              | inspection_queue:
-                  :queue.in({item.index, job.kind, request}, state.inspection_queue)
-            }
-          else
-            submit_inspection(state, item.index, job.kind, request)
-          end
+          :ok =
+            Scheduler.submit(state.scheduler, ref, %{
+              id: "mix-inspection",
+              resources: %{cpu: 1, memory_mib: 384},
+              work: fn -> MixInspector.execute_request(request) end
+            })
+
+          %{
+            state
+            | inspections: Map.put(state.inspections, request.identity, [job]),
+              jobs: Map.put(state.jobs, ref, %{kind: :inspection, request: request})
+          }
       end
     end
   end
@@ -640,37 +630,6 @@ defmodule Blitz.MixWorkspace.Impact do
     do: Exception.message(error)
 
   defp job_failure_reason(outcome), do: inspect(outcome, limit: 5)
-
-  defp next_inspection(%{reuse_inspector?: false} = state), do: state
-  defp next_inspection(%{failed?: true, fail_fast?: true} = state), do: state
-
-  defp next_inspection(state) do
-    case :queue.out(state.inspection_queue) do
-      {{:value, {index, origin, request}}, queue} ->
-        submit_inspection(%{state | inspection_queue: queue}, index, origin, request)
-
-      {:empty, _queue} ->
-        %{state | inspection_active?: false}
-    end
-  end
-
-  defp submit_inspection(state, index, origin, request) do
-    ref = make_ref()
-    profile_job(state.context, state.items[index], :inspection, ref, origin)
-
-    :ok =
-      Scheduler.submit(state.scheduler, ref, %{
-        id: "mix-inspection",
-        resources: %{cpu: 1, memory_mib: 384},
-        work: fn -> MixInspector.execute_request(request) end
-      })
-
-    %{
-      state
-      | inspection_active?: true,
-        jobs: Map.put(state.jobs, ref, %{kind: :inspection, request: request})
-    }
-  end
 
   defp declared_reader?(entry, %{read_only?: true, preflight?: false}) do
     ImpactPolicy.standard_task(entry.command) in [nil, :compile, :test, :credo, :dialyzer, :docs]
@@ -850,8 +809,6 @@ defmodule Blitz.MixWorkspace.Impact do
       :git_subprocesses,
       :inspector_subprocesses,
       :inspector_cache_hits,
-      :inspector_requests,
-      :inspector_faults,
       :inspector_process_ms,
       :planning_ms
     ]
