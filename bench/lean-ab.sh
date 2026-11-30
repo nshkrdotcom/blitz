@@ -325,5 +325,6 @@ report_args=("$log" "$repeats")
 if $cold_only; then
   report_args+=(--focused "${names[@]}")
   if $diagnostics; then report_args+=(--diagnostics); fi
+  if $reuse_inspector; then report_args+=(--reuse-inspector); fi
 fi
 capture "$log/comparison.txt" python3 bench/lean_report.py "${report_args[@]}" | tee -a "$progress_log"

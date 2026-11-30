@@ -184,7 +184,7 @@ def read_tsv(path):
         return list(csv.DictReader(file, delimiter="\t"))
 
 
-def focused_sample(directory, plan, fixture_id, status):
+def focused_sample(directory, plan, fixture_id, status, reuse_inspector=False):
     label = plan["sample"]
     if status != "0":
         raise ValueError(f"exit={status}; see {label}.log")
@@ -192,7 +192,10 @@ def focused_sample(directory, plan, fixture_id, status):
     expected_sample = {"arm": plan["arm"], "pair": int(plan["pair"]),
                        "pipeline": plan["pipeline"], "fixture_id": fixture_id,
                        "requested_cpu": int(plan["max_cpu"])}
-    if (row.get("schema") != "blitz-representative-v1" or row.get("sample") != expected_sample or
+    sample = dict(row.get("sample") or {})
+    expected_reuse = reuse_inspector and plan["arm"] == "candidate"
+    if (sample.pop("reuse_inspector", False) is not expected_reuse or
+            row.get("schema") != "blitz-representative-v1" or sample != expected_sample or
             row.get("scenario") != plan["scenario"] or row.get("mode") != plan["mode"] or
             row.get("count") != int(plan["count"])):
         raise ValueError("sample/fixture/scenario identity differs from plan")
@@ -224,7 +227,7 @@ def focused_sample(directory, plan, fixture_id, status):
     return row
 
 
-def focused_main(directory, repeats, arms, diagnostics):
+def focused_main(directory, repeats, arms, diagnostics, reuse_inspector=False):
     """Use the planned matrix, not the set of surviving successful samples."""
     directory = Path(directory)
     invalid = []
@@ -286,7 +289,7 @@ def focused_main(directory, repeats, arms, diagnostics):
                 raise ValueError("missing required plan")
             if label not in status:
                 raise ValueError("missing required process status")
-            samples[label] = focused_sample(directory, plans[label], fixture_id, status[label])
+            samples[label] = focused_sample(directory, plans[label], fixture_id, status[label], reuse_inspector)
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
             invalid.append(f"{label}: {error}")
     budgets_seen = {row["cpu_budgets"][0]["nominal_mcpu"] for row in samples.values()}
@@ -424,13 +427,14 @@ if __name__ == "__main__":
         if len(sys.argv) > 3:
             if sys.argv[3] != "--focused":
                 raise ValueError("unknown report mode")
-            arms = [arg for arg in sys.argv[4:] if arg != "--diagnostics"]
+            arms = [arg for arg in sys.argv[4:] if arg not in ("--diagnostics", "--reuse-inspector")]
             if arms not in (["candidate", "retained"], ["candidate", "retained", "released"]):
                 raise ValueError("invalid focused arms")
             repeats = int(sys.argv[2])
             if repeats not in (1, 3):
                 raise ValueError("invalid focused pair count")
-            sys.exit(focused_main(sys.argv[1], repeats, arms, "--diagnostics" in sys.argv[4:]))
+            sys.exit(focused_main(sys.argv[1], repeats, arms, "--diagnostics" in sys.argv[4:],
+                                  "--reuse-inspector" in sys.argv[4:]))
         sys.exit(main(sys.argv[1], int(sys.argv[2])))
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
         print(f"REJECTED: {error}", file=sys.stderr)

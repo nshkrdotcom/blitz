@@ -73,10 +73,10 @@ class FocusedReportTest(unittest.TestCase):
                              "instrumented:" + hashlib.sha256(patch).hexdigest()]
         self.tsv("revisions.tsv", ["arm", "revision", "tree", "instrumentation"], revisions)
 
-    def report(self):
+    def report(self, reuse_inspector=False):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            code = focused_main(self.root, self.pairs, self.arms, self.diagnostics)
+            code = focused_main(self.root, self.pairs, self.arms, self.diagnostics, reuse_inspector)
         return code, output.getvalue()
 
     def test_complete_alternating_matrix(self):
@@ -85,6 +85,16 @@ class FocusedReportTest(unittest.TestCase):
         code, output = self.report()
         self.assertEqual(0, code, output)
         self.assertIn("n=3", output)
+
+    def test_reuse_is_required_only_on_the_requested_arm(self):
+        self.setup_matrix()
+        self.mutate("dev-cold-1-candidate-default",
+                    lambda row: row["sample"].update(reuse_inspector=True))
+        self.assertEqual(1, self.report()[0])
+        self.assertEqual(0, self.report(reuse_inspector=True)[0])
+        self.mutate("dev-cold-1-retained-default",
+                    lambda row: row["sample"].update(reuse_inspector=True))
+        self.assertEqual(1, self.report(reuse_inspector=True)[0])
 
     def test_missing_required_status(self):
         self.setup_matrix()
