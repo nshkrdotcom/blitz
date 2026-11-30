@@ -236,6 +236,72 @@ defmodule Blitz.LocalLockTest do
     assert Observation.read(opts, b, fn -> :unexpected end) == {:b, :cached}
   end
 
+  test "scoped mutations cover ancestors, descendants and explicit input sets", %{table: table} do
+    opts = [observation_cache: table]
+    tree = {:project, "/scope/a", []}
+    leaf = {:file_content, "/scope/a/child", :signature}
+    sibling = {:file_content, "/scope/a2/child", :signature}
+    inputs = {:explicit_inputs, "/project", ["/scope/a", "/external/config"], []}
+    outside = {:file_content, "/outside/file", :signature}
+
+    for fact <- [tree, leaf, sibling, inputs, outside] do
+      assert Observation.read(opts, fact, fn -> :old end) == {:old, :read}
+    end
+
+    assert :ok = Observation.invalidate(opts, ["/scope/a/child", "/external/config"])
+
+    for fact <- [tree, leaf, inputs] do
+      assert Observation.read(opts, fact, fn -> :new end) == {:new, :read}
+    end
+
+    for fact <- [sibling, outside] do
+      assert Observation.read(opts, fact, fn -> flunk("unrelated mutation") end) ==
+               {:old, :cached}
+    end
+
+    assert :ok = Observation.invalidate(opts, ["/scope"])
+    assert Observation.read(opts, leaf, fn -> :latest end) == {:latest, :read}
+    assert Observation.read(opts, sibling, fn -> :latest end) == {:latest, :read}
+    assert Observation.read(opts, outside, fn -> :unexpected end) == {:old, :cached}
+
+    assert :ok = Observation.invalidate(opts, ["/"])
+    assert Observation.read(opts, outside, fn -> :latest end) == {:latest, :read}
+  end
+
+  test "concurrent scoped mutations cannot restore an overlapping in-flight fact", %{table: table} do
+    opts = [observation_cache: table]
+    parent = self()
+    fact = {:explicit_inputs, "/scope", ["/scope/a", "/elsewhere/b"], []}
+    unrelated = {:file_content, "/other/file", :signature}
+    assert Observation.read(opts, unrelated, fn -> :old end) == {:old, :read}
+
+    reader =
+      Task.async(fn ->
+        Observation.read(opts, fact, fn ->
+          send(parent, :read_started)
+
+          receive do
+            :finish -> :old
+          after
+            5_000 -> exit(:read_gate_timeout)
+          end
+        end)
+      end)
+
+    assert_receive :read_started, 5_000
+
+    mutations =
+      for paths <- [["/scope/a/child", "/scope/c"], ["/elsewhere", "/scope/a"]] do
+        Task.async(fn -> Observation.invalidate(opts, paths) end)
+      end
+
+    assert Task.await_many(mutations, 5_000) == [:ok, :ok]
+    send(reader.pid, :finish)
+    assert Task.await(reader, 5_000) == {:old, :read}
+    assert Observation.read(opts, fact, fn -> :new end) == {:new, :read}
+    assert Observation.read(opts, unrelated, fn -> :unexpected end) == {:old, :cached}
+  end
+
   test "a killed observation worker cannot publish or strand the next reader", %{table: table} do
     opts = [observation_cache: table]
     parent = self()

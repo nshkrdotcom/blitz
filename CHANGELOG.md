@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bind workspace membership to invocation selection and share its semantic hash
   per task variant rather than rediscovering and hashing all projects at every
   occurrence. New invocations rediscover configured projects.
+- Index scoped mutation revisions by path ancestry; unchanged generations
+  need no root traversal, and unrelated mutations preserve published facts.
 
 ## [0.6.0] - 2026-11-28
 

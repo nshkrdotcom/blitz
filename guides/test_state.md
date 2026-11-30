@@ -204,9 +204,13 @@ evaluation and retry advance the generation conservatively. Terminal verificatio
 forces new reads after the command completes.
 Fresh configuration evaluation also invalidates its resolved dependency and
 declared configuration input scope; unknown resolution invalidates
-conservatively. Independent read-only work can reuse published facts within a generation without entering the refresh lock. A refresh
-withdraws the old publication before reading; canceled refreshes cannot restore
-it. External inputs, toolchain files and inherited env must remain stable during
+conservatively. Independent read-only work can reuse published facts within a
+generation without entering the refresh lock. Scoped mutations publish one
+atomic revision update covering changed paths and their containing trees.
+Unchanged generations need no scope checks; after a mutation, observations
+compare only the relevant ancestor and subtree revisions. A refresh withdraws
+the old publication before reading; canceled refreshes cannot restore it.
+External inputs, toolchain files and inherited env must remain stable during
 the invocation except for scheduled and detectable mutations. Exact evidence is
 published only after applicable current inputs are verified. Scoped mutations
 invalidate overlapping facts; opaque mutations invalidate the invocation's facts.

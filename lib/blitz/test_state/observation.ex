@@ -7,14 +7,20 @@ defmodule Blitz.TestState.Observation do
     :ok
   end
 
-  defp invalidate_roots(table, :all),
-    do: :ets.update_counter(table, :opaque_epoch, 1, {:opaque_epoch, 0})
+  defp invalidate_roots(table, :all), do: publish_epochs(table, [:opaque_epoch])
+  defp invalidate_roots(_table, []), do: :ok
 
   defp invalidate_roots(table, roots) do
-    Enum.each(roots, fn root ->
-      key = {:root_epoch, Path.expand(root)}
-      :ets.update_counter(table, key, 1, {key, 0})
-    end)
+    keys = Enum.flat_map(roots, &scope_keys(&1, :root_epoch, :subtree_epoch))
+    publish_epochs(table, keys)
+  end
+
+  # One atomic write publishes the mutation and every affected index entry.
+  # Unique tokens cannot revert to an earlier generation, even when mutations
+  # from different workers overlap or finish in a different order.
+  defp publish_epochs(table, keys) do
+    token = make_ref()
+    :ets.insert(table, Enum.map(Enum.uniq([:mutation_epoch | keys]), &{&1, token}))
   end
 
   def read(opts, identity, fun), do: read_composite(opts, identity, fn _ -> fun.() end)
@@ -46,7 +52,7 @@ defmodule Blitz.TestState.Observation do
   defp cached(table, key, identity, opts) do
     case {:ets.lookup(table, key), opts[:fresh_observation?]} do
       {[{^key, before, value}], fresh?} when fresh? in [nil, false] ->
-        if epochs(table, identity) == before, do: {:ok, value}, else: :miss
+        if current?(table, identity, before), do: {:ok, value}, else: :miss
 
       _other ->
         :miss
@@ -62,22 +68,45 @@ defmodule Blitz.TestState.Observation do
 
   defp refresh(table, key, identity, opts, fun) do
     :ets.delete(table, key)
-    before = epochs(table, identity)
+    before = stamp(table, identity)
     value = fun.(opts)
-    if epochs(table, identity) == before, do: :ets.insert(table, {key, before, value})
+    if current?(table, identity, before), do: :ets.insert(table, {key, before, value})
     {value, :read}
   end
 
-  defp epochs(table, identity) do
-    paths = fact_paths(identity)
-    opaque = :ets.update_counter(table, :opaque_epoch, 0, {:opaque_epoch, 0})
+  defp stamp(table, identity) do
+    generation = epoch(table, :mutation_epoch)
+    {generation, if(generation, do: scoped_epochs(table, identity), else: [])}
+  end
 
-    roots =
-      :ets.match_object(table, {{:root_epoch, :_}, :_})
-      |> Enum.filter(fn {{:root_epoch, root}, _} -> Enum.any?(paths, &overlap?(&1, root)) end)
-      |> Enum.sort()
+  defp current?(table, identity, {generation, scope}) do
+    generation == epoch(table, :mutation_epoch) or scope == scoped_epochs(table, identity)
+  end
 
-    {opaque, roots}
+  # A mutation at an ancestor affects a path; a mutation at a descendant
+  # affects its containing tree. The two indexes answer both with point
+  # lookups, independent of how many unrelated roots have been mutated.
+  defp scoped_epochs(table, identity) do
+    keys =
+      identity
+      |> fact_paths()
+      |> Enum.flat_map(&scope_keys(&1, :subtree_epoch, :root_epoch))
+
+    for key <- Enum.uniq([:opaque_epoch | keys]), token = epoch(table, key), do: {key, token}
+  end
+
+  defp epoch(table, key), do: :ets.lookup_element(table, key, 2, nil)
+
+  defp scope_keys(path, own, ancestor) do
+    path = Path.expand(path)
+    [{own, path} | Enum.map(ancestors(path), &{ancestor, &1})]
+  end
+
+  defp ancestors(path) do
+    case Path.dirname(path) do
+      ^path -> [path]
+      parent -> [path | ancestors(parent)]
+    end
   end
 
   defp fact_paths({:file_content, path, _signature}), do: [path]
@@ -103,9 +132,6 @@ defmodule Blitz.TestState.Observation do
   defp absolute_paths(value) when is_list(value), do: Enum.flat_map(value, &absolute_paths/1)
   defp absolute_paths(value) when is_map(value), do: value |> Map.to_list() |> absolute_paths()
   defp absolute_paths(_), do: []
-
-  defp overlap?(a, b),
-    do: a == b or String.starts_with?(a, b <> "/") or String.starts_with?(b, a <> "/")
 
   def immutable(opts, identity, fun) do
     case opts[:memo] do
