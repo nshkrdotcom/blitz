@@ -1,45 +1,33 @@
 defmodule Blitz.TestState.Probe do
   @moduledoc false
 
-  alias Blitz.{Command, ProcessExecution}
+  alias Blitz.{Cleanup, Command, ProcessExecution}
 
   @limit 8 * 1024 * 1024
 
   @spec with_temp((String.t() -> term())) :: term()
   def with_temp(fun) do
-    owner = self()
     token = make_ref()
     context = Process.get({ProcessExecution, :cleanup_context})
-    guardian = spawn(fn -> guard_temporary_directory(owner, token, context) end)
 
-    receive do
-      {^token, {:ok, directory}} ->
-        try do
-          fun.(directory)
-        after
-          send(guardian, {token, :cleanup, owner})
+    {guardian, monitor} =
+      Cleanup.start(context, fn owner, owner_ref, coordinator_ref ->
+        make_temporary_directory(owner, token, owner_ref, coordinator_ref)
+      end)
 
-          receive do
-            {^token, :removed} -> :ok
-          after
-            1_000 -> :ok
-          end
-        end
-
-      {^token, {:error, reason}} ->
-        {:unknown, {:temporary_directory, reason}}
+    try do
+      await_temporary_directory(guardian, monitor, token, fun)
     after
-      5_000 ->
-        send(guardian, {token, :cleanup, owner})
-        {:unknown, :temporary_directory_timeout}
+      Process.demonitor(monitor, [:flush])
     end
   end
 
   @spec execute(Command.t(), keyword()) :: {:ok, Blitz.Result.t()} | {:unknown, term()}
   def execute(command, opts \\ []) do
-    if ProcessExecution.supported?() do
+    if group = ProcessExecution.group_tools() do
       result =
         ProcessExecution.run(command,
+          group: group,
           timeout: Keyword.get(opts, :timeout, 10_000),
           emit_output?: false,
           prefix_output?: false,
@@ -100,44 +88,39 @@ defmodule Blitz.TestState.Probe do
     end
   end
 
-  defp guard_temporary_directory(owner, token, context) do
-    monitor = Process.monitor(owner)
-    authorized? = register_cleanup(context, owner, monitor)
-    if authorized?, do: make_temporary_directory(owner, token, monitor)
+  defp await_temporary_directory(guardian, monitor, token, fun) do
+    receive do
+      {^token, {:ok, directory}} ->
+        try do
+          fun.(directory)
+        after
+          remove_temporary_directory(guardian, monitor, token)
+        end
+
+      {^token, {:error, reason}} ->
+        {:unknown, {:temporary_directory, reason}}
+
+      {:DOWN, ^monitor, :process, ^guardian, reason} ->
+        {:unknown, {:temporary_directory, reason}}
+    after
+      5_000 ->
+        send(guardian, {token, :cleanup, self()})
+        {:unknown, :temporary_directory_timeout}
+    end
   end
 
-  defp register_cleanup(nil, owner, _monitor), do: Process.alive?(owner)
+  defp remove_temporary_directory(guardian, monitor, token) do
+    send(guardian, {token, :cleanup, self()})
 
-  defp register_cleanup(%{coordinator: nil, registry: registry}, owner, _monitor) do
-    :ets.insert(registry, {self(), self(), {:guard, owner}})
-    Process.alive?(owner)
-  rescue
-    ArgumentError -> false
+    receive do
+      {^token, :removed} -> :ok
+      {:DOWN, ^monitor, :process, ^guardian, _reason} -> :ok
+    after
+      1_000 -> :ok
+    end
   end
 
-  defp register_cleanup(context, owner, monitor) do
-    if :ets.info(context.registry) != :undefined,
-      do: :ets.insert(context.registry, {self(), self(), {:guard, owner}})
-
-    coordinator = Process.monitor(context.coordinator)
-    token = make_ref()
-    send(context.coordinator, {:blitz_guard_register, self(), owner, token})
-
-    authorized? =
-      receive do
-        {:blitz_guard_registered, ^token, :ok} -> Process.alive?(owner)
-        {:blitz_guard_registered, ^token, :cancel} -> false
-        {:DOWN, ^monitor, :process, ^owner, _} -> false
-        {:DOWN, ^coordinator, :process, _, _} -> false
-      end
-
-    Process.demonitor(coordinator, [:flush])
-    authorized?
-  rescue
-    ArgumentError -> false
-  end
-
-  defp make_temporary_directory(owner, token, monitor) do
+  defp make_temporary_directory(owner, token, monitor, coordinator_ref) do
     suffix = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
     directory = Path.join(System.tmp_dir!(), "blitz-observe-" <> suffix)
 
@@ -145,22 +128,20 @@ defmodule Blitz.TestState.Probe do
       :ok ->
         File.chmod(directory, 0o700)
         send(owner, {token, {:ok, directory}})
-        await_cleanup(directory, monitor, owner, token)
+        await_cleanup(directory, monitor, coordinator_ref, owner, token)
 
       {:error, reason} ->
         send(owner, {token, {:error, reason}})
-        Process.demonitor(monitor, [:flush])
     end
   end
 
-  defp await_cleanup(directory, monitor, owner, token) do
+  defp await_cleanup(directory, monitor, coordinator_ref, owner, token) do
     receive do
       {^token, :cleanup, ^owner} ->
         File.rm_rf(directory)
-        Process.demonitor(monitor, [:flush])
         send(owner, {token, :removed})
 
-      {:DOWN, ^monitor, :process, ^owner, _reason} ->
+      {:DOWN, ref, :process, _pid, _reason} when ref in [monitor, coordinator_ref] ->
         File.rm_rf(directory)
     end
   end

@@ -1314,10 +1314,7 @@ defmodule Blitz.DependencyState4Test do
         assert_receive {:private_probe_directory, ^owner, directory}, 30_000
         assert File.dir?(directory)
 
-        assert [{guardian, registered, {:guard, ^owner}}] =
-                 :ets.tab2list(registry)
-
-        assert guardian == registered
+        assert [{{:guard, ^owner}, guardian, :guard}] = :ets.tab2list(registry)
         guard_ref = Process.monitor(guardian)
 
         case disposition do

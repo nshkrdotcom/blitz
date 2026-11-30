@@ -186,18 +186,15 @@ files or depending on task argv in project configuration is unsupported: move
 such choices to explicit Mix.env/target or effective environment and declare
 any additional reads. Actual executed task argv remains part of task identity.
 
-The isolated service serializes one bounded outstanding request. Its launch
-identity binds the paired executable, bootstrap and effective boot environment.
-`MIX_ENV`, `MIX_TARGET`, `MIX_BUILD_PATH` and `MIX_DEPS_PATH` are request-local.
-The child evaluates with empty `System.argv()`, restores request-local env and
-code paths and stops Mix between requests. Project code must be deterministic,
-request-local and must not leave processes, ETS, persistent terms, loaded apps,
-NIFs, changed VM options or other hidden global state. This is not a universal
-VM reset. Relative startup flags that change meaning with cwd are unsupported.
-Timeouts, malformed or mismatched frames, runtime mismatch and detected reset
-failures close the child; uncertainty cannot supply passing evidence. The
-service retains its reservation through idle time and guardian cleanup and
-can be recycled under pressure or a change of launch identity.
+Each cache miss requiring configuration evaluation starts a fresh, bounded
+inspector subprocess using the paired toolchain. Its identity binds the paired
+executable, inspector code and selected environment. The child evaluates with
+empty `System.argv()` and the requested Mix environment and target. No VM is
+retained or reset for another project or invocation. Relative startup flags
+that change meaning with cwd are unsupported. Timeouts, malformed or
+mismatched responses and runtime mismatches cannot supply passing evidence.
+The admission reservation remains charged through process and temporary-resource
+cleanup.
 
 The consumer's resolved Mix graph supplies path-project metadata in the actual
 scoped dependency context. Current canonical root facts are shared in the run

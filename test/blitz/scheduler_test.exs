@@ -1,7 +1,7 @@
 defmodule Blitz.SchedulerTest do
   use ExUnit.Case, async: true
 
-  alias Blitz.Scheduler
+  alias Blitz.{Cleanup, ProcessExecution, Scheduler}
   alias Blitz.TestSupport.RunnerFixture
 
   @quiet [announce?: false, emit_output?: false, budget: [cpu: 1, memory_mib: 384]]
@@ -123,6 +123,99 @@ defmodule Blitz.SchedulerTest do
     after
       Scheduler.close(scheduler)
     end
+  end
+
+  defp guarded_job(parent) do
+    %{
+      id: "guarded",
+      resources: %{cpu: 1, memory_mib: 384},
+      work: fn ->
+        context = Process.get({ProcessExecution, :cleanup_context})
+
+        Cleanup.start(context, fn owner, owner_ref, coordinator_ref ->
+          guarded_cleanup(parent, owner, owner_ref, coordinator_ref)
+        end)
+
+        receive do
+          :finish -> :done
+        end
+      end
+    }
+  end
+
+  defp guarded_cleanup(parent, owner, owner_ref, coordinator_ref) do
+    send(parent, {:guarded, owner, self()})
+
+    receive do
+      {:DOWN, ref, :process, _pid, _reason} when ref in [owner_ref, coordinator_ref] -> :ok
+    after
+      30_000 -> exit(:gate_timeout)
+    end
+
+    send(parent, {:cleaning, self()})
+
+    receive do
+      :release -> :ok
+    after
+      30_000 -> exit(:gate_timeout)
+    end
+  end
+
+  test "canceled work retains capacity through independently owned cleanup" do
+    scheduler = Scheduler.start(self(), @quiet, provider: RunnerFixture.provider())
+    pid = scheduler.pid
+    a = make_ref()
+    b = make_ref()
+
+    try do
+      :ok = Scheduler.submit(scheduler, a, guarded_job(self()))
+      assert_receive {:guarded, worker, guard}, 30_000
+      worker_ref = Process.monitor(worker)
+      :ok = Scheduler.submit(scheduler, b, job(self(), "successor"))
+      :ok = Scheduler.cancel(scheduler, a)
+      assert_receive {:cleaning, ^guard}, 30_000
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, _reason}, 30_000
+      refute_received {:completed, ^pid, ^a, _}
+      refute_received {:entered, "successor", _}
+      send(guard, :release)
+      assert_receive {:completed, ^pid, ^a, :canceled}, 30_000
+      refute Process.alive?(guard)
+      Scheduler.acknowledge(scheduler, a)
+      assert_receive {:entered, "successor", next}, 30_000
+      send(next, :release)
+      assert_receive {:completed, ^pid, ^b, {:ok, "successor"}}, 30_000
+      Scheduler.acknowledge(scheduler, b)
+    after
+      Scheduler.close(scheduler)
+    end
+  end
+
+  test "invocation owner death keeps the cleanup registry until resources settle" do
+    parent = self()
+
+    {owner, owner_ref} =
+      spawn_monitor(fn ->
+        scheduler = Scheduler.start(self(), @quiet, provider: RunnerFixture.provider())
+        send(parent, {:scheduler, scheduler.pid})
+        :ok = Scheduler.submit(scheduler, make_ref(), guarded_job(parent))
+
+        receive do
+          :stop -> Scheduler.close(scheduler)
+        end
+      end)
+
+    assert_receive {:scheduler, scheduler}, 30_000
+    assert_receive {:guarded, worker, guard}, 30_000
+    scheduler_ref = Process.monitor(scheduler)
+    worker_ref = Process.monitor(worker)
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^owner_ref, :process, ^owner, :killed}, 30_000
+    assert_receive {:cleaning, ^guard}, 30_000
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, _reason}, 30_000
+    assert Process.alive?(scheduler)
+    send(guard, :release)
+    assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 30_000
+    refute Process.alive?(guard)
   end
 
   test "owner death cancels a monitored local job and the scheduler" do

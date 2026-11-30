@@ -1,7 +1,7 @@
 defmodule Blitz.ProcessExecution do
   @moduledoc false
 
-  alias Blitz.{Command, OutputBuffer, Result}
+  alias Blitz.{Cleanup, Command, OutputBuffer, Result}
 
   @cache_key {__MODULE__, :group_tools}
 
@@ -134,7 +134,6 @@ defmodule Blitz.ProcessExecution do
         try do
           {outcome, buffer} = collect_command(command, options, buffer)
           buffer = OutputBuffer.flush(buffer)
-          output_metrics(options, index, OutputBuffer.metrics(buffer))
           tail = OutputBuffer.tail(buffer)
 
           case outcome do
@@ -164,10 +163,22 @@ defmodule Blitz.ProcessExecution do
         raise(ArgumentError, "executable unavailable: #{command.command}")
 
     {executable, args} = with_watchdog({executable, command.args}, options)
-    owner = self()
 
     {guard, monitor} =
-      spawn_monitor(fn -> own_port(owner, executable, args, command, options) end)
+      Cleanup.start(options.cleanup_context, fn owner, owner_ref, coordinator_ref ->
+        Process.flag(:trap_exit, true)
+
+        open_guarded_port(
+          owner,
+          owner_ref,
+          coordinator_ref,
+          executable,
+          args,
+          command,
+          options,
+          Map.get(options, :lifecycle_sink)
+        )
+      end)
 
     try do
       receive do
@@ -275,51 +286,8 @@ defmodule Blitz.ProcessExecution do
   defp watchdog_seconds(:infinity), do: "0"
   defp watchdog_seconds(milliseconds), do: "#{div(milliseconds + 999, 1000) + 2}s"
 
-  # The guardian registers before creating the OS process. It owns the port so
-  # there is no worker-death gap between Port.open and learning the group PID.
-  # All data/status messages have this one sender and retain port order.
-  defp own_port(owner, executable, args, command, options) do
-    Process.flag(:trap_exit, true)
-    owner_ref = Process.monitor(owner)
-    context = options.cleanup_context
-    coordinator_ref = if context && context.coordinator, do: Process.monitor(context.coordinator)
-    registry = if context, do: context.registry
-    sink = Map.get(options, :lifecycle_sink)
-    register_guard(registry, owner)
-
-    try do
-      if authorize_guard(context, coordinator_ref, owner_ref, owner) do
-        open_guarded_port(
-          owner,
-          owner_ref,
-          coordinator_ref,
-          executable,
-          args,
-          command,
-          options,
-          sink
-        )
-      end
-    after
-      Process.demonitor(owner_ref, [:flush])
-      if coordinator_ref, do: Process.demonitor(coordinator_ref, [:flush])
-    end
-  end
-
-  defp authorize_guard(_context, nil, _owner_ref, owner), do: Process.alive?(owner)
-
-  defp authorize_guard(context, coordinator_ref, owner_ref, owner) do
-    token = make_ref()
-    send(context.coordinator, {:blitz_guard_register, self(), owner, token})
-
-    receive do
-      {:blitz_guard_registered, ^token, :ok} -> Process.alive?(owner)
-      {:blitz_guard_registered, ^token, :cancel} -> false
-      {:DOWN, ^coordinator_ref, :process, _pid, _reason} -> false
-      {:DOWN, ^owner_ref, :process, ^owner, _reason} -> false
-    end
-  end
-
+  # The registered guardian owns the port and its group PID. There is no
+  # worker-death gap between opening the port and establishing cleanup ownership.
   defp open_guarded_port(
          owner,
          owner_ref,
@@ -418,7 +386,7 @@ defmodule Blitz.ProcessExecution do
       remaining ->
         if terminal do
           send_terminal(owner, port, terminal)
-          await_finished(owner, owner_ref, coordinator_ref)
+          :finished
         else
           cleanup_once(port, group)
           guard_loop(port, owner, owner_ref, coordinator_ref, :infinity, group, :timeout)
@@ -502,14 +470,6 @@ defmodule Blitz.ProcessExecution do
   defp send_terminal(owner, port, {:exit, code}), do: send(owner, {port, {:exit_status, code}})
   defp send_terminal(owner, port, :timeout), do: send(owner, {port, :blitz_timeout})
 
-  defp await_finished(owner, owner_ref, coordinator_ref) do
-    receive do
-      :finished -> :finished
-      {:DOWN, ^owner_ref, :process, ^owner, _reason} -> :owner_down
-      {:DOWN, ref, :process, _pid, _reason} when ref == coordinator_ref -> :coordinator_down
-    end
-  end
-
   defp cleanup_port(port, group, pid, exited?) do
     running? = not exited? and not is_nil(Port.info(port))
 
@@ -533,27 +493,11 @@ defmodule Blitz.ProcessExecution do
     end
   end
 
-  defp register_guard(nil, _owner), do: :ok
-
-  defp register_guard(registry, owner) do
-    if :ets.info(registry) != :undefined,
-      do: :ets.insert(registry, {self(), self(), {:guard, owner}})
-
-    :ok
-  rescue
-    ArgumentError -> :ok
-  end
-
   defp lifecycle(pid, event, fields) when is_pid(pid),
     do: send(pid, {:blitz_process, event, fields})
 
   defp lifecycle(fun, event, fields) when is_function(fun, 2), do: fun.(event, fields)
   defp lifecycle(_sink, _event, _fields), do: :ok
-
-  defp output_metrics(%{output_event_sink: sink}, index, metrics) when is_pid(sink),
-    do: send(sink, {:blitz_output_metrics, index, metrics})
-
-  defp output_metrics(_options, _index, _metrics), do: :ok
 
   defp cleanup_once(port, group, exited? \\ false) do
     unless Process.get({__MODULE__, :cleaned?}, false) do

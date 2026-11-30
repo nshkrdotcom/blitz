@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Construct live workspace occurrences directly; reserve advisory plans for
   planning/dry-run, and group actual summaries once by specification.
 
+- Register process and temporary-resource guardians at creation, without
+  coordinator authorization round trips. Keep reservations until cleanup is
+  complete, including after invocation-owner or coordinator death. Read output
+  metrics from their existing per-attempt store instead of a duplicate message.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

@@ -12,10 +12,6 @@ defmodule Blitz.Scheduler do
     Result
   }
 
-  @worker_key {__MODULE__, :workers}
-  @registry_key {__MODULE__, :worker_registry}
-  @guard_key {__MODULE__, :guards}
-
   # Only the owner submits and interprets work. The registry is owned by that
   # caller so even an abruptly killed scheduler can be settled before return.
   def start(owner, opts, internal \\ []) when owner == self() do
@@ -37,8 +33,11 @@ defmodule Blitz.Scheduler do
 
     options = Map.put(options, :group, execution_group!(options, internal))
     budget = provider_call(internal.provider, :detect, [options.budget])
-    registry = :ets.new(:blitz_worker_registry, [:set, :public])
+    registry = :ets.new(:blitz_worker_registry, [:bag, :public])
     {pid, monitor} = spawn_monitor(fn -> schedule(owner, budget, options, internal, registry) end)
+    # Retain cleanup ownership whichever of the invocation owner or scheduler
+    # dies first. No work can be submitted before the heir is installed.
+    :ets.setopts(registry, {:heir, pid, :cleanup})
     %{pid: pid, monitor: monitor, registry: registry, owner: owner}
   end
 
@@ -174,9 +173,6 @@ defmodule Blitz.Scheduler do
     Process.flag(:trap_exit, true)
     monitor = Process.monitor(owner)
     store = :ets.new(__MODULE__, [:set, :public])
-    Process.put(@worker_key, %{})
-    Process.put(@registry_key, registry)
-    Process.put(@guard_key, %{})
     started = internal.clock.()
     memory = Admission.new(budget, internal.memory_policy)
 
@@ -187,6 +183,7 @@ defmodule Blitz.Scheduler do
 
     state = %{
       pending: [],
+      registry: registry,
       running: %{},
       cleanup_replies: %{},
       accepted: MapSet.new(),
@@ -195,8 +192,6 @@ defmodule Blitz.Scheduler do
       order: 0,
       completed: 0,
       actual_commands: 0,
-      output_metric_items: MapSet.new(),
-      output_metric_data: %{},
       weight: 0,
       reserved: 0,
       ready_at: %{},
@@ -268,8 +263,7 @@ defmodule Blitz.Scheduler do
         })
       )
     after
-      cancel_workers()
-      await_guards()
+      cancel_registered_workers(registry)
       Process.demonitor(monitor, [:flush])
       :ets.delete(store)
     end
@@ -382,7 +376,9 @@ defmodule Blitz.Scheduler do
     budget = state.budget
 
     task =
-      start_worker(fn -> provider_call(provider, :sample, [budget, [pressure?: pressure?]]) end)
+      start_worker(state.registry, fn ->
+        provider_call(provider, :sample, [budget, [pressure?: pressure?]])
+      end)
 
     job = %{
       kind: :resource_sample,
@@ -517,12 +513,11 @@ defmodule Blitz.Scheduler do
       state.options
       |> Map.put(:tail_store, state.tail_store)
       |> Map.put(:tail_store_key, item.index)
-      |> Map.put(:output_event_sink, self())
 
     executor = state.internal.executor
 
     task =
-      start_worker(fn ->
+      start_worker(state.registry, fn ->
         if item.kind == :command, do: executor.(item.command, options), else: item.work.()
       end)
 
@@ -736,17 +731,33 @@ defmodule Blitz.Scheduler do
     job = Map.fetch!(state.running, ref)
     reply = if job[:canceled?], do: :canceled, else: reply
 
-    if worker_has_guards?(job.pid) do
-      state = profile_worker(state, :worker_cleanup_wait, job)
-      %{state | cleanup_replies: Map.put(state.cleanup_replies, ref, reply)}
-    else
+    # Normal port execution already joined its guardian. Only still-live
+    # guardians require monitoring, and their reservation stays charged until
+    # the last cleanup finishes. The registry is keyed by the worker, not a
+    # global collection of unrelated active guards.
+    count = monitor_cleanup(state.registry, ref, job.pid)
+
+    if count == 0 do
       finish_worker(state, ref, reply)
+    else
+      state = profile_worker(state, :worker_cleanup_wait, job)
+      %{state | cleanup_replies: Map.put(state.cleanup_replies, ref, {reply, count})}
     end
+  end
+
+  defp monitor_cleanup(registry, ref, pid) do
+    monitors =
+      for {_, guard, :guard} <- :ets.lookup(registry, {:guard, pid}),
+          Process.alive?(guard),
+          do: :erlang.monitor(:process, guard, [{:tag, {:blitz_cleanup, ref}}])
+
+    length(monitors)
   end
 
   defp finish_worker(state, ref, reply) do
     {job, running} = Map.pop!(state.running, ref)
-    forget_worker(ref)
+    :ets.delete(state.registry, ref)
+    :ets.delete(state.registry, {:guard, job.pid})
 
     state = %{
       state
@@ -831,51 +842,45 @@ defmodule Blitz.Scheduler do
     )
   end
 
-  defp start_worker(fun) do
-    context = %{coordinator: self(), registry: Process.get(@registry_key)}
+  defp start_worker(registry, fun) do
+    context = %{coordinator: self(), registry: registry}
+    token = make_ref()
 
     task =
       Task.async(fn ->
-        Process.put({ProcessExecution, :cleanup_context}, context)
-
-        try do
-          {:ok, fun.()}
-        catch
-          kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+        receive do
+          ^token -> run_worker(context, fun)
         end
       end)
 
-    Process.put(@worker_key, Map.put(Process.get(@worker_key, %{}), task.ref, task.pid))
-    registry = Process.get(@registry_key)
-    if :ets.info(registry) != :undefined, do: :ets.insert(registry, {task.ref, task.pid, :worker})
+    :ets.insert(registry, {task.ref, task.pid, :worker})
+    send(task.pid, token)
     task
   end
 
-  defp forget_worker(ref) do
-    Process.put(@worker_key, Map.delete(Process.get(@worker_key, %{}), ref))
-    registry = Process.get(@registry_key)
-    if :ets.info(registry) != :undefined, do: :ets.delete(registry, ref)
+  defp run_worker(context, fun) do
+    Process.put({ProcessExecution, :cleanup_context}, context)
+
+    try do
+      {:ok, fun.()}
+    catch
+      kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+    end
   end
 
-  # The caller owns this second registry. If the coordinator is killed before
-  # its after block can run, no owned worker or process guard outlives close.
+  # The registry survives either owner. Stop workers first, so they cannot
+  # register any new guardians, then join every outstanding resource owner.
   defp cancel_registered_workers(registry) do
-    workers = for {_ref, pid, :worker} <- :ets.tab2list(registry), do: pid
-
     monitors =
-      Enum.map(workers, fn pid ->
+      for {_ref, pid, :worker} <- :ets.match_object(registry, {:_, :_, :worker}) do
         ref = Process.monitor(pid)
+        Process.unlink(pid)
         Process.exit(pid, :kill)
         {ref, pid}
-      end)
+      end
 
     wait_monitors(monitors)
-
-    guards =
-      for {_ref, pid, {:guard, _owner}} <- :ets.tab2list(registry),
-          do: {Process.monitor(pid), pid}
-
-    wait_monitors(guards)
+    wait_guards(registry)
   end
 
   defp wait_monitors(monitors) do
@@ -886,70 +891,11 @@ defmodule Blitz.Scheduler do
     end)
   end
 
-  defp register_guard(guard, worker, token, allow?) do
-    ref = Process.monitor(guard)
-
-    Process.put(
-      @guard_key,
-      Map.put(Process.get(@guard_key, %{}), ref, %{pid: guard, worker: worker})
-    )
-
-    reply = if allow? and Process.alive?(worker), do: :ok, else: :cancel
-    send(guard, {:blitz_guard_registered, token, reply})
-  end
-
-  defp guard_down(ref) do
-    {guard, guards} = Map.pop(Process.get(@guard_key, %{}), ref)
-    Process.put(@guard_key, guards)
-    registry = Process.get(@registry_key)
-    if guard && :ets.info(registry) != :undefined, do: :ets.delete(registry, guard.pid)
-  end
-
-  defp worker_has_guards?(worker) do
-    Enum.any?(Process.get(@guard_key, %{}), fn {_ref, guard} -> guard.worker == worker end)
-  end
-
-  defp drain_cleanups(state) do
-    Enum.reduce(state.cleanup_replies, state, fn {ref, reply}, acc ->
-      if worker_has_guards?(acc.running[ref].pid), do: acc, else: finish_worker(acc, ref, reply)
-    end)
-  end
-
-  defp await_guards do
-    receive do
-      {:blitz_guard_register, guard, worker, token} ->
-        register_guard(guard, worker, token, false)
-        await_guards()
-
-      {:DOWN, ref, :process, _pid, _reason} ->
-        guard_down(ref)
-        await_guards()
-    after
-      0 ->
-        if map_size(Process.get(@guard_key, %{})) > 0 do
-          receive do
-            {:DOWN, ref, :process, _pid, _reason} ->
-              guard_down(ref)
-
-            {:blitz_guard_register, guard, worker, token} ->
-              register_guard(guard, worker, token, false)
-          end
-
-          await_guards()
-        end
-    end
-  end
-
-  defp cancel_workers do
-    workers = Process.get(@worker_key, %{})
-
+  defp wait_guards(registry) do
     monitors =
-      Enum.map(workers, fn {_task_ref, pid} ->
-        ref = Process.monitor(pid)
-        Process.unlink(pid)
-        Process.exit(pid, :kill)
-        {ref, pid}
-      end)
+      for {_key, pid, :guard} <- :ets.match_object(registry, {:_, :_, :guard}),
+          Process.alive?(pid),
+          do: {Process.monitor(pid), pid}
 
     wait_monitors(monitors)
   end
@@ -1017,9 +963,6 @@ defmodule Blitz.Scheduler do
   defp handle_message(state, {:DOWN, ref, :process, _pid, _reason}) when ref == state.monitor,
     do: close_jobs(state)
 
-  defp handle_message(state, {:blitz_output_metrics, index, metrics}),
-    do: cache_output_metrics(state, index, metrics)
-
   defp handle_message(state, {ref, reply}) when is_map_key(state.running, ref) do
     Process.demonitor(ref, [:flush])
     complete_worker(state, ref, reply)
@@ -1030,14 +973,17 @@ defmodule Blitz.Scheduler do
     complete_worker(state, ref, {:crash, reason})
   end
 
-  defp handle_message(state, {:DOWN, ref, :process, _pid, _reason}) do
-    guard_down(ref)
-    drain_cleanups(state)
-  end
+  defp handle_message(state, {{:blitz_cleanup, ref}, _monitor, :process, _pid, _reason}) do
+    case state.cleanup_replies[ref] do
+      {reply, 1} ->
+        finish_worker(state, ref, reply)
 
-  defp handle_message(state, {:blitz_guard_register, guard, worker, token}) do
-    register_guard(guard, worker, token, not state.closing?)
-    state
+      {reply, count} ->
+        %{state | cleanup_replies: Map.put(state.cleanup_replies, ref, {reply, count - 1})}
+
+      nil ->
+        state
+    end
   end
 
   defp handle_message(state, :blitz_tick), do: retry_due(state)
@@ -1067,9 +1013,10 @@ defmodule Blitz.Scheduler do
     Process.exit(job.pid, :kill)
 
     replies =
-      if Map.has_key?(state.cleanup_replies, monitor),
-        do: Map.put(state.cleanup_replies, monitor, :canceled),
-        else: state.cleanup_replies
+      case state.cleanup_replies[monitor] do
+        {_reply, count} -> Map.put(state.cleanup_replies, monitor, {:canceled, count})
+        nil -> state.cleanup_replies
+      end
 
     %{
       state
@@ -1230,27 +1177,9 @@ defmodule Blitz.Scheduler do
   end
 
   defp output_metrics(state, index, metrics, complete?) do
-    if MapSet.member?(state.output_metric_items, index) do
-      state
-    else
-      metrics = Map.get(state.output_metric_data, index, metrics)
-
-      state = %{
-        state
-        | output_metric_items: MapSet.put(state.output_metric_items, index),
-          output_metric_data: Map.delete(state.output_metric_data, index)
-      }
-
-      state
-      |> update_stats(metrics)
-      |> event(:output_metrics, Map.merge(metrics, %{item: index, complete?: complete?}))
-    end
-  end
-
-  defp cache_output_metrics(state, index, metrics) do
-    if MapSet.member?(state.output_metric_items, index),
-      do: state,
-      else: %{state | output_metric_data: Map.put(state.output_metric_data, index, metrics)}
+    state
+    |> update_stats(metrics)
+    |> event(:output_metrics, Map.merge(metrics, %{item: index, complete?: complete?}))
   end
 
   defp heartbeat(state) do
