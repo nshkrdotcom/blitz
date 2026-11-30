@@ -64,11 +64,12 @@ defmodule Blitz.MixWorkspace.Impact do
   def plan_internal!(config, task, args, opts, internal_opts) do
     opts = ImpactPolicy.options!(opts)
     workspace = MixWorkspace.load!(config)
-    specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
+    projects = MixWorkspace.project_paths(workspace)
+    specs = ImpactPolicy.specs!(workspace, [{task, args}], opts, projects)
     store = Store.new(workspace.root, opts)
 
     plan =
-      with_context(workspace, store, opts, internal_opts, fn context ->
+      with_context({workspace, projects}, store, opts, internal_opts, fn context ->
         [plan] = specs |> build_plans(context) |> defer_after_writers()
         plan
       end)
@@ -92,16 +93,23 @@ defmodule Blitz.MixWorkspace.Impact do
   def run_many_internal!(config, task_specs, opts, internal_opts) do
     opts = ImpactPolicy.options!(opts)
     workspace = MixWorkspace.load!(config)
-    specs = ImpactPolicy.specs!(workspace, task_specs, opts)
+    projects = MixWorkspace.project_paths(workspace)
+    specs = ImpactPolicy.specs!(workspace, task_specs, opts, projects)
     store = Store.new(workspace.root, opts)
 
     if Keyword.get(opts, :dry_run, false) do
-      with_context(workspace, store, opts, internal_opts, fn context ->
+      with_context({workspace, projects}, store, opts, internal_opts, fn context ->
         specs |> build_plans(context) |> defer_after_writers() |> Enum.map(&dry_summary/1)
       end)
     else
       Store.with_owner(store, fn leased ->
-        with_context(workspace, leased, opts, internal_opts, &execute_specs(specs, &1))
+        with_context(
+          {workspace, projects},
+          leased,
+          opts,
+          internal_opts,
+          &execute_specs(specs, &1)
+        )
       end)
     end
   end
@@ -110,9 +118,10 @@ defmodule Blitz.MixWorkspace.Impact do
   def run_workspace!(config, task, args, runner_opts) do
     opts = ImpactPolicy.options!(force: true, runner_opts: runner_opts)
     workspace = MixWorkspace.load!(config)
-    specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
+    projects = MixWorkspace.project_paths(workspace)
+    specs = ImpactPolicy.specs!(workspace, [{task, args}], opts, projects)
     store = Store.new(workspace.root, opts)
-    with_context(workspace, store, opts, [], &execute_specs(specs, &1), :ordinary)
+    with_context({workspace, projects}, store, opts, [], &execute_specs(specs, &1), :ordinary)
   end
 
   defp execute_specs(specs, context) do
@@ -524,7 +533,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     if needs_verification?(result, metadata, state.context) and
          not (state.failed? and state.fail_fast?) do
-      context = Map.put(state.context, :observation_after, Observation.boundary())
+      context = state.context
       enqueue_local(state, item, :verify, fn -> verify_result(result, metadata, context) end)
     else
       reason =
@@ -744,13 +753,13 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
-  defp with_context(workspace, store, opts, internal_opts, fun, mode \\ :impact) do
+  defp with_context(selection, store, opts, internal_opts, fun, mode \\ :impact) do
     LocalLock.with_table(:blitz_impact_context, fn memo ->
-      run_context(workspace, store, opts, internal_opts, fun, mode, memo)
+      run_context(selection, store, opts, internal_opts, fun, mode, memo)
     end)
   end
 
-  defp run_context(workspace, store, opts, internal_opts, fun, mode, memo) do
+  defp run_context({workspace, projects}, store, opts, internal_opts, fun, mode, memo) do
     started = System.monotonic_time(:millisecond)
     provider = Keyword.get(internal_opts, :provider, Resources)
     ceilings = opts |> Keyword.get(:runner_opts, []) |> Keyword.get(:budget, [])
@@ -762,6 +771,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     context = %{
       workspace: workspace,
+      projects: projects,
       ordinary?: mode == :ordinary,
       store: store,
       opts: opts,
@@ -910,8 +920,7 @@ defmodule Blitz.MixWorkspace.Impact do
         stages: stages,
         git: context.git,
         graph: Map.new(entries, &{&1.project, Map.get(&1.state, :local_dependencies, [])}),
-        workspace_state_hash:
-          Hash.hash("workspace", ImpactPolicy.semantic_workspace(context.workspace, task, opts))
+        workspace_state_hash: workspace_hash(context, task, opts)
       }
     end)
   end
@@ -976,7 +985,7 @@ defmodule Blitz.MixWorkspace.Impact do
       if state[:aggregate_docs_hash],
         do:
           Enum.map(
-            MixWorkspace.project_paths(context.workspace),
+            context.projects,
             &Path.expand(&1, context.workspace.root)
           ) ++ roots,
         else: roots
@@ -1174,17 +1183,11 @@ defmodule Blitz.MixWorkspace.Impact do
     config = Map.fetch!(context.workspace.tasks, metadata.entry.task)
 
     context =
-      Map.put(context, :metadata_only?, not proof_required?(metadata.entry, config, context))
+      context
+      |> Map.put(:fresh_observation?, true)
+      |> Map.put(:metadata_only?, not proof_required?(metadata.entry, config, context))
 
     post_state = fresh_snapshot(metadata.entry, context)
-
-    context =
-      Map.put(
-        context,
-        :observation_after,
-        post_state[:observation_after] || context.observation_after
-      )
-
     post = decide(metadata.entry, post_state, context, false)
     result = verify_prerequisite(result, metadata, post_state, context)
     result = verify_outputs(result, post)
@@ -1385,8 +1388,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp decision_inputs(entry, state, classification, context, materialization) do
     project_hash = project_task_identity(state, classification.task)
 
-    semantic = ImpactPolicy.semantic_workspace(context.workspace, entry.task, entry.opts)
-    workspace_hash = Hash.hash("workspace", semantic)
+    workspace_hash = workspace_hash(context, entry.task, entry.opts)
 
     config = Map.fetch!(context.workspace.tasks, entry.task)
 
@@ -1394,7 +1396,7 @@ defmodule Blitz.MixWorkspace.Impact do
       ImpactPolicy.command_identity(entry.command, state,
         memo: context.memo,
         observation_cache: context.memo,
-        observation_after: context[:observation_after],
+        fresh_observation?: Map.get(context, :fresh_observation?, false),
         inherited_env: context.inherited_env,
         env_keys: context.workspace.env_keys ++ config.env_keys,
         explicit_env_keys: Enum.map(entry.original.env, &elem(&1, 0)),
@@ -1447,6 +1449,9 @@ defmodule Blitz.MixWorkspace.Impact do
       occurrence?: true
     }
   end
+
+  defp workspace_hash(context, task, opts),
+    do: ImpactPolicy.workspace_hash(context.workspace, context.projects, task, opts, context.memo)
 
   defp output_task_hash(task_hash, :none), do: task_hash
   defp output_task_hash(_task_hash, :missing), do: nil
@@ -1681,6 +1686,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
         opts = [
           commands: commands,
+          project_paths: context.projects,
           inspection_command: originals,
           store_dir: context.store.root,
           inspection_store: context.store,
@@ -1723,12 +1729,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp fresh_snapshot(entry, context, extra_opts) do
     opts = observation_opts(entry, context, extra_opts)
-
-    fields = %{
-      project: entry.project,
-      task: entry.task,
-      fresh?: not is_nil(opts[:observation_after])
-    }
+    fields = %{project: entry.project, task: entry.task, fresh?: opts[:fresh_observation?]}
 
     profile_span(context, :snapshot, fields, fn ->
       state = DependencyState.snapshot(context.workspace, entry.command, opts)
@@ -1740,13 +1741,14 @@ defmodule Blitz.MixWorkspace.Impact do
     [
       store_dir: context.store.root,
       inspection_store: context.store,
+      project_paths: context.projects,
       extra_config_inputs: extra_config_inputs(entry.opts),
       workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
       memo: context.memo,
       observation_cache: context.memo,
       dispatch_inspection?: not Process.get(:blitz_inline_inspection?, false),
       inherited_env: context.inherited_env,
-      observation_after: context[:observation_after],
+      fresh_observation?: Map.get(context, :fresh_observation?, false),
       metadata_only?: Map.get(context, :metadata_only?, false),
       env_keys:
         context.workspace.env_keys ++
@@ -1785,7 +1787,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     if aggregate? do
       commands =
-        Map.new(MixWorkspace.project_paths(context.workspace), fn project ->
+        Map.new(context.projects, fn project ->
           {project, MixWorkspace.command(context.workspace, project, :docs, entry.args)}
         end)
 
@@ -1796,13 +1798,11 @@ defmodule Blitz.MixWorkspace.Impact do
         |> Keyword.put(:commands, commands)
         |> Keyword.put(:inspection_command, commands)
         |> Keyword.put(:serial_planning?, context.ordinary? or not is_nil(context.store.owner))
-        |> Keyword.put(:observation_after, state[:observation_after] || opts[:observation_after])
 
       states = DependencyState.snapshot_all(context.workspace, commands, aggregate_opts)
       hashes = states |> Enum.map(fn {id, value} -> {id, value[:docs_hash]} end) |> Enum.sort()
       known? = Enum.all?(states, fn {_id, value} -> value.status == :ok end)
       aggregate_hash = Hash.hash("aggregate-docs", hashes)
-      state = carry_observation_boundary(state, states)
 
       if known?,
         do:
@@ -1815,15 +1815,6 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
-  defp carry_observation_boundary(state, states) do
-    boundary =
-      Enum.reduce(states, state[:observation_after] || 0, fn {_, observed}, minimum ->
-        max(minimum, observed[:observation_after] || 0)
-      end)
-
-    Map.put(state, :observation_after, if(boundary == 0, do: nil, else: boundary))
-  end
-
   defp decision_materialization(entry, state, context) do
     result = prerequisites(entry.command, state)
 
@@ -1831,7 +1822,7 @@ defmodule Blitz.MixWorkspace.Impact do
       profile_event(context, :materialization_probe, %{
         project: entry.project,
         task: entry.task,
-        fresh?: not is_nil(context[:observation_after]),
+        fresh?: Map.get(context, :fresh_observation?, false),
         status: elem(result, 0)
       })
     end

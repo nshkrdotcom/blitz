@@ -127,8 +127,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     end
   end
 
-  def specs!(workspace, specs, opts) when is_list(specs) do
-    projects = MixWorkspace.project_paths(workspace)
+  def specs!(workspace, specs, opts, projects) when is_list(specs) do
     validate_inspection_projects!(projects, opts)
 
     Enum.map(specs, fn spec ->
@@ -141,7 +140,8 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     end)
   end
 
-  def specs!(_workspace, _specs, _opts), do: raise(ArgumentError, "task specs must be a list")
+  def specs!(_workspace, _specs, _opts, _projects),
+    do: raise(ArgumentError, "task specs must be a list")
 
   defp normalize_spec!(task) when is_atom(task), do: {task, [], []}
   defp normalize_spec!({task, args}), do: normalize_spec!({task, args, []})
@@ -350,13 +350,28 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   defp format_targets(["-" <> _flag | rest]), do: format_targets(rest)
   defp format_targets([path | rest]), do: [path | format_targets(rest)]
 
-  def semantic_workspace(workspace, task, opts) do
+  def workspace_hash(workspace, projects, task, opts, memo) do
     config = Map.fetch!(workspace.tasks, task)
 
+    variant = %{
+      task: task,
+      policy: policy!(Keyword.get(opts, :impact_policy, [])),
+      mapper_cache_key: opts[:command_mapper_cache_key],
+      env_callback_code: callback_code(config.env, config.cache_key),
+      mapper_code: callback_code(opts[:command_mapper], opts[:command_mapper_cache_key])
+    }
+
+    # The memo belongs to one invocation with one discovered project set.
+    # Callback code is still read for every decision, not assumed immutable.
+    Observation.immutable([memo: memo], {:workspace_identity, variant}, fn ->
+      Hash.hash("workspace", Map.merge(variant, workspace_identity(workspace, projects, config)))
+    end)
+  end
+
+  defp workspace_identity(workspace, projects, config) do
     %{
       root: workspace.root,
-      project_paths: MixWorkspace.project_paths(workspace),
-      task: task,
+      project_paths: projects,
       task_config:
         Map.take(config, [
           :args,
@@ -370,10 +385,6 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
         ]),
       isolation: workspace.isolation,
       env_keys: workspace.env_keys,
-      policy: policy!(Keyword.get(opts, :impact_policy, [])),
-      mapper_cache_key: opts[:command_mapper_cache_key],
-      env_callback_code: callback_code(config.env, config.cache_key),
-      mapper_code: callback_code(opts[:command_mapper], opts[:command_mapper_cache_key]),
       runtime: %{elixir: System.version(), otp: System.otp_release(), blitz: blitz_version()}
     }
   end

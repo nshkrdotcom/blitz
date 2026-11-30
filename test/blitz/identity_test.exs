@@ -115,25 +115,17 @@ defmodule Blitz.IdentityTest do
 
     File.write!(source, "two")
 
-    terminal = Keyword.put(opts, :observation_after, Observation.boundary())
-    current = FileFingerprint.project(root, ".", terminal)
+    current =
+      FileFingerprint.project(root, ".", Keyword.put(opts, :fresh_observation?, true))
 
     refute current.source_hash == initial.source_hash
     assert :ets.lookup_element(counters, :file_opens, 2) > count
 
-    # A differently selected composite cannot use an old pre-command leaf.
-    # The already current bytes can, however, supply both post-command views.
-    count = :ets.lookup_element(counters, :file_opens, 2)
-    other = FileFingerprint.project(root, ".", Keyword.put(terminal, :source_paths, ["src"]))
-    assert other.files_hash == current.files_hash
-    assert :ets.lookup_element(counters, :file_opens, 2) == count
-
-    # Keep length and mtime unchanged, and require bytes after the next fence.
     modified = File.stat!(source).mtime
     File.write!(source, "six")
     File.touch!(source, modified)
-    next = Keyword.put(opts, :observation_after, Observation.boundary())
-    refute FileFingerprint.project(root, ".", next).source_hash == current.source_hash
+    latest = FileFingerprint.project(root, ".", Keyword.put(opts, :fresh_observation?, true))
+    refute latest.source_hash == current.source_hash
     assert :ok = Observation.invalidate(opts, [root])
   end
 

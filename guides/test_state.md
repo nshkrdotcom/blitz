@@ -200,20 +200,22 @@ The consumer's resolved Mix graph supplies path-project metadata in the actual
 scoped dependency context. Current canonical root facts are shared in the run
 observation table; Git inventories, file contents and selected snapshots have
 one mutation generation. Detected mutation, writer admission, fresh project
-evaluation and retry advance the generation conservatively. A post-command
-read-start boundary excludes facts that began before that command completed;
-nested observations inherit the minimum. A composite publication certifies
-only the boundary satisfied by its nested reads. Fresh configuration evaluation
-also invalidates its resolved dependency and declared configuration input scope;
-unknown resolution invalidates conservatively. Terminal checks establish a new
-read boundary after fresh evaluation. Independent read-only work can reuse
-published facts within a generation without entering the refresh lock. A refresh
+evaluation and retry advance the generation conservatively. Terminal verification
+forces new reads after the command completes.
+Fresh configuration evaluation also invalidates its resolved dependency and
+declared configuration input scope; unknown resolution invalidates
+conservatively. Independent read-only work can reuse published facts within a generation without entering the refresh lock. A refresh
 withdraws the old publication before reading; canceled refreshes cannot restore
 it. External inputs, toolchain files and inherited env must remain stable during
 the invocation except for scheduled and detectable mutations. Exact evidence is
 published only after applicable current inputs are verified. Scoped mutations
 invalidate overlapping facts; opaque mutations invalidate the invocation's facts.
 No stat-only or clean-Git skip shortcut.
+
+The configured project membership is resolved at invocation entry, shared by
+selection, conflict planning and workspace identity. Each new invocation
+discovers membership again; additions or removals change the workspace identity.
+A task still observes its actual current inputs at readiness and after execution.
 
 A requested task checks materialization at readiness using the same state as
 its validation decision. A known missing prerequisite yields real acquisition

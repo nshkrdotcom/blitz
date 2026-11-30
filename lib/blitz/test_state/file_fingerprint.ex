@@ -175,7 +175,7 @@ defmodule Blitz.TestState.FileFingerprint do
   defp observed_project(root, project_path, opts) do
     selection =
       opts
-      |> Keyword.drop([:observation_cache, :observation_after, :counters, :prior_counters])
+      |> Keyword.drop([:observation_cache, :fresh_observation?, :counters, :prior_counters])
       |> Enum.sort()
 
     {value, _status} =
@@ -393,7 +393,7 @@ defmodule Blitz.TestState.FileFingerprint do
           :store_dir,
           :counters,
           :observation_cache,
-          :observation_after,
+          :fresh_observation?,
           :declared_roots
         ])
 

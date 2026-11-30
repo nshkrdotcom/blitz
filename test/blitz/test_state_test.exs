@@ -138,6 +138,62 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
+  test "workspace membership is fixed for one pipeline and rediscovered for the next" do
+    workspace(fn root, config ->
+      create_project(root, "apps/alpha")
+
+      config =
+        config
+        |> read_only_tasks([:compile])
+        |> Keyword.put(:projects, ["apps/*"])
+
+      writer = fn command ->
+        create_project(root, "apps/bravo")
+        noop(command)
+      end
+
+      validation = [command_mapper: &noop/1, command_mapper_cache_key: "membership fixture"]
+
+      specs = [{:docs, [], [command_mapper: writer]}, {:compile, [], validation}]
+
+      assert [
+               %{selected: 1, total: 1},
+               %{selected: 1, total: 1, executed_results: [%{reusable: true}]}
+             ] = Impact.run_many!(config, specs, runner_opts: @quiet)
+
+      opts = Keyword.put(validation, :runner_opts, @quiet)
+
+      # The new project was not part of the first invocation. The next
+      # invocation discovers it and changes even alpha's workspace identity.
+      assert %{selected: 2, skipped: 0, total: 2} = Impact.run!(config, :compile, [], opts)
+      assert %{selected: 0, skipped: 2, total: 2} = Impact.run!(config, :compile, [], opts)
+    end)
+  end
+
+  test "workspace identity distinguishes mapper contracts within the same pipeline" do
+    workspace(fn _root, config ->
+      config = read_only_tasks(config, [:compile])
+
+      specs =
+        for key <- ["contract-a", "contract-b"] do
+          {:compile, [], [command_mapper: &noop/1, command_mapper_cache_key: key]}
+        end
+
+      summaries = Impact.run_many!(config, specs, runner_opts: @quiet)
+
+      assert [
+               %{selected: 1, executed_results: [first]},
+               %{selected: 1, executed_results: [second]}
+             ] = summaries
+
+      assert first.reusable and second.reusable
+      refute first.workspace_state_hash == second.workspace_state_hash
+
+      assert [%{selected: 0, skipped: 1}, %{selected: 0, skipped: 1}] =
+               Impact.run_many!(config, specs, runner_opts: @quiet)
+    end)
+  end
+
   test "empty live selections return summaries without starting resource admission" do
     workspace(fn _root, config ->
       empty = %{selected: 0, skipped: 0, total: 0, executed_results: []}

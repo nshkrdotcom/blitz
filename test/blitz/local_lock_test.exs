@@ -120,11 +120,7 @@ defmodule Blitz.LocalLockTest do
 
     second =
       Task.async(fn ->
-        Observation.read(
-          Keyword.put(opts, :observation_after, Observation.boundary()),
-          :fact,
-          fn -> :new end
-        )
+        Observation.read(Keyword.put(opts, :fresh_observation?, true), :fact, fn -> :new end)
       end)
 
     await_queue(table, {Observation, {:input_fact, :fact}}, 2)
@@ -143,19 +139,15 @@ defmodule Blitz.LocalLockTest do
 
     refresh =
       Task.async(fn ->
-        Observation.read(
-          Keyword.put(opts, :observation_after, Observation.boundary()),
-          :fact,
-          fn ->
-            send(parent, :refresh_started)
+        Observation.read(Keyword.put(opts, :fresh_observation?, true), :fact, fn ->
+          send(parent, :refresh_started)
 
-            receive do
-              :finish -> :unexpected
-            after
-              5_000 -> exit(:refresh_gate_timeout)
-            end
+          receive do
+            :finish -> :unexpected
+          after
+            5_000 -> exit(:refresh_gate_timeout)
           end
-        )
+        end)
       end)
 
     assert_receive :refresh_started, 5_000
@@ -190,35 +182,6 @@ defmodule Blitz.LocalLockTest do
     assert :ets.lookup(table, {:input_fact, :fact}) == []
     assert Observation.read(opts, :fact, fn -> :new end) == {:new, :read}
     assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
-  end
-
-  test "terminal readers share only leaves read after their own completion boundary", %{
-    table: table
-  } do
-    opts = [observation_cache: table]
-    first = Keyword.put(opts, :observation_after, Observation.boundary())
-    second = Keyword.put(opts, :observation_after, Observation.boundary())
-
-    assert Observation.read(first, :fact, fn -> :current end) == {:current, :read}
-
-    assert Observation.read(second, :fact, fn -> flunk("duplicate read") end) ==
-             {:current, :cached}
-
-    third = Keyword.put(opts, :observation_after, Observation.boundary())
-    assert Observation.read(third, :fact, fn -> :new end) == {:new, :read}
-  end
-
-  test "a later composite start cannot promote a stale nested read", %{table: table} do
-    opts = [observation_cache: table]
-    assert Observation.read(opts, :leaf, fn -> :old end) == {:old, :read}
-    terminal = Keyword.put(opts, :observation_after, Observation.boundary())
-
-    composite = fn read_opts -> elem(Observation.read(read_opts, :leaf, fn -> :new end), 0) end
-    assert Observation.read_composite(opts, :parent, composite) == {:old, :read}
-    assert Observation.read_composite(terminal, :parent, composite) == {:new, :read}
-
-    assert Observation.read_composite(terminal, :parent, fn _ -> flunk("duplicate read") end) ==
-             {:new, :cached}
   end
 
   test "fresh inspection invalidates resolved and declared inputs, not unrelated roots", %{

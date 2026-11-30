@@ -17,42 +17,35 @@ defmodule Blitz.TestState.Observation do
     end)
   end
 
-  # A command-completion fence and a leaf read start share one strictly ordered
-  # clock. Neither wall time nor file stat resolution can certify freshness.
-  def boundary, do: System.unique_integer([:monotonic, :positive])
+  def read(opts, identity, fun), do: read_composite(opts, identity, fn _ -> fun.() end)
 
-  def read(opts, identity, fun), do: read_fact(opts, identity, fn _ -> fun.() end, :leaf)
-  def read_composite(opts, identity, fun), do: read_fact(opts, identity, fun, :composite)
-
-  defp read_fact(opts, identity, fun, kind) do
+  def read_composite(opts, identity, fun) do
     case opts[:observation_cache] do
       nil ->
         {fun.(opts), :read}
 
       table ->
-        read_published(table, {:input_fact, identity}, opts, fun, kind)
+        read_published(table, {:input_fact, identity}, identity, opts, fun)
     end
   end
 
-  defp read_published(table, key, opts, fun, kind) do
-    case cached(table, key, opts) do
+  defp read_published(table, key, identity, opts, fun) do
+    case cached(table, key, identity, opts) do
       {:ok, value} ->
         {value, :cached}
 
       :miss ->
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
-          cached_or_refresh(table, key, opts, fun, kind)
+          cached_or_refresh(table, key, identity, opts, fun)
         end)
     end
   end
 
   # Published facts need no ticket. Refreshes remove the previous publication
   # before reading, so a concurrent miss joins the same serialized refresh.
-  defp cached(table, {:input_fact, identity} = key, opts) do
-    minimum = minimum_boundary(opts)
-
-    case :ets.lookup(table, key) do
-      [{^key, before, read_after, value}] when read_after >= minimum ->
+  defp cached(table, key, identity, opts) do
+    case {:ets.lookup(table, key), opts[:fresh_observation?]} do
+      {[{^key, before, value}], fresh?} when fresh? in [nil, false] ->
         if epochs(table, identity) == before, do: {:ok, value}, else: :miss
 
       _other ->
@@ -60,30 +53,20 @@ defmodule Blitz.TestState.Observation do
     end
   end
 
-  defp cached_or_refresh(table, key, opts, fun, kind) do
-    case cached(table, key, opts) do
+  defp cached_or_refresh(table, key, identity, opts, fun) do
+    case cached(table, key, identity, opts) do
       {:ok, value} -> {value, :cached}
-      :miss -> refresh(table, key, opts, fun, kind)
+      :miss -> refresh(table, key, identity, opts, fun)
     end
   end
 
-  defp refresh(table, {:input_fact, identity} = key, opts, fun, kind) do
+  defp refresh(table, key, identity, opts, fun) do
     :ets.delete(table, key)
     before = epochs(table, identity)
-    read_after = read_boundary(kind, opts)
     value = fun.(opts)
-
-    if epochs(table, identity) == before,
-      do: :ets.insert(table, {key, before, read_after, value})
-
+    if epochs(table, identity) == before, do: :ets.insert(table, {key, before, value})
     {value, :read}
   end
-
-  # A composite may consume older published leaves. It certifies only the
-  # minimum boundary passed to all of its nested reads, not its own start.
-  defp read_boundary(:composite, opts), do: minimum_boundary(opts)
-  defp read_boundary(:leaf, _opts), do: boundary()
-  defp minimum_boundary(opts), do: opts[:observation_after] || 0
 
   defp epochs(table, identity) do
     paths = fact_paths(identity)

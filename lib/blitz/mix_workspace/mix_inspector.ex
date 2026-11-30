@@ -817,7 +817,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       :counters,
       :git_options,
       :observation_cache,
-      :observation_after,
+      :fresh_observation?,
       :metadata_only?,
       :extra_config_inputs
     ]) ++
@@ -845,7 +845,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
     roots = Enum.map(required, & &1["path"])
 
     remote_opts =
-      Keyword.take(opts, [:store_dir, :counters, :observation_cache, :observation_after]) ++
+      Keyword.take(opts, [:store_dir, :counters, :observation_cache, :fresh_observation?]) ++
         [declared_roots: Enum.uniq(roots)]
 
     path_opts = path_project_opts(observation, opts)
