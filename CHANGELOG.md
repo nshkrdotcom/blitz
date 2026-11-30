@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete, including after invocation-owner or coordinator death. Read output
   metrics from their existing per-attempt store instead of a duplicate message.
 
+- Keep only current project-chain heads in workspace readiness and conflict
+  checks. Retire completed observations, retain compact result summaries, and
+  discard blocked project suffixes directly. Resolve invocation project selection once.
+- Fence later preparation while an earlier opaque callback is ready or active,
+  and discard later prepared observations before opaque evaluation.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

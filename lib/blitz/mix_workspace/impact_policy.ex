@@ -109,13 +109,13 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
 
   defp path_list?(paths), do: is_list(paths) and Enum.all?(paths, &is_binary/1)
 
-  defp validate_inspection_projects!(workspace, opts) do
+  defp validate_inspection_projects!(projects, opts) do
     policy = policy!(Keyword.get(opts, :impact_policy, []))
 
     if is_map(policy[:extra_config_inputs]) do
       unknown =
         Enum.reject(Map.keys(policy[:extra_config_inputs]), fn id ->
-          id in MixWorkspace.project_paths(workspace) or Path.type(id) == :absolute
+          id in projects or Path.type(id) == :absolute
         end)
 
       if unknown != [],
@@ -128,15 +128,16 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   end
 
   def specs!(workspace, specs, opts) when is_list(specs) do
-    validate_inspection_projects!(workspace, opts)
+    projects = MixWorkspace.project_paths(workspace)
+    validate_inspection_projects!(projects, opts)
 
     Enum.map(specs, fn spec ->
       {task, args, overrides} = normalize_spec!(spec)
       options!(overrides, :task)
       MixWorkspace.task_config!(workspace, task)
       merged = Keyword.merge(opts, overrides)
-      selected_projects!(workspace, merged[:only_projects])
-      {task, args, merged}
+      selected = selected_projects!(projects, merged[:only_projects])
+      {task, args, merged, selected}
     end)
   end
 
@@ -154,10 +155,9 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   defp normalize_spec!(spec),
     do: raise(ArgumentError, "invalid task specification: #{inspect(spec)}")
 
-  def selected_projects!(workspace, nil), do: MixWorkspace.project_paths(workspace)
+  defp selected_projects!(projects, nil), do: projects
 
-  def selected_projects!(workspace, selected) do
-    projects = MixWorkspace.project_paths(workspace)
+  defp selected_projects!(projects, selected) do
     unknown = selected -- projects
     if unknown != [], do: raise(ArgumentError, "unknown projects: #{Enum.join(unknown, ", ")}")
     Enum.filter(projects, &(&1 in selected))

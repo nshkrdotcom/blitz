@@ -44,6 +44,100 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
+  test "a failed project discards its suffix while independent sparse stages continue" do
+    workspace(fn root, config ->
+      create_project(root, "apps/alpha")
+
+      config =
+        config
+        |> read_only_tasks([:compile, :docs, :test, :credo])
+        |> Keyword.put(:projects, [".", "apps/alpha"])
+
+      for project <- [".", "apps/alpha"], do: File.mkdir_p!(Path.join([root, project, "_build"]))
+
+      mapper = fn command ->
+        task = hd(command.args)
+        marker = Path.join(command.cd, "_build/frontier")
+
+        script =
+          if command.id == "." and task == "compile",
+            do: "exit 7",
+            else: "printf '%s\\n' \"$1\" >> \"$2\""
+
+        %{command | command: "sh", args: ["-c", script, "sh", task, marker]}
+      end
+
+      specs = [
+        :compile,
+        {:docs, [], [only_projects: ["."]]},
+        {:test, [], [only_projects: ["apps/alpha"]]},
+        :credo
+      ]
+
+      error =
+        assert_raise Blitz.Error, fn ->
+          Impact.run_many!(config, specs,
+            command_mapper: mapper,
+            runner_opts: @quiet ++ [fail_fast?: false, budget: [cpu: 2]]
+          )
+        end
+
+      assert [%{id: ".", exit_code: 7}] = error.failures
+      assert length(error.results) == 4
+      refute File.exists?(Path.join(root, "_build/frontier"))
+      assert File.read!(Path.join(root, "apps/alpha/_build/frontier")) == "compile\ntest\ncredo\n"
+    end)
+  end
+
+  test "an opaque callback fences later preparation after an earlier chain advances" do
+    workspace(fn root, config ->
+      create_project(root, "apps/alpha")
+
+      config =
+        config
+        |> read_only_tasks([:compile, :test, :credo])
+        |> Keyword.put(:projects, [".", "apps/alpha"])
+
+      File.mkdir_p!(Path.join(root, "_build"))
+      before_writer = Path.join(root, "_build/before-writer")
+      after_writer = Path.join(root, "_build/after-writer")
+
+      mapper = fn command ->
+        case hd(command.args) do
+          "test" ->
+            %{command | command: "sh", args: ["-c", "touch \"$1\"", "sh", before_writer]}
+
+          "docs" ->
+            assert File.regular?(before_writer)
+            %{command | command: "sh", args: ["-c", "touch \"$1\"", "sh", after_writer]}
+
+          "credo" ->
+            assert File.regular?(after_writer)
+            noop(command)
+
+          "compile" ->
+            noop(command)
+        end
+      end
+
+      specs = [
+        {:compile, [], [only_projects: ["."]]},
+        {:test, [], [only_projects: ["."]]},
+        {:docs, [], [only_projects: ["apps/alpha"]]},
+        {:credo, [], [only_projects: ["."]]}
+      ]
+
+      summaries =
+        Impact.run_many!(config, specs,
+          command_mapper: mapper,
+          runner_opts: @quiet ++ [budget: [cpu: 2]]
+        )
+
+      assert Enum.map(summaries, & &1.selected) == [1, 1, 1, 1]
+      assert File.regular?(after_writer)
+    end)
+  end
+
   test "empty live selections return summaries without starting resource admission" do
     workspace(fn _root, config ->
       empty = %{selected: 0, skipped: 0, total: 0, executed_results: []}
