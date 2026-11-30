@@ -1,56 +1,39 @@
 # Repository guidelines
 
-- `lib/` owns one resource scheduler and stage-plan execution contract. Do not
-  add a flat executor, task-family worker caps, host multipliers, arbitrary
-  public DAG/locks, cross-run host scheduling or legacy API adapters.
 - `Blitz.run/2` takes stages and returns input-ordered grouped actual results,
   including empty groups. Same-ID predecessors must succeed or be internally
   validated skips. Preserve independent-project read-only overlap, fail-fast
   active completion, process supervision, exact exit 124 versus deadline and
   bounded output. A skip/blocked command is not a fabricated successful Result.
-- V3 exact known current evidence is the only skip authority. Never restore a
-  root-clean shortcut, manifest/baseline fallback or audit/NDJSON coverage scan.
-  Pending revokes before attempts; failed/unverified outcomes defeat old passes.
-  Verify inputs at readiness and after validation; never certify an untested
-  post-pipeline tree. Standard acquisition alone has a verified post-lock and
-  materialization contract. Generated files are not implied by evidence unless
-  explicitly declared with `required_outputs`; never restore artifacts.
-- Keep canonical transitive/external dependency identity and tagged uncertainty.
-  Inspect deterministic trusted Mix config in a verified paired, run-owned child
-  using direct Mix APIs and bounded, correlated JSON frames. The child isolates
-  invocation-local Mix state; configuration never depends on task argv.
-  Parse literal lock AST only in the child, without evaluation or parent atoms.
-  Never run aliases/app config/runtime startup just to inspect dependencies.
+- Skipping requires exact, known current evidence. Revoke old passes before
+  an attempt, and keep failed or unverified outcomes from authorizing a skip.
+  Verify inputs at readiness and after validation. Standard acquisition must
+  verify the resulting lock and dependency materialization. Generated files
+  count only when declared with `required_outputs`. Never restore artifacts.
+- Keep canonical transitive and external dependency identity and explicit
+  uncertainty. Isolate Mix configuration inspection from the parent VM and
+  other invocations. Use the paired toolchain and keep configuration independent
+  of task argv. Treat lockfiles as literal data and keep their atoms out of the
+  parent. Dependency inspection must avoid running aliases, application config,
+  or application startup.
 - Opaque env callbacks/MFAs and command mappers require explicit semantic keys.
   Consumers declare repository-specific invalidators and external state. Keep
   cache eligibility separate from mutation scope: known read-only opt-out revokes
   its own scope; known writers revoke their owned scope and dependents check
   current closure; unknown writers fence safely. `read_only?` is not a cache key.
-- Internal semantic conflict gates are input-oriented. Independent monitored
-  preparation/verification workers share CPU/memory admission. Live runs do not
-  eagerly construct an advisory plan. Configuration observations are advisory and require conventional plus declared
-  input guards; no cached observation authorizes a skip. Share current facts
-  by generation and enforce a new read-start boundary after actual execution.
-  Serialize shared facts and inspector requests with invocation-owned monitored
-  keyed handoff; never use distributed locks or polling for local contention.
-  Yield only real missing acquisitions and reprepare after verification.
-  Do not block the coordinator with snapshots, probes or store IO. Release command
-  reservations on OS completion, retain inspector reservations until cleanup, finalize evidence before releasing successors,
-  and prevent canceled/stale workers from publishing under the run's lease.
-- Resource estimates describe command demand, not developer machines. Maintain
-  mCPU, raw physical capacity, reserve-adjusted capacity, explicit ceilings,
-  dynamic headroom baseline, outstanding full peaks and observation debits as
-  separate values. Resource discovery exposes mCPU and tagged samples only;
-  do not add flattened CPU/headroom aliases or treat an explicit ceiling as
-  an observation. Keep bounded monotonic retries/degraded hold and one shared
-  empty-active wait allowance. Pressure adds the strict live-headroom bound.
-- CPU elasticity is implemented but experimental, opt-in and default false.
-  Preserve scoped telemetry, two-window confirmation and 1.5x envelope; no
-  launch bursts, explicit ceiling bypass or persisted learned history.
-- Capture effective inherited environment for invocation identity. Fresh inspectors inherit the captured effective environment and exit after one
-  evaluation.
-  No env-backed scheduling, dependency-source or test-state defaults. Never
-  mutate the parent environment to size jobs.
+- Guard advisory configuration observations with conventional and declared
+  inputs. Observations alone cannot authorize a skip. Start new reads after
+  actual execution, and recheck readiness after a required acquisition.
+  Prevent stale or canceled work from publishing evidence, and finalize evidence
+  before releasing successors. Bound and clean up child processes, and keep
+  resource accounting accurate through completion and cleanup.
+- Resource estimates describe command demand. Respect explicit ceilings,
+  observed headroom, and outstanding reservations. Keep waits and retries
+  bounded under pressure or degraded telemetry. CPU elasticity is experimental
+  and disabled by default. When enabled, it must respect explicit ceilings.
+- Capture the effective inherited environment for invocation identity and
+  inspection. Keep scheduling, dependency-source and test-state defaults
+  independent of environment variables. Keep the parent environment intact.
 - Execute the exact requested toolchain/argv. No hidden Mix-to-Elixir rewrite,
   `+S`, busy-wait flags, thread tuning or implicit global color configuration.
 - Use deterministic fake providers/pure transitions and observable command gates
@@ -58,11 +41,9 @@
   real Mix integration and process cleanup tests alongside synthetic fixtures.
   Keep cases async unless they deliberately mutate parent VM-wide state; use
   the shared case-owned fixtures and isolation rules in `test/README.md`.
-- Store writes require the exclusive v3 owner marker and invocation owner.
-  Structural JSON, atomic current-variant replacement, pending-before-attempt
-  and scope-directed revocation are correctness rules. Dry-run never writes,
-  takes ownership or launches an inspector. Stale owner recovery requires
-  manual verification.
+- Keep evidence publication atomic and exclusive to the active invocation.
+  Dry-run must leave the store untouched and launch no inspector. Stale owner
+  recovery requires manual verification.
 - README, every guide, CLI/module docs, examples and changelog must match code.
   Keep historical version links, SVG/badges/license and zero third-party runtime
   dependencies. Do not claim unmeasured performance gains.
