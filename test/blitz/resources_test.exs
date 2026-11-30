@@ -48,7 +48,7 @@ defmodule Blitz.ResourcesTest do
     ns_membership = "0::/\n"
 
     ns_mount =
-      "35 22 0:28 /docker/abc123 /sys/fs/cgroup rw - cgroup2 cgroup rw\n" <>
+      "35 22 0:28 /jobs/isolated.scope /sys/fs/cgroup rw - cgroup2 cgroup rw\n" <>
         "36 22 0:28 /other/sibling /cg/unrelated rw - cgroup2 cgroup rw\n"
 
     assert Resources.cgroups(ns_membership, ns_mount) == [

@@ -13,10 +13,12 @@ Run the Linux release qualification from a clean committed checkout:
 bash scripts/qualify-release.sh
 ```
 
-The script requires a local Linux Docker daemon, network access for the official
-Elixir images and development dependencies, and the 0.5.0 commit in local Git
-history. It provisions Elixir 1.18.4/OTP 27 and 1.19.5/OTP 28 in containers and
-uses isolated checkouts for compilation and the baseline. First it compares
+The script uses installed native asdf toolchains: Elixir 1.18.4/OTP 27 and
+Elixir 1.19.5/OTP 28. It selects the latest installed patch of each OTP major,
+verifies the actual runtime, and uses separate checkouts and Mix/Hex homes.
+It does not change active asdf selections or install toolchains. Network
+access is needed for development dependencies, and the 0.5.0 commit must be
+in local Git history for benchmark acceptance. First it compares
 forced, unchanged warm, dirty and cold workspace runs and a raw CPU workload
 using controlled estimates; it stops at the first failed point gate. Then it
 runs one complete release check per supported toolchain, including local Hex
@@ -34,10 +36,15 @@ Individual gate logs, command statuses, NDJSON and raw benchmark output remain
 under `.blitz/qualification/` for diagnosis and checkpoint verification. A
 failure prints its gate, exit status, log path and log tail. Paste that report back for diagnosis. Run the same command again to
 reuse passed gates with intact logs and benchmark records for the same commit,
-images, host boot, and repeat count. A corrective commit starts a new run.
+toolchains, host boot, and repeat count. A corrective commit starts a new run.
 `--fresh` starts a new run for the same inputs and subsequent invocations resume
 that run. Use `--log-dir PATH` for a different evidence directory and
 `--repeats N` to change the default of three repetitions, with a minimum of three.
+
+`--checks-only` runs both native quality suites without benchmarking; it is not
+release qualification. Quality runs explicitly limit BEAM schedulers to four
+and ExUnit concurrency to two. Benchmark runs use native hardware capacity
+without injected scheduler flags. Run on an idle host.
 
 The comparison requires equivalent work, at least three repeats per comparable
 pair and baseline coverage for all five release scenarios. It exits unsuccessfully
@@ -152,7 +159,7 @@ equivalence without changing the measured projects' semantic inputs.
 
 No child BEAM configuration flags are injected. Controlled demands are fixture
 estimates, not measured memory peaks. The bounded memory fixture does not attempt
-to cause OOM on a shared host. Constrain a disposable container for tight-memory
+to cause OOM on a shared host. Use an authorized isolated cgroup for tight-memory
 experiments and record the actual constraint.
 
 Only a directory bearing the harness's exact ownership marker may be replaced.
@@ -196,7 +203,7 @@ mix run bench/run.exs -- --scenario matrix --output .blitz/bench/policy.ndjson
 These records exercise fractional, odd, and large CPU capacities; parent scheduler
 separation; dynamic versus strict memory; cached-sample debits and recovery;
 telemetry loss; physical infeasibility; and the two-window CPU experiment. They
-are explicitly synthetic. They are not measurements of a fractional container,
+are explicitly synthetic. They are not measurements of a fractional CPU quota,
 a large host, or elapsed hardware performance.
 
 ## Qualification matrix
@@ -217,7 +224,7 @@ pressure provider can prove a suitable scope.
 | Concurrency | Fixed sweep, nominal/elastic, independent stores in separate invocations |
 | Storage | Actual normal SSD and slower storage where available |
 
-Use permitted containers, affinity, and cgroup constraints. Do not alter a shared
+Use permitted affinity and cgroup constraints. Do not alter a shared
 host's controls or induce external load without authorization. List every unmeasured
 row and the reason. If telemetry scope is unsuitable, record nominal fallback,
 run deterministic elasticity tests, and mark the physical effect unmeasured.

@@ -122,14 +122,14 @@ Observed cgroup lifetime memory peaks are labeled as shared-scope high-water
 values. The harness does not reset a shared cgroup or call those values workload
 peaks. The attributable workload peak remains null unless a separate trustworthy
 external measurement is supplied in the QC report. Reservations and wrapper RSS
-are never substituted. For dedicated-container runs, record actual peak, swap,
+are never substituted. For dedicated cgroup runs, record actual peak, swap,
 OOM/high events, throttle/PSI deltas and the scope's isolation in the report.
 
 The synthetic matrix checks fractional/odd/large mCPU capacities, parent-scheduler
 separation, dynamic versus strict late-allocation admission, sample debit, recovery,
 required telemetry loss, physical reserve infeasibility and the two-window CPU
 experiment. It labels every record `measurement: synthetic` and does not provide
-hardware elapsed time. It cannot stand in for a 128-core or constrained-container
+hardware elapsed time. It cannot stand in for a 128-core or constrained-cgroup
 measurement.
 
 Investigate nominal median wall regression above 10% or trustworthy workload peak
@@ -137,7 +137,7 @@ increase above 20% against equivalent baseline work. Fix avoidable regressions a
 rerun; document measured correctness-required tradeoffs. Increase repeats when
 noise overlaps a threshold. Require no incorrect skip, OOM increase, lost output,
 exit/timeout misclassification or process leak. Compare strict and dynamic memory
-under late allocation and returning external pressure in a disposable container.
+under late allocation and returning external pressure in an authorized isolated cgroup.
 Do not induce outside load on a shared machine without permission.
 
 The elastic experiment remains **off by default in 0.6.0**. A recommendation for a

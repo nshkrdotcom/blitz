@@ -43,10 +43,10 @@ run() {
 
 run elixir --version
 run mix --version
-run mix deps.get
+run mix deps.get --check-locked
 run mix format --check-formatted
 run mix compile --warnings-as-errors
-run mix test --warnings-as-errors
+run mix test --warnings-as-errors --max-cases 2
 run mix credo --strict
 run mix dialyzer
 run mix docs --warnings-as-errors

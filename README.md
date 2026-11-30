@@ -183,7 +183,7 @@ Read [Impact CI](guides/impact_ci.md), [Test state](guides/test_state.md), and
 
 Run the Linux qualification from a clean commit with
 `bash scripts/qualify-release.sh`. The benchmarking guide describes the
-Docker requirements, checkpoints, benchmark acceptance and failure logs.
+native asdf toolchains, checkpoints, benchmark acceptance and failure logs.
 
 0.6.0 starts a cold v3 store, removes root-clean/baseline/manifest authorities,
 requires explicit consumer invalidators and callback keys, includes acquisition
