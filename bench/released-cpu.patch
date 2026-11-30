@@ -1,6 +1,7 @@
 --- a/lib/blitz/mix_workspace/impact.ex
 +++ b/lib/blitz/mix_workspace/impact.ex
-@@ -157,7 +157,7 @@
+@@ -156,9 +156,9 @@
+     else
 -      run_selected_plans!(plans)
 -    end
 -  end
@@ -15,11 +16,14 @@
 +  defp run_selected_plans!([], _opts), do: []
 +
 +  defp run_selected_plans!(plans, opts) do
-@@ -170 +170,3 @@
--      case Blitz.run(stage_inputs, fail_fast?: true) do
-+      runner_opts = Keyword.get(opts, :runner_opts, []) |> Keyword.put_new(:fail_fast?, true)
+     store = plans |> List.first() |> Map.fetch!(:store)
+@@ -169,3 +169,5 @@
++    runner_opts = Keyword.put_new(Keyword.get(opts, :runner_opts, []), :fail_fast?, true)
 +
+     {run_error, grouped_results} =
+-      case Blitz.run(stage_inputs, fail_fast?: true) do
 +      case Blitz.run(stage_inputs, runner_opts) do
+         {:ok, grouped} -> {nil, grouped}
 --- a/lib/blitz/runner.ex
 +++ b/lib/blitz/runner.ex
 @@ -14,0 +15,4 @@
