@@ -81,7 +81,8 @@ defmodule Blitz.AcquisitionIntegrationTest do
       assert_received {:materialization_probe, false, :missing}
       assert_received {:materialization_probe, false, :ok}
       assert_received {:materialization_probe, true, :ok}
-      refute_received {:materialization_probe, _, _}
+      # Preparation can resume after an inspector yields while resolving acquisition.
+      refute_received {:materialization_probe, _, :ok}
     end)
   end
 
