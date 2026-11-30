@@ -252,3 +252,17 @@ Python-only report regressions:
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s bench -p 'test_lean_report.py' -v
 ```
+
+
+### Development inspector reuse
+
+Add `--reuse-inspector` to the focused cold comparison to let the candidate
+reuse one invocation-owned inspector process. The historical comparator uses
+its own standard configuration. Use this experiment on the generated fixtures.
+The normal execution path starts a fresh inspector for each evaluation.
+
+Reused processes reset Mix state between requests and fall back to a fresh
+child when cleanup or transport reports a fault. BEAM state such as interned
+atoms can survive a reset. This mode assumes project configuration is
+independent of preceding evaluations. Inspect the trace's inspector subprocess
+and request counts to confirm reuse, and use the untraced pairs for timing.

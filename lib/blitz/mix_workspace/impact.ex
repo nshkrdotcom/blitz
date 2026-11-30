@@ -127,14 +127,22 @@ defmodule Blitz.MixWorkspace.Impact do
     {_stages, entries} = execution_inputs(plans)
     runner_opts = runner_opts(context.opts)
 
-    scheduler =
-      Scheduler.start(self(), runner_opts, context.internal_opts |> Keyword.drop([:inspector]))
+    {reuse?, internal} = Keyword.pop(context.internal_opts, :reuse_inspector?, false)
+
+    scheduler = Scheduler.start(self(), runner_opts, Keyword.delete(internal, :inspector))
+    session = if reuse?, do: LocalLock.new_table(:blitz_inspector_session)
+    if session, do: :ets.insert(context.memo, {:inspector_session_table, session})
 
     try do
       outcomes = coordinate(entries, scheduler, context, runner_opts)
       if context.ordinary?, do: :ok, else: live_summaries(plans, outcomes, runner_opts)
     after
-      Scheduler.close(scheduler)
+      try do
+        if session, do: Blitz.MixWorkspace.InspectorSession.close(session)
+      after
+        Scheduler.close(scheduler)
+        if session, do: LocalLock.delete_table(session)
+      end
     end
   end
 
@@ -767,6 +775,8 @@ defmodule Blitz.MixWorkspace.Impact do
       :git_subprocesses,
       :inspector_subprocesses,
       :inspector_cache_hits,
+      :inspector_requests,
+      :inspector_faults,
       :inspector_process_ms,
       :planning_ms
     ]

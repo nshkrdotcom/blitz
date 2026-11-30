@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reuse readiness order and same-boundary materialization checks without
   weakening post-command verification. Runtime qualification remains pending.
 
+- Add a development-only cold benchmark for run-owned inspector reuse.
+  Normal Impact runs still use a separate child per evaluation.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

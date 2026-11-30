@@ -142,7 +142,7 @@ def profile(path, row):
         print(f"  invocation without an observed command reservation: "
               f"{max(0, row['elapsed_ms'] - covered / 1000):.2f} ms")
     for key in ("planning_ms", "inspector_subprocesses", "inspector_cache_hits",
-                "inspector_requests", "inspector_process_ms", "inspector_request_ms",
+                "inspector_requests", "inspector_faults", "inspector_process_ms", "inspector_request_ms",
                 "project_observations", "file_opens", "file_bytes", "tree_visits"):
         print(f"  {key}: {metrics.get(key, 'unavailable')}")
     for key in ("memory_probes", "memory_probe_ms", "preparation_ms", "verification_ms",

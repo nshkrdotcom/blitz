@@ -9,6 +9,7 @@ count=
 cold_only=false
 released=false
 diagnostics=false
+reuse_inspector=false
 pairs=1
 retained_ref=ae6b2f3a3286c01d674d5fa1fc46ae4db6379673
 host_cpus=$(nproc 2>/dev/null || echo 4)
@@ -25,10 +26,11 @@ while (($#)); do
     --pairs) pairs=${2:?missing pair count}; shift 2 ;;
     --released) released=true; shift ;;
     --diagnostics) diagnostics=true; shift ;;
+    --reuse-inspector) reuse_inspector=true; shift ;;
     --retained-ref) retained_ref=${2:?missing comparator ref}; shift 2 ;;
     --count) count=${2:?missing project count}; shift 2 ;;
     --max-cpu) max_cpu=${2:?missing max-cpu}; shift 2 ;;
-    *) echo 'Usage: bash bench/lean-ab.sh [--smoke|--local-smoke] [--representative] [--count 10..30] [--max-cpu N|all] [--cold-only [--pairs 1|3] [--released] [--diagnostics] [--retained-ref REF]]' >&2; exit 2 ;;
+    *) echo 'Usage: bash bench/lean-ab.sh [--smoke|--local-smoke] [--representative] [--count 10..30] [--max-cpu N|all] [--cold-only [--pairs 1|3] [--released] [--diagnostics] [--reuse-inspector] [--retained-ref REF]]' >&2; exit 2 ;;
   esac
 done
 if $cold_only; then
@@ -38,7 +40,7 @@ if $cold_only; then
   fi
   count=${count:-10}
 else
-  if $released || $diagnostics || [[ $pairs != 1 || $retained_ref != ae6b2f3a3286c01d674d5fa1fc46ae4db6379673 ]]; then
+  if $released || $diagnostics || $reuse_inspector || [[ $pairs != 1 || $retained_ref != ae6b2f3a3286c01d674d5fa1fc46ae4db6379673 ]]; then
     echo 'Focused options require --cold-only' >&2; exit 2
   fi
   count=${count:-20}
@@ -262,6 +264,7 @@ run_arm() {
   local -a cmd=(mix run --no-compile "$root/bench/representative.exs" -- sample "$fixture" "$log/$label.json" "$count" "$scenario" "$mode" "$pipeline" "$max_cpu")
   if $cold_only; then
     cmd+=("${names[i]}" "$pair" "$fixture_id")
+    if $reuse_inspector && (( i == 0 )); then cmd+=(--reuse-inspector); fi
   fi
   sample_number=$((sample_number + 1))
   progress "[$sample_number/$total] Starting $label"
