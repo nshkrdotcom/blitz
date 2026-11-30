@@ -967,6 +967,41 @@ defmodule Blitz.DependencyState3Test do
     assert ProjectState.snapshot(workspace, command(root, "a"), options).status == :unknown
   end
 
+  test "only dispatched inspection requires a full before-inventory identity", %{root: root} do
+    fixture(root, "a", [])
+
+    config = workspace(root, ["a"])
+    cmd = command(root, "a")
+    parent = self()
+
+    inspector = fn _command, opts ->
+      send(parent, {:dispatch_identity, opts[:inspection_before]})
+      {:unknown, :diagnostic_inspection}
+    end
+
+    ProjectState.snapshot(config, cmd, inspector: inspector)
+    assert_received {:dispatch_identity, nil}
+
+    ProjectState.snapshot(config, cmd,
+      inspector: inspector,
+      dispatch_inspection?: true
+    )
+
+    assert_received {:dispatch_identity, before}
+    assert Blitz.TestState.Hash.valid?(before)
+
+    File.write!(Path.join(root, "a/new_input.txt"), "changed inventory")
+
+    ProjectState.snapshot(config, cmd,
+      inspector: inspector,
+      dispatch_inspection?: true
+    )
+
+    assert_received {:dispatch_identity, current}
+    assert Blitz.TestState.Hash.valid?(current)
+    refute current == before
+  end
+
   test "insufficient or unknown planning headroom never launches an unaccounted inspector", %{
     root: root
   } do

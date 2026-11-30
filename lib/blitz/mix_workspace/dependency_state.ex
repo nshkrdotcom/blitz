@@ -318,7 +318,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
         input_hash: inspection_input_hash(basic, extra),
         defer_cache: true,
         inspection_candidate: candidate,
-        inspection_before: inspection_before(basic, extra)
+        inspection_before:
+          if(context.opts[:dispatch_inspection?], do: inspection_before(basic, extra))
       )
 
     observation =
