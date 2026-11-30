@@ -329,9 +329,20 @@ defmodule Blitz.MixWorkspace.DependencyState do
         {:unknown, :inspection_capacity_unavailable}
       end
 
+    context = after_inspection(context, observation)
     {extra, context} = verify_workspace_inputs(extra, context, observation)
     {basic, file_opts, extra, observation, context}
   end
+
+  # A fresh evaluation is executable project code. Terminal checks must not
+  # reuse anything observed before it, including facts outside the consumer.
+  defp after_inspection(%{opts: opts} = context, {:ok, _inspection, :fresh}) do
+    if opts[:observation_after],
+      do: %{context | opts: Keyword.put(opts, :observation_after, Observation.boundary())},
+      else: context
+  end
+
+  defp after_inspection(context, _observation), do: context
 
   defp inspection_before(basic, extra) do
     entries =
@@ -621,6 +632,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
          opts,
          context_opts
        ) do
+    before_opts = Keyword.put(before_opts, :observation_after, context_opts[:observation_after])
+
     current =
       if before_opts == opts do
         refined.declared_configuration
@@ -673,7 +686,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
         local_dependencies: direct_dependencies,
         transitive_local_dependencies: dependencies,
         dependency_roots: roots,
-        acquisition_scope: scope
+        acquisition_scope: scope,
+        observation_after: context.opts[:observation_after]
       })
 
     materialization = materialization(state)
@@ -947,7 +961,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       :counters,
       :git_options,
       :observation_cache,
-      :fresh_observation?,
+      :observation_after,
       :metadata_only?
     ]) ++
       [declared_roots: Map.keys(context.active)]

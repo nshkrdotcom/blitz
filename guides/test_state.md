@@ -202,7 +202,11 @@ observation table; Git inventories, file contents and selected snapshots have
 one mutation generation. Detected mutation, writer admission, fresh project
 evaluation and retry advance the generation conservatively. A post-command
 read-start boundary excludes facts that began before that command completed;
-nested observations inherit the minimum. Independent read-only work can reuse
+nested observations inherit the minimum. A composite publication certifies
+only the boundary satisfied by its nested reads. Fresh configuration evaluation
+also invalidates its resolved dependency and declared configuration input scope;
+unknown resolution invalidates conservatively. Terminal checks establish a new
+read boundary after fresh evaluation. Independent read-only work can reuse
 published facts within a generation without entering the refresh lock. A refresh
 withdraws the old publication before reading; canceled refreshes cannot restore
 it. External inputs, toolchain files and inherited env must remain stable during

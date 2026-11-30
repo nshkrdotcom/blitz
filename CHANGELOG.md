@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the previous publication before a refresh, including a canceled refresh.
 - Reuse normalized task configuration and avoid executable fingerprint work
   for command variants that cannot identify evidence.
+- Share terminal input facts only when their read began after the relevant
+  command-completion boundary. Composite publications retain a conservative
+  nested-read boundary; fresh configuration evaluation invalidates its
+  resolved input scope and advances the terminal observation boundary.
 
 ## [0.6.0] - 2026-11-28
 

@@ -56,10 +56,32 @@ defmodule Blitz.MixWorkspace.MixInspector do
 
       true ->
         result = run_inspector(command, root, pair, restriction, opts)
-        Observation.invalidate(opts, [root | List.wrap(opts[:workspace_invalidators])])
+        invalidate_observed_inputs(opts, root, result)
         finish_observation(command, result, opts)
     end
   end
+
+  @doc false
+  def invalidate_observed_inputs(opts, root, {:ok, observation}) do
+    case observation["materialization"] do
+      %{"status" => "ok", "required" => required} ->
+        roots = [root | Enum.map(required, & &1["path"])]
+        inputs = Enum.flat_map(roots, &declared_input_paths(&1, opts))
+
+        Observation.invalidate(
+          opts,
+          Enum.uniq(roots ++ inputs ++ List.wrap(opts[:workspace_invalidators]))
+        )
+
+      _unknown ->
+        Observation.invalidate(opts)
+    end
+  end
+
+  def invalidate_observed_inputs(opts, _root, _result), do: Observation.invalidate(opts)
+
+  defp declared_input_paths(directory, opts),
+    do: Enum.map(extra_config_inputs_for(directory, opts), &Path.expand(&1, directory))
 
   defp dispatch_inspection(command, root, pair, restriction, slot, key, opts) do
     identity = {slot, key, opts[:inspection_before]}
@@ -795,7 +817,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
       :counters,
       :git_options,
       :observation_cache,
-      :fresh_observation?,
+      :observation_after,
       :metadata_only?,
       :extra_config_inputs
     ]) ++
@@ -823,7 +845,7 @@ defmodule Blitz.MixWorkspace.MixInspector do
     roots = Enum.map(required, & &1["path"])
 
     remote_opts =
-      Keyword.take(opts, [:store_dir, :counters, :observation_cache, :fresh_observation?]) ++
+      Keyword.take(opts, [:store_dir, :counters, :observation_cache, :observation_after]) ++
         [declared_roots: Enum.uniq(roots)]
 
     path_opts = path_project_opts(observation, opts)
