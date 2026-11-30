@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   submissions before releasing admission. Drain the shared queue in a single
   pass and settle fail-fast cancellation without per-job requests.
 
+- Derive capacity and headroom from one set of resource observations and use
+  the current discovery sample for initial admission without another probe.
+- Construct live workspace occurrences directly; reserve advisory plans for
+  planning/dry-run, and group actual summaries once by specification.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

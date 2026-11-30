@@ -176,6 +176,59 @@ defmodule Blitz.ResourcesTest do
     assert budget.initial_sample.headroom_mib == 510
   end
 
+  test "capacity and headroom use one observation even when kernel values change between reads" do
+    mib = 1_048_576
+
+    probe =
+      resource_probe(%{
+        "/cg/job/memory.high" => Integer.to_string(1000 * mib),
+        "/cg/job/memory.stat" => "inactive_file #{100 * mib}"
+      })
+
+    reads = :atomics.new(2, [])
+    read = probe.read
+
+    probe = %{
+      probe
+      | read: fn
+          "/cg/job/memory.max" ->
+            value = if :atomics.add_get(reads, 1, 1) == 1, do: 2000, else: 4096
+            {:ok, Integer.to_string(value * mib)}
+
+          "/cg/job/memory.current" ->
+            value = if :atomics.add_get(reads, 2, 1) == 1, do: 500, else: 0
+            {:ok, Integer.to_string(value * mib)}
+
+          path ->
+            read.(path)
+        end
+    }
+
+    budget = Resources.detect([], probe)
+    assert budget.physical_memory_mib == 2000
+    assert %{status: :ok, physical_memory_mib: 2000, headroom_mib: 510} = budget.initial_sample
+    assert %{status: :ok, physical_memory_mib: 4096, headroom_mib: 850} = Resources.sample(budget)
+  end
+
+  test "loss of a known constraint differs from a valid new scope" do
+    budget = Resources.detect([], resource_probe(%{}))
+
+    unreadable = resource_probe(%{"/cg/job/cpu.max" => {:error, :eacces}})
+
+    assert %{status: :unknown, required?: true, reason: :required_cpu_constraint_missing} =
+             Resources.sample(%{budget | probe: unreadable})
+
+    unlimited = resource_probe(%{"/cg/job/cpu.max" => "max 100000"})
+
+    assert %{status: :unknown, required?: true, reason: :resource_scope_changed} =
+             Resources.sample(%{budget | probe: unlimited})
+
+    missing = resource_probe(%{"/cg/job/memory.max" => {:error, :enoent}})
+
+    assert %{status: :unknown, required?: true, reason: :required_constraint_missing} =
+             Resources.sample(%{budget | probe: missing})
+  end
+
   test "known zero and required usage failures cannot turn into unsupported fallback" do
     zero = Resources.detect([], resource_probe(%{"/cg/job/memory.max" => "0"}))
     assert zero.physical_memory_mib == 0

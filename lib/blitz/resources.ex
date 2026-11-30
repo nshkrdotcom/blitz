@@ -20,8 +20,9 @@ defmodule Blitz.Resources do
     validate_ceilings!(ceilings)
     platform = probe.platform
     linux? = platform == {:unix, :linux}
-    groups = if linux?, do: discover_groups(probe), else: []
-    ids = if linux?, do: affinity_ids(read_text(probe, "/proc/self/status")), else: []
+    observed = observe_scope(probe)
+    groups = observed.groups
+    ids = observed.affinity
 
     logicals =
       Enum.map(
@@ -29,12 +30,12 @@ defmodule Blitz.Resources do
         &safe_system_info(probe, &1)
       )
 
-    quota_entries = cpu_quotas(groups, probe)
+    quota_entries = quota_entries(observed.cpu)
     quotas = for {_dir, value} <- quota_entries, is_integer(value), do: value
     detected = cpu_capacity(logicals, ids, quotas, probe.schedulers.())
     explicit_cpu = if ceilings[:cpu], do: ceilings[:cpu] * 1000
     nominal = minimum([detected, explicit_cpu])
-    physical_bytes = physical_bytes(groups, probe)
+    physical_bytes = observed.physical
     physical = if is_integer(physical_bytes), do: div(physical_bytes, @mib)
     usable = reserve(physical_bytes)
 
@@ -47,7 +48,7 @@ defmodule Blitz.Resources do
       physical_memory_mib: physical,
       usable_physical_memory_mib: usable,
       groups: groups,
-      memory_constraints: memory_constraints(groups, probe),
+      memory_constraints: observed.constraints,
       linux?: linux?,
       platform: platform,
       affinity: ids,
@@ -61,7 +62,7 @@ defmodule Blitz.Resources do
       probe: probe
     }
 
-    Map.put(budget, :initial_sample, sample(budget))
+    Map.put(budget, :initial_sample, sample_observation(budget, observed, []))
   end
 
   @doc false
@@ -143,64 +144,66 @@ defmodule Blitz.Resources do
     end
   end
 
-  defp cpu_quotas(groups, probe) do
-    Enum.flat_map(groups, fn
-      {"cgroup2", _, dir} ->
-        value =
-          case String.split(read_text(probe, Path.join(dir, "cpu.max"))) do
-            [amount, period] -> quota_millicpus(amount, period)
-            _ -> nil
-          end
+  # Retain validity along with capacity. An unreadable constraint is not an
+  # unlimited one, and both decisions must use the same kernel observation.
+  defp cpu_constraints(groups, probe), do: Enum.flat_map(groups, &cpu_constraint(&1, probe))
 
-        [{dir, value}]
+  defp cpu_constraint({"cgroup2", _, dir}, probe) do
+    value =
+      case String.split(read_text(probe, Path.join(dir, "cpu.max"))) do
+        [amount, period] -> cpu_limit(amount, period, amount == "max")
+        _ -> :unknown
+      end
 
-      {"cgroup", controllers, dir} ->
-        if "cpu" in controllers do
-          [
-            {dir,
-             quota_millicpus(
-               read_text(probe, Path.join(dir, "cpu.cfs_quota_us")),
-               read_text(probe, Path.join(dir, "cpu.cfs_period_us"))
-             )}
-          ]
-        else
-          []
-        end
-    end)
+    [{dir, value}]
   end
 
-  defp missing_cpu_constraint?(budget, probe) do
+  defp cpu_constraint({"cgroup", controllers, dir}, probe) do
+    if "cpu" in controllers do
+      amount = read_text(probe, Path.join(dir, "cpu.cfs_quota_us"))
+      period = read_text(probe, Path.join(dir, "cpu.cfs_period_us"))
+      [{dir, cpu_limit(amount, period, integer(amount) == -1)}]
+    else
+      []
+    end
+  end
+
+  defp cpu_constraint(_group, _probe), do: []
+
+  defp cpu_limit(amount, period, unlimited?) do
+    period = integer(period)
+    quota = quota_millicpus(amount, period)
+
+    cond do
+      is_integer(quota) -> quota
+      unlimited? and is_integer(period) and period > 0 -> :unlimited
+      true -> :unknown
+    end
+  end
+
+  defp quota_entries(cpu),
+    do: Enum.map(cpu, fn {dir, limit} -> {dir, if(is_integer(limit), do: limit)} end)
+
+  defp missing_cpu_constraint?(budget, cpu) do
     Enum.any?(budget.quota_entries, fn
       {dir, quota} when is_integer(quota) ->
-        group = Enum.find(budget.groups, fn {_kind, _controllers, path} -> path == dir end)
-        not valid_cpu_constraint?(group, probe)
+        missing_cpu_constraint?(budget, cpu, dir)
 
       _ ->
         false
     end)
   end
 
-  defp valid_cpu_constraint?({"cgroup2", _, dir}, probe),
-    do: valid_cpu_max?(read_text(probe, Path.join(dir, "cpu.max")))
+  defp missing_cpu_constraint?(budget, cpu, dir) do
+    case List.keyfind(cpu, dir, 0) do
+      {^dir, limit} ->
+        limit == :unknown
 
-  defp valid_cpu_constraint?({"cgroup", _, dir}, probe) do
-    amount = integer(read_text(probe, Path.join(dir, "cpu.cfs_quota_us")))
-    period = integer(read_text(probe, Path.join(dir, "cpu.cfs_period_us")))
-    (amount == -1 or (is_integer(amount) and amount > 0)) and is_integer(period) and period > 0
-  end
-
-  defp valid_cpu_constraint?(_group, _probe), do: false
-
-  defp valid_cpu_max?(text) do
-    case String.split(text) do
-      [amount, period] ->
-        period = integer(period)
-
-        (amount == "max" or not is_nil(quota_millicpus(amount, period))) and
-          is_integer(period) and period > 0
-
-      _ ->
-        false
+      nil ->
+        # A topology change can remove a previously visible constraint.
+        # Preserve the conservative check of its old location.
+        group = Enum.find(budget.groups, fn {_kind, _controllers, path} -> path == dir end)
+        cpu_constraint(group, budget.probe) in [[], [{dir, :unknown}]]
     end
   end
 
@@ -218,50 +221,77 @@ defmodule Blitz.Resources do
 
   def initial_available_mib(%{initial_sample: _sample}), do: nil
 
-  @doc false
-  def sample(budget, opts \\ []) do
-    probe = budget.probe
-    at = probe.now.()
-    groups = if budget.linux?, do: discover_groups(probe), else: budget.groups
+  # Scope, physical capacity and headroom share the same observed limits.
+  # Discover once for the initial sample, and once per subsequent refresh.
+  defp observe_scope(probe, previous \\ nil) do
+    linux? = probe.platform == {:unix, :linux}
+    groups = if linux?, do: discover_groups(probe), else: []
+    affinity = if linux?, do: affinity_ids(read_text(probe, "/proc/self/status")), else: []
+    cpu = cpu_constraints(groups, probe)
     constraints = memory_constraints(groups, probe)
+    meminfo = if linux?, do: read_text(probe, "/proc/meminfo")
 
     physical =
-      if budget.platform == {:unix, :darwin},
-        do: budget.physical_memory_bytes,
-        else: physical_bytes(groups, probe)
+      case {probe.platform, previous} do
+        {{:unix, :linux}, _} -> physical_bytes(constraints, meminfo)
+        {{:unix, :darwin}, %{physical_memory_bytes: bytes}} -> bytes
+        {{:unix, :darwin}, _} -> darwin_physical_bytes(probe)
+        _ -> nil
+      end
 
-    quota_entries = if budget.linux?, do: cpu_quotas(groups, probe), else: []
-    affinity = if budget.linux?, do: affinity_ids(read_text(probe, "/proc/self/status")), else: []
+    %{
+      groups: groups,
+      affinity: affinity,
+      cpu: cpu,
+      constraints: constraints,
+      meminfo: meminfo,
+      physical: physical
+    }
+  end
+
+  @doc false
+  def sample(budget, opts \\ []),
+    do: sample_observation(budget, observe_scope(budget.probe, budget), opts)
+
+  defp sample_observation(budget, observed, opts) do
+    quota_entries = quota_entries(observed.cpu)
 
     scope =
-      {budget.platform, groups, Enum.map(constraints, &{&1.path, &1.limit}), quota_entries,
-       affinity, physical}
+      {budget.platform, observed.groups, Enum.map(observed.constraints, &{&1.path, &1.limit}),
+       quota_entries, observed.affinity, observed.physical}
 
     base = %{
-      observed_at: at,
-      id: {scope, at, make_ref()},
       scope: scope,
-      physical_memory_mib: if(is_integer(physical), do: div(physical, @mib)),
-      usable_physical_memory_mib: reserve(physical),
-      groups: groups
+      physical_memory_mib: if(is_integer(observed.physical), do: div(observed.physical, @mib)),
+      usable_physical_memory_mib: reserve(observed.physical),
+      groups: observed.groups
     }
 
-    case resource_scope_status(budget, groups, constraints, quota_entries, affinity) do
-      :ok -> sample_headroom(base, budget, constraints, physical, opts)
-      reason -> Map.merge(base, %{status: :unknown, reason: reason, required?: true})
+    case resource_scope_status(budget, observed, quota_entries) do
+      :ok ->
+        sample_headroom(base, budget, observed, opts)
+
+      reason ->
+        base
+        |> stamp_sample(budget.probe.now.())
+        |> Map.merge(%{status: :unknown, reason: reason, required?: true})
     end
   end
 
-  defp resource_scope_status(budget, groups, constraints, quota_entries, affinity) do
-    changed_cpu? = quota_entries != budget.quota_entries or affinity != budget.affinity
+  defp stamp_sample(base, at),
+    do: Map.merge(base, %{observed_at: at, id: {base.scope, at, make_ref()}})
+
+  defp resource_scope_status(budget, observed, quota_entries) do
+    changed_cpu? = quota_entries != budget.quota_entries or observed.affinity != budget.affinity
 
     missing_cpu? =
-      lost_affinity?(budget.affinity, affinity) or missing_cpu_constraint?(budget, budget.probe)
+      lost_affinity?(budget.affinity, observed.affinity) or
+        missing_cpu_constraint?(budget, observed.cpu)
 
     missing_constraint? =
       Enum.any?(budget.memory_constraints, fn
         %{path: path, limit: {:finite, _}} ->
-          Enum.any?(constraints, &(&1.path == path and &1.limit == :absent))
+          Enum.any?(observed.constraints, &(&1.path == path and &1.limit == :absent))
 
         _ ->
           false
@@ -274,7 +304,7 @@ defmodule Blitz.Resources do
       missing_constraint? ->
         :required_constraint_missing
 
-      groups != budget.groups or changed_cpu? ->
+      observed.groups != budget.groups or changed_cpu? ->
         :resource_scope_changed
 
       true ->
@@ -284,11 +314,11 @@ defmodule Blitz.Resources do
 
   defp lost_affinity?(previous, current), do: previous != [] and current == []
 
-  defp sample_headroom(base, budget, constraints, physical, opts) do
+  defp sample_headroom(base, budget, observed, opts) do
     probe = budget.probe
-    available = available_bytes(budget, constraints)
+    available = available_bytes(budget, observed)
     at = probe.now.()
-    base = %{base | observed_at: at, id: {base.scope, at, make_ref()}}
+    base = stamp_sample(base, at)
 
     pressure =
       if budget.linux?,
@@ -296,7 +326,7 @@ defmodule Blitz.Resources do
 
     case available do
       {:ok, bytes} ->
-        bytes = minimum([bytes, physical])
+        bytes = minimum([bytes, observed.physical])
 
         Map.merge(base, %{
           status: :ok,
@@ -316,9 +346,16 @@ defmodule Blitz.Resources do
     end
   end
 
-  defp available_bytes(%{linux?: true, probe: probe}, constraints) do
-    host = meminfo(read_text(probe, "/proc/meminfo"), "MemAvailable")
-    observed = Enum.map(constraints, &constraint_headroom(&1, probe))
+  defp available_bytes(%{linux?: true, probe: probe}, scope) do
+    host = meminfo(scope.meminfo, "MemAvailable")
+
+    # memory.max and memory.high constrain the same usage. Evaluate their
+    # tightest finite limit against one current/stat reading for the group.
+    observed =
+      scope.constraints
+      |> Enum.chunk_by(&{&1.dir, &1.usage, &1.inactive})
+      |> Enum.map(&group_headroom(&1, probe))
+
     unknown = Enum.find(observed, &match?({:unknown, _}, &1))
 
     if unknown do
@@ -348,6 +385,17 @@ defmodule Blitz.Resources do
 
   defp available_bytes(_budget, _constraints), do: {:unknown, :unsupported_platform, false}
 
+  defp group_headroom(entries, probe) do
+    invalid = Enum.find(entries, &(&1.limit == :invalid or match?({:unknown, _}, &1.limit)))
+    finite = Enum.filter(entries, &match?({:finite, _}, &1.limit))
+
+    cond do
+      invalid -> constraint_error(invalid)
+      finite == [] -> :unlimited
+      true -> constraint_headroom(Enum.min_by(finite, &elem(&1.limit, 1)), probe)
+    end
+  end
+
   defp constraint_headroom(%{limit: {:finite, limit}} = entry, probe) do
     usage = read_text(probe, Path.join(entry.dir, entry.usage)) |> integer()
 
@@ -360,13 +408,11 @@ defmodule Blitz.Resources do
     end
   end
 
-  defp constraint_headroom(%{limit: {:unknown, reason}, path: path}, _probe),
+  defp constraint_error(%{limit: {:unknown, reason}, path: path}),
     do: {:unknown, {:unreadable_memory_limit, path, reason}}
 
-  defp constraint_headroom(%{limit: :invalid, path: path}, _probe),
+  defp constraint_error(%{limit: :invalid, path: path}),
     do: {:unknown, {:invalid_memory_limit, path}}
-
-  defp constraint_headroom(_entry, _probe), do: :unlimited
 
   defp memory_constraints(groups, probe) do
     Enum.flat_map(groups, fn
@@ -404,14 +450,12 @@ defmodule Blitz.Resources do
     end)
   end
 
-  defp physical_bytes(groups, %{platform: {:unix, :linux}} = probe) do
-    limits =
-      for %{hard?: true, limit: {:finite, value}} <- memory_constraints(groups, probe), do: value
-
-    minimum([meminfo(read_text(probe, "/proc/meminfo"), "MemTotal") | limits])
+  defp physical_bytes(constraints, meminfo) do
+    limits = for %{hard?: true, limit: {:finite, value}} <- constraints, do: value
+    minimum([meminfo(meminfo, "MemTotal") | limits])
   end
 
-  defp physical_bytes(_groups, %{platform: {:unix, :darwin}} = probe) do
+  defp darwin_physical_bytes(probe) do
     with executable when is_binary(executable) <- probe.executable.("sysctl"),
          {text, 0} <- probe.command.(executable, ["-n", "hw.memsize"], stderr_to_stdout: true),
          bytes when is_integer(bytes) and bytes >= 0 <- integer(text) do
@@ -422,8 +466,6 @@ defmodule Blitz.Resources do
   rescue
     ErlangError -> nil
   end
-
-  defp physical_bytes(_groups, _probe), do: nil
 
   defp limit({:ok, text}) do
     case String.trim(text) do
@@ -717,7 +759,8 @@ defmodule Blitz.Resources do
     at = probe.now.()
     groups = discover_groups(probe)
     affinity = affinity_ids(read_text(probe, "/proc/self/status"))
-    quotas = cpu_quotas(groups, probe)
+    cpu = cpu_constraints(groups, probe)
+    quotas = quota_entries(cpu)
     finite = Enum.filter(quotas, fn {_dir, value} -> is_integer(value) end)
 
     v1? =
@@ -725,7 +768,7 @@ defmodule Blitz.Resources do
 
     reliable? =
       Enum.all?(groups, fn
-        {"cgroup2", _, dir} -> valid_cpu_max?(read_text(probe, Path.join(dir, "cpu.max")))
+        {"cgroup2", _, dir} -> List.keyfind(cpu, dir, 0) != {dir, :unknown}
         _ -> true
       end)
 

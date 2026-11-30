@@ -75,7 +75,10 @@ returns `initial_sample` with tagged status and, when known, `headroom_mib`.
 Preflight and planning bound known headroom by explicit and usable physical
 ceilings. Unknown headroom never becomes a successful observation merely
 because an explicit ceiling is present; file-only planning uses one worker.
-The live scheduler uses fresh samples and its separate admission policy.
+The live scheduler uses the same discovery observation for initial admission
+when it is still current and valid. Later observations refresh the scope,
+limits and headroom together, using the tightest visible limit on shared
+cgroup usage. Required telemetry loss still prevents new admissions.
 
 On the first valid observation, or a fresh observation with no active work,
 `B = H`. While active work remains, each genuinely fresh observation updates
@@ -139,14 +142,18 @@ Collect-all considers other ready chains without granting each a new allowance.
 Fail-fast stops after its first deterministic failure.
 
 A completed child releases its reservation before impact verification. Local
-preparation/verification jobs reserve 1 CPU (clamped) and 64 MiB. Each needed
-fresh Mix inspector is a distinct admitted 1 CPU / 384 MiB job; it exits and
-releases its reservation after physical cleanup. Duplicate consumers wait for
-one correlated result without holding reservations. Independent observations
+preparation/verification jobs reserve 1 CPU (clamped) and 64 MiB. When they
+can inspect inline, they reserve 448 MiB, including the fresh inspector's
+384 MiB. Separately admitted inspectors reserve 1 CPU and 384 MiB. Each
+inspector exits and is physically cleaned up before its observation is
+published. Duplicate consumers wait for one correlated result without
+holding reservations. Independent observations
 can overlap; conflicting writers and readers remain ordered by the invocation
 owner. Infeasible inspection returns unknown rather than bypassing admission.
 Heartbeats do not trigger memory probes.
-macOS sample reuse is bounded to 250 ms and retains the same observation debit.
+Sample reuse is bounded to 100 ms on Linux and 250 ms on macOS, retaining the
+same observation debit. Draining active work or retrying a blocked admission
+requires a fresh observation.
 
 ## Experimental CPU elasticity
 

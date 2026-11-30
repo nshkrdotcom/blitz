@@ -24,19 +24,34 @@ defmodule Blitz.TestStateTest do
         runner_opts: @quiet
       ]
 
-      assert [%{selected: 1}, %{selected: 1}] = Impact.run_many!(config, [:compile, :test], opts)
+      specs = [:compile, {:test, [], [only_projects: []]}, :test]
+      empty = %{selected: 0, skipped: 0, total: 0, executed_results: []}
+
+      assert [%{selected: 1}, ^empty, %{selected: 1}] = Impact.run_many!(config, specs, opts)
       assert_received {:mapped, "."}
       flush_mapped()
 
       assert [
                %{selected: 0, skipped: 1, total: 1, executed_results: []},
+               ^empty,
                %{selected: 0, skipped: 1, total: 1, executed_results: []}
              ] =
-               Impact.run_many!(config, [:compile, :test], opts)
+               Impact.run_many!(config, specs, opts)
 
       assert_received {:mapped, "."}
       refute File.exists?(Path.join(Store.new(root).root, "baselines"))
       refute File.exists?(Path.join(Store.new(root).root, "manifests"))
+    end)
+  end
+
+  test "empty live selections return summaries without starting resource admission" do
+    workspace(fn _root, config ->
+      empty = %{selected: 0, skipped: 0, total: 0, executed_results: []}
+      specs = [{:compile, [], [only_projects: []]}, {:test, [], [only_projects: []]}]
+      provider = %{detect: fn _ -> raise "no selected commands" end}
+
+      assert [^empty, ^empty] =
+               Impact.run_many_internal!(config, specs, [runner_opts: @quiet], provider: provider)
     end)
   end
 

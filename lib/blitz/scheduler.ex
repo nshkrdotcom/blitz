@@ -214,7 +214,7 @@ defmodule Blitz.Scheduler do
       monitor: monitor,
       started: started,
       heartbeat_at: started + 10_000,
-      sample_cache: nil,
+      sample_cache: budget.initial_sample,
       memory_sample_ref: nil,
       sample_ready?: false,
       last_psi_at: nil,
@@ -342,7 +342,7 @@ defmodule Blitz.Scheduler do
 
     cond do
       reusable_sample?(state, cached, time) ->
-        apply_memory_sample(state, cached, 0, false, pressure?, time)
+        state
 
       state.budget.platform == {:unix, :darwin} ->
         start_memory_sample(state, pressure?, time)
@@ -369,9 +369,12 @@ defmodule Blitz.Scheduler do
   defp reusable_sample?(state, cached, time) do
     ttl = if state.budget.platform == {:unix, :darwin}, do: 250, else: 100
 
-    not is_nil(cached) and
-      cached.status == :ok and time - cached.observed_at <= ttl and
-      map_size(state.running) > 0 and is_nil(state.memory_wait.next_at)
+    # The discovery observation is already applied before the first admission.
+    # A drained active set or retry invalidates the cache, so a still-current
+    # observation can be used directly without reapplying or resetting debits.
+    match?(%{status: :ok, observed_at: at} when is_integer(at), cached) and
+      time >= cached.observed_at and time - cached.observed_at <= ttl and
+      is_nil(state.memory_wait.next_at)
   end
 
   defp start_memory_sample(state, pressure?, time) do
@@ -441,7 +444,10 @@ defmodule Blitz.Scheduler do
 
   defp rediscover_scope(state, %{reason: :resource_scope_changed}) do
     budget = provider_call(state.internal.provider, :detect, [state.options.budget])
-    sample = provider_call(state.internal.provider, :sample, [budget, []])
+
+    sample =
+      budget.initial_sample || provider_call(state.internal.provider, :sample, [budget, []])
+
     {%{state | budget: budget, elastic: ElasticCPU.new()}, sample}
   end
 

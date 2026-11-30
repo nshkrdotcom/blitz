@@ -195,6 +195,61 @@ defmodule Blitz.RunnerPolicyTest do
              Task.await(task, 30_000)
   end
 
+  test "a current discovery sample may admit initial work but does not survive active drain" do
+    {_fixture, provider, clock} = start_fixture(cpu: 1000, headroom: :required)
+    detect = provider.detect
+
+    provider = %{
+      provider
+      | detect: fn ceilings ->
+          Map.put(detect.(ceilings), :initial_sample, %{
+            status: :ok,
+            headroom_mib: 1024,
+            scope: :fixture,
+            observed_at: clock.(),
+            id: :discovery
+          })
+        end
+    }
+
+    task =
+      launch([%{commands: [command("a"), command("b")]}], provider, clock, memory_wait_timeout: 0)
+
+    assert_receive {:started, "a", first}, 30_000
+    send(first, {:finish, 0})
+
+    assert {:error, _,
+            [[%{id: "a", exit_code: 0}, %{id: "b", admission_reason: :memory_telemetry_timeout}]]} =
+             Task.await(task, 30_000)
+
+    refute_received {:started, "b", _}
+  end
+
+  test "stale discovery headroom cannot authorize initial admission" do
+    {_fixture, provider, clock} = start_fixture(cpu: 1000, headroom: :required)
+    detect = provider.detect
+
+    provider = %{
+      provider
+      | detect: fn ceilings ->
+          Map.put(detect.(ceilings), :initial_sample, %{
+            status: :ok,
+            headroom_mib: 1024,
+            scope: :fixture,
+            observed_at: clock.() - 101,
+            id: :discovery
+          })
+        end
+    }
+
+    task = launch([%{commands: [command("a")]}], provider, clock, memory_wait_timeout: 0)
+
+    assert {:error, _, [[%{id: "a", admission_reason: :memory_telemetry_timeout}]]} =
+             Task.await(task, 30_000)
+
+    refute_received {:started, "a", _}
+  end
+
   test "initial empty-active shortage recovers through a fake monotonic tick" do
     {fixture, provider, clock} = start_fixture(headroom: 64)
     task = launch([%{commands: [command("recover")]}], provider, clock)

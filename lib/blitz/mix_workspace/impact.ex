@@ -73,7 +73,7 @@ defmodule Blitz.MixWorkspace.Impact do
         plan
       end)
 
-    Map.drop(plan, [:entries])
+    plan
   end
 
   @doc "Run one task and return its actual per-occurrence summary."
@@ -101,7 +101,7 @@ defmodule Blitz.MixWorkspace.Impact do
       end)
     else
       Store.with_owner(store, fn leased ->
-        with_context(workspace, leased, opts, internal_opts, &execute_plans(specs, &1))
+        with_context(workspace, leased, opts, internal_opts, &execute_specs(specs, &1))
       end)
     end
   end
@@ -112,27 +112,36 @@ defmodule Blitz.MixWorkspace.Impact do
     workspace = MixWorkspace.load!(config)
     specs = ImpactPolicy.specs!(workspace, [{task, args}], opts)
     store = Store.new(workspace.root, opts)
-    with_context(workspace, store, opts, [], &execute_plans(specs, &1), :ordinary)
+    with_context(workspace, store, opts, [], &execute_specs(specs, &1), :ordinary)
   end
 
-  defp execute_plans(specs, context) do
+  defp execute_specs(specs, context) do
     planning_started = System.monotonic_time(:millisecond)
-    plans = build_plans(specs, context, :live)
+
+    entries =
+      specs
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {spec, index} -> spec_entries(spec, index, context, :live) end)
+      |> Enum.with_index()
+      |> Map.new(fn {entry, index} -> {index, entry} end)
 
     :ets.insert(
       context.memo,
       {:planning_ms, System.monotonic_time(:millisecond) - planning_started}
     )
 
-    {_stages, entries} = execution_inputs(plans)
     runner_opts = runner_opts(context.opts)
+    outcomes = execute_entries(entries, context, runner_opts)
+    if context.ordinary?, do: :ok, else: live_summaries(specs, outcomes, runner_opts)
+  end
 
-    scheduler =
-      Scheduler.start(self(), runner_opts, context.internal_opts |> Keyword.drop([:inspector]))
+  defp execute_entries(entries, _context, _opts) when map_size(entries) == 0, do: %{}
+
+  defp execute_entries(entries, context, opts) do
+    scheduler = Scheduler.start(self(), opts, Keyword.drop(context.internal_opts, [:inspector]))
 
     try do
-      outcomes = coordinate(entries, scheduler, context, runner_opts)
-      if context.ordinary?, do: :ok, else: live_summaries(plans, outcomes, runner_opts)
+      coordinate(entries, scheduler, context, opts)
     after
       Scheduler.close(scheduler)
     end
@@ -837,26 +846,23 @@ defmodule Blitz.MixWorkspace.Impact do
     if opts[:explain], do: Keyword.put_new(runner, :diagnostics, :trace), else: runner
   end
 
-  defp build_plans(specs, context, mode \\ :advisory) do
+  defp spec_entries({task, args, opts}, spec_index, context, mode) do
+    context.workspace
+    |> ImpactPolicy.selected_projects!(opts[:only_projects])
+    |> Enum.map(&initial_command(context, spec_index, &1, task, args, opts, mode))
+  end
+
+  defp build_plans(specs, context) do
     specs
     |> Enum.with_index()
-    |> Enum.map(fn {{task, args, opts}, spec_index} ->
-      projects = ImpactPolicy.selected_projects!(context.workspace, opts[:only_projects])
+    |> Enum.map(fn {{task, _args, opts} = spec, spec_index} ->
       config = MixWorkspace.task_config!(context.workspace, task)
-
-      entries =
-        Enum.map(projects, &initial_command(context, spec_index, &1, task, args, opts, mode))
-
-      entries =
-        if mode == :live do
-          entries
-        else
-          prime_initial_snapshots(entries, context)
-          Enum.map(entries, &initial_entry(&1, context))
-        end
+      entries = spec_entries(spec, spec_index, context, :advisory)
+      prime_initial_snapshots(entries, context)
+      entries = Enum.map(entries, &initial_entry(&1, context))
 
       conditional =
-        if mode == :advisory and config.preflight? do
+        if config.preflight? do
           entries
           |> Enum.filter(&match?({:missing, _}, prerequisites(&1.command, &1.state)))
           |> Enum.map(&initial_preflight(&1, context))
@@ -873,8 +879,7 @@ defmodule Blitz.MixWorkspace.Impact do
           %{
             task: name,
             commands: Enum.map(entries, & &1.command),
-            decisions: Enum.map(entries, & &1.decision),
-            entries: entries
+            decisions: Enum.map(entries, & &1.decision)
           }
         end)
 
@@ -882,8 +887,7 @@ defmodule Blitz.MixWorkspace.Impact do
         workspace: context.workspace,
         store: context.store,
         task: task,
-        stages: Enum.map(stages, &Map.drop(&1, [:entries])),
-        entries: Enum.map(stages, & &1.entries),
+        stages: stages,
         git: context.git,
         graph: Map.new(entries, &{&1.project, Map.get(&1.state, :local_dependencies, [])}),
         workspace_state_hash:
@@ -943,23 +947,6 @@ defmodule Blitz.MixWorkspace.Impact do
       coverage_source: :prerequisite,
       reason: "dependency materialization is required"
     })
-  end
-
-  defp execution_inputs(plans) do
-    pairs =
-      Enum.flat_map(plans, fn plan ->
-        Enum.zip(plan.stages, plan.entries)
-      end)
-
-    stages = Enum.map(pairs, fn {stage, _entries} -> Map.take(stage, [:task, :commands]) end)
-
-    entries =
-      pairs
-      |> Enum.flat_map(&elem(&1, 1))
-      |> Enum.with_index()
-      |> Map.new(fn {e, i} -> {i, e} end)
-
-    {stages, entries}
   end
 
   defp conflict_scope(entry, state, classification, context) do
@@ -1913,22 +1900,25 @@ defmodule Blitz.MixWorkspace.Impact do
     summary
   end
 
-  defp live_summaries(plans, outcomes, runner_opts) do
-    Enum.with_index(plans)
-    |> Enum.map(fn {_plan, index} ->
-      actual =
-        outcomes
-        |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.flat_map(fn {_index, outcome} ->
-          Map.get(outcome, :prerequisites, []) ++ [outcome]
-        end)
-        |> Enum.filter(fn outcome ->
-          meta = outcome[:metadata]
+  defp live_summaries(specs, outcomes, runner_opts) do
+    by_spec =
+      outcomes
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.flat_map(fn {_index, outcome} ->
+        Map.get(outcome, :prerequisites, []) ++ [outcome]
+      end)
+      |> Enum.filter(fn outcome ->
+        meta = outcome[:metadata]
 
-          is_map(meta) and is_map(meta[:entry]) and meta.entry.spec_index == index and
-            Map.get(meta, :occurrence?, false) and outcome.status != :blocked
-        end)
+        is_map(meta) and is_map(meta[:entry]) and Map.get(meta, :occurrence?, false) and
+          outcome.status != :blocked
+      end)
+      |> Enum.group_by(& &1.metadata.entry.spec_index)
 
+    specs
+    |> Enum.with_index()
+    |> Enum.map(fn {_spec, index} ->
+      actual = Map.get(by_spec, index, [])
       records = for %{metadata: %{record: record}} <- actual, do: record
 
       selected = Enum.count(actual, &(&1.status == :executed))
