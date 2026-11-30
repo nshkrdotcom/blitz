@@ -357,6 +357,58 @@ defmodule Blitz.MixWorkspaceExecutionTest do
     end)
   end
 
+  test "ordinary tasks without prerequisite or proof work do not evaluate configuration separately" do
+    with_tmp_workspace(fn root ->
+      for {projects, reader?} <- [{["single"], false}, {["alpha", "beta"], true}] do
+        for project <- projects do
+          create_mix_project!(root, project)
+          dir = Path.join(root, project)
+          path = Path.join(dir, "mix.exs")
+
+          source =
+            String.replace(File.read!(path), "def project do", """
+            def project do
+              if Code.ensure_loaded?(Blitz.MixWorkspace.IsolatedInspector) do
+                File.write!(Path.join(__DIR__, "inspected"), "inspected")
+              end
+            """)
+
+          File.write!(path, source)
+          File.write!(Path.join(dir, "lib/value.ex"), "defmodule DirectWorkspaceValue do\nend\n")
+        end
+
+        workspace =
+          workspace_config(root,
+            projects: projects,
+            tasks: [
+              compile: [
+                args: ["compile"],
+                mix_env: :dev,
+                preflight?: false,
+                read_only?: reader?,
+                resources: [cpu: 1, memory_mib: 256]
+              ]
+            ]
+          )
+
+        assert :ok =
+                 MixWorkspace.run!(workspace, :compile, [],
+                   announce?: false,
+                   emit_output?: false
+                 )
+
+        for project <- projects do
+          dir = Path.join(root, project)
+
+          assert Path.wildcard(Path.join(dir, "_build/dev/**/Elixir.DirectWorkspaceValue.beam")) !=
+                   []
+
+          refute File.exists?(Path.join(dir, "inspected"))
+        end
+      end
+    end)
+  end
+
   test "generic mix task can run multiple workspace stages in one process" do
     with_tmp_workspace(fn root ->
       File.mkdir_p!(Path.join(root, "lib"))

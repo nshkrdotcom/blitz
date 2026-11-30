@@ -351,7 +351,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   defp format_targets([path | rest]), do: [path | format_targets(rest)]
 
   def semantic_workspace(workspace, task, opts) do
-    config = MixWorkspace.task_config!(workspace, task)
+    config = Map.fetch!(workspace.tasks, task)
 
     %{
       root: workspace.root,
@@ -379,13 +379,19 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
   end
 
   def command_identity(command, _state, opts \\ []) do
+    env_hash = Hash.hash("selected-env", Environment.selected(command, opts))
+
+    if opts[:unknown_variant?],
+      do: {nil, env_hash, nil},
+      else: known_command_identity(command, env_hash, opts)
+  end
+
+  defp known_command_identity(command, env_hash, opts) do
     executable =
       ProcessExecution.resolve_executable(
         command.command,
         Environment.execution_command(command, opts)
       )
-
-    env_hash = Hash.hash("selected-env", Environment.selected(command, opts))
 
     executable_hash =
       executable &&
@@ -399,7 +405,7 @@ defmodule Blitz.MixWorkspace.ImpactPolicy do
     canonical = if executable, do: canonical_executable(executable)
 
     identity =
-      if executable_hash && canonical && opts[:unknown_variant?] != true do
+      if executable_hash && canonical do
         Hash.hash("command", %{
           executable: canonical,
           args: command.args,

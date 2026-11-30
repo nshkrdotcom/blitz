@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fence later preparation while an earlier opaque callback is ready or active,
   and discard later prepared observations before opaque evaluation.
 
+- Route ordinary commands directly to readiness when neither prerequisite nor
+  evidence/output observation is needed and their conflict scope is known or
+  irrelevant. Avoid constructing unused evidence records for ordinary results.
+- Read published observation facts without acquiring refresh tickets; withdraw
+  the previous publication before a refresh, including a canceled refresh.
+- Reuse normalized task configuration and avoid executable fingerprint work
+  for command variants that cannot identify evidence.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

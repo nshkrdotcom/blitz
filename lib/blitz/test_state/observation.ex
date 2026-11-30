@@ -25,24 +25,44 @@ defmodule Blitz.TestState.Observation do
         {fun.(opts), :read}
 
       table ->
-        key = {:input_fact, identity}
+        read_published(table, {:input_fact, identity}, identity, opts, fun)
+    end
+  end
 
+  defp read_published(table, key, identity, opts, fun) do
+    case cached(table, key, identity, opts) do
+      {:ok, value} ->
+        {value, :cached}
+
+      :miss ->
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
           cached_or_refresh(table, key, identity, opts, fun)
         end)
     end
   end
 
-  defp cached_or_refresh(table, key, identity, opts, fun) do
-    before = epochs(table, identity)
-
+  # Published facts need no ticket. Refreshes remove the previous publication
+  # before reading, so a concurrent miss joins the same serialized refresh.
+  defp cached(table, key, identity, opts) do
     case {:ets.lookup(table, key), opts[:fresh_observation?]} do
-      {[{^key, ^before, value}], fresh?} when fresh? in [nil, false] -> {value, :cached}
-      _ -> refresh(table, key, identity, before, opts, fun)
+      {[{^key, before, value}], fresh?} when fresh? in [nil, false] ->
+        if epochs(table, identity) == before, do: {:ok, value}, else: :miss
+
+      _other ->
+        :miss
     end
   end
 
-  defp refresh(table, key, identity, before, opts, fun) do
+  defp cached_or_refresh(table, key, identity, opts, fun) do
+    case cached(table, key, identity, opts) do
+      {:ok, value} -> {value, :cached}
+      :miss -> refresh(table, key, identity, opts, fun)
+    end
+  end
+
+  defp refresh(table, key, identity, opts, fun) do
+    :ets.delete(table, key)
+    before = epochs(table, identity)
     value = fun.(opts)
     if epochs(table, identity) == before, do: :ets.insert(table, {key, before, value})
     {value, :read}
@@ -93,8 +113,16 @@ defmodule Blitz.TestState.Observation do
         fun.()
 
       table ->
-        key = {:invocation_fact, identity}
+        immutable_published(table, {:invocation_fact, identity}, fun)
+    end
+  end
 
+  defp immutable_published(table, key, fun) do
+    case :ets.lookup(table, key) do
+      [{^key, value}] ->
+        value
+
+      [] ->
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
           immutable_value(table, key, fun)
         end)

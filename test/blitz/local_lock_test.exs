@@ -129,6 +129,34 @@ defmodule Blitz.LocalLockTest do
     assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
   end
 
+  test "a refresh withdraws the prior publication and a killed refresh cannot restore it", %{
+    table: table
+  } do
+    opts = [observation_cache: table]
+    assert Observation.read(opts, :fact, fn -> :old end) == {:old, :read}
+    parent = self()
+
+    refresh =
+      Task.async(fn ->
+        Observation.read(Keyword.put(opts, :fresh_observation?, true), :fact, fn ->
+          send(parent, :refresh_started)
+
+          receive do
+            :finish -> :unexpected
+          after
+            5_000 -> exit(:refresh_gate_timeout)
+          end
+        end)
+      end)
+
+    assert_receive :refresh_started, 5_000
+    reader = Task.async(fn -> Observation.read(opts, :fact, fn -> :new end) end)
+    await_queue(table, {Observation, {:input_fact, :fact}}, 2)
+    assert Task.shutdown(refresh, :brutal_kill) == nil
+    assert Task.await(reader, 5_000) == {:new, :read}
+    assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
+  end
+
   test "a read overtaken by a mutation cannot repopulate the current generation", %{table: table} do
     opts = [observation_cache: table]
     parent = self()

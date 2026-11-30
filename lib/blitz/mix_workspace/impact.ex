@@ -184,7 +184,7 @@ defmodule Blitz.MixWorkspace.Impact do
   # Only a project's current head can participate in a readiness or scope check.
   # Its suffix remains inert until successful completion and publication.
   defp new_item(index, entry, context) do
-    config = MixWorkspace.task_config!(context.workspace, entry.task)
+    config = Map.fetch!(context.workspace.tasks, entry.task)
     static? = static_command?(entry, config)
 
     scope =
@@ -280,10 +280,33 @@ defmodule Blitz.MixWorkspace.Impact do
     state = if item.opaque?, do: invalidate_scope(state, item), else: state
     context = state.context
 
-    if item.resolved?,
-      do: enqueue_local(state, item, :prepare, fn -> prepare_task(item.entry, item, context) end),
-      else: enqueue_local(state, item, :resolve, fn -> refresh_command(item.entry, context) end)
+    cond do
+      not item.resolved? ->
+        enqueue_local(state, item, :resolve, fn -> refresh_command(item.entry, context) end)
+
+      direct_ordinary?(state, item) ->
+        prepared = prepared_task(item.entry, no_metadata(), context, nil)
+        put_prepared(state, item, prepared)
+
+      true ->
+        enqueue_local(state, item, :prepare, fn -> prepare_task(item.entry, item, context) end)
+    end
   end
+
+  # An ordinary run has one requested specification and publishes no evidence.
+  # Without preflight or output verification, metadata only serves inter-project
+  # conflict checks. One remaining head needs no such checks; explicitly
+  # declared readers already provide their scope. Acquisition and formatter
+  # target discovery retain admitted preparation.
+  defp direct_ordinary?(%{context: %{ordinary?: true}} = state, item) do
+    config = Map.fetch!(state.context.workspace.tasks, item.entry.task)
+    task = ImpactPolicy.standard_task(item.entry.command)
+
+    not config.preflight? and config.required_outputs == [] and task not in [:deps_get, :format] and
+      (map_size(state.items) == 1 or is_nil(task) or declared_reader?(item.entry, config))
+  end
+
+  defp direct_ordinary?(_state, _item), do: false
 
   defp preparation_ready?(state, %{opaque?: true} = item) do
     Enum.all?(state.items, fn {index, other} ->
@@ -556,7 +579,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp settle(state, %{kind: :resolve, index: index}, {:ok, {{:value, entry}, []}}) do
     item = state.items[index]
-    config = MixWorkspace.task_config!(state.context.workspace, entry.task)
+    config = Map.fetch!(state.context.workspace.tasks, entry.task)
     scope = if declared_reader?(entry, config), do: %{item.scope | writes: []}, else: item.scope
 
     put_item(
@@ -567,25 +590,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp settle(state, %{kind: :prepare, index: index}, {:ok, {{:value, prepared}, records}}) do
     state = publish_inspections(state, records)
-    item = state.items[index]
-
-    metadata =
-      case prepared do
-        {:skip, metadata} -> metadata
-        {:run, _command, metadata} -> metadata
-        {:acquire, _command, metadata} -> metadata
-      end
-
-    scope =
-      conflict_scope(
-        metadata.entry,
-        metadata.state,
-        metadata.decision.classification,
-        state.context
-      )
-
-    scope = if metadata.decision.decision == :skip, do: %{scope | writes: []}, else: scope
-    put_item(state, item |> Map.merge(%{phase: :prepared, metadata: metadata, scope: scope}))
+    put_prepared(state, state.items[index], prepared)
   end
 
   defp settle(state, %{kind: :verify, index: index}, {:ok, {{:value, value}, records}}) do
@@ -631,6 +636,26 @@ defmodule Blitz.MixWorkspace.Impact do
     finish_occurrence(state, item, :failed, nil, result)
   end
 
+  defp put_prepared(state, item, prepared) do
+    metadata =
+      case prepared do
+        {:skip, metadata} -> metadata
+        {:run, _command, metadata} -> metadata
+        {:acquire, _command, metadata} -> metadata
+      end
+
+    scope =
+      conflict_scope(
+        metadata.entry,
+        metadata.state,
+        metadata.decision.classification,
+        state.context
+      )
+
+    scope = if metadata.decision.decision == :skip, do: %{scope | writes: []}, else: scope
+    put_item(state, item |> Map.merge(%{phase: :prepared, metadata: metadata, scope: scope}))
+  end
+
   defp job_failure_reason({:error, {:raised, :error, %Mix.Error{} = error, _stack}}),
     do: Exception.message(error)
 
@@ -658,18 +683,9 @@ defmodule Blitz.MixWorkspace.Impact do
     state
   end
 
-  defp publish_result(state, item, {result, post_state, reusable?, key, reason}) do
+  defp publish_result(state, item, {result, _, _, _, _} = outcome) do
     metadata = item.metadata
-
-    record =
-      result_record(state.context.store, result, metadata, post_state, reusable?, key, reason)
-
-    if not state.context.ordinary? and is_binary(record.command_hash) and
-         metadata.decision.classification.kind != :opaque_writer do
-      profile_span(state.context, :result_publication, profile_item(item), fn ->
-        Store.record!(state.context.store, record)
-      end)
-    end
+    record = publish_result_record(state.context, item, outcome)
 
     status = if Result.failed?(result), do: :failed, else: :executed
 
@@ -687,6 +703,21 @@ defmodule Blitz.MixWorkspace.Impact do
     else
       finish_occurrence(state, item, status, record, result)
     end
+  end
+
+  defp publish_result_record(%{ordinary?: true}, _item, _outcome), do: nil
+
+  defp publish_result_record(context, item, {result, post_state, reusable?, key, reason}) do
+    metadata = item.metadata
+    record = result_record(context.store, result, metadata, post_state, reusable?, key, reason)
+
+    if is_binary(record.command_hash) and metadata.decision.classification.kind != :opaque_writer do
+      profile_span(context, :result_publication, profile_item(item), fn ->
+        Store.record!(context.store, record)
+      end)
+    end
+
+    record
   end
 
   defp summary_outcome(item, status, record),
@@ -847,7 +878,7 @@ defmodule Blitz.MixWorkspace.Impact do
     specs
     |> Enum.with_index()
     |> Enum.map(fn {{task, _args, opts, _selected} = spec, spec_index} ->
-      config = MixWorkspace.task_config!(context.workspace, task)
+      config = Map.fetch!(context.workspace.tasks, task)
       entries = spec_entries(spec, spec_index, context, :advisory)
       prime_initial_snapshots(entries, context)
       entries = Enum.map(entries, &initial_entry(&1, context))
@@ -1020,7 +1051,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp opaque_task?(_config, opaque_mapper?), do: opaque_mapper?
 
   defp prepare_task(entry, item, context) do
-    config = MixWorkspace.task_config!(context.workspace, entry.task)
+    config = Map.fetch!(context.workspace.tasks, entry.task)
     proof? = proof_required?(entry, config, context)
 
     metadata? =
@@ -1030,7 +1061,7 @@ defmodule Blitz.MixWorkspace.Impact do
       if metadata? do
         ready_snapshot(entry, Map.put(context, :metadata_only?, not proof?))
       else
-        %{status: :unknown, reason: :no_metadata_required, dependency_roots: []}
+        no_metadata()
       end
 
     # This is one ready-boundary read of the same command and snapshot. The
@@ -1044,14 +1075,20 @@ defmodule Blitz.MixWorkspace.Impact do
 
       prepare_acquisition(entry, state, context, item)
     else
-      decision = decide(entry, state, context, true, materialization)
-      metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
-      explain(decision, entry.opts)
-
-      if decision.decision == :skip,
-        do: {:skip, metadata},
-        else: {:run, entry.command, metadata}
+      prepared_task(entry, state, context, materialization)
     end
+  end
+
+  defp no_metadata, do: %{status: :unknown, reason: :no_metadata_required, dependency_roots: []}
+
+  defp prepared_task(entry, state, context, materialization) do
+    decision = decide(entry, state, context, true, materialization)
+    metadata = %{entry: entry, state: state, decision: decision, occurrence?: true}
+    explain(decision, entry.opts)
+
+    if decision.decision == :skip,
+      do: {:skip, metadata},
+      else: {:run, entry.command, metadata}
   end
 
   defp proof_required?(entry, config, context) do
@@ -1126,7 +1163,7 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp needs_verification?(result, metadata, context) do
-    config = MixWorkspace.task_config!(context.workspace, metadata.entry.task)
+    config = Map.fetch!(context.workspace.tasks, metadata.entry.task)
 
     not Result.failed?(result) and
       (metadata[:required_preflight?] == true or
@@ -1136,7 +1173,7 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp verify_result(result, metadata, context) do
-    config = MixWorkspace.task_config!(context.workspace, metadata.entry.task)
+    config = Map.fetch!(context.workspace.tasks, metadata.entry.task)
 
     context =
       context
@@ -1306,7 +1343,7 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp decide(entry, state, context, coverage? \\ true, materialization \\ nil) do
-    config = MixWorkspace.task_config!(context.workspace, entry.task)
+    config = Map.fetch!(context.workspace.tasks, entry.task)
 
     opts =
       Keyword.put(
@@ -1347,7 +1384,7 @@ defmodule Blitz.MixWorkspace.Impact do
     semantic = ImpactPolicy.semantic_workspace(context.workspace, entry.task, entry.opts)
     workspace_hash = Hash.hash("workspace", semantic)
 
-    config = MixWorkspace.task_config!(context.workspace, entry.task)
+    config = Map.fetch!(context.workspace.tasks, entry.task)
 
     {command_hash, env_hash, executable_hash} =
       ImpactPolicy.command_identity(entry.command, state,
@@ -1649,14 +1686,14 @@ defmodule Blitz.MixWorkspace.Impact do
           inherited_env: context.inherited_env,
           env_keys:
             context.workspace.env_keys ++
-              MixWorkspace.task_config!(context.workspace, first.task).env_keys,
+              Map.fetch!(context.workspace.tasks, first.task).env_keys,
           counters: context.counters,
           planning_capacity: context.planning_capacity,
           workspace_invalidators: invalidator_paths(context.workspace, first.opts)
         ]
 
         opts = Keyword.merge(opts, advisory_inspection_opts(context))
-        states = ProjectState.snapshot_all(context.workspace, opts)
+        states = DependencyState.snapshot_all(context.workspace, commands, opts)
 
         Enum.each(missing, fn entry ->
           state = add_aggregate_docs(Map.fetch!(states, entry.project), entry, context, opts)
@@ -1685,7 +1722,7 @@ defmodule Blitz.MixWorkspace.Impact do
     fields = %{project: entry.project, task: entry.task, fresh?: opts[:fresh_observation?]}
 
     profile_span(context, :snapshot, fields, fn ->
-      state = ProjectState.snapshot(context.workspace, entry.command, opts)
+      state = DependencyState.snapshot(context.workspace, entry.command, opts)
       if opts[:metadata_only?], do: state, else: add_aggregate_docs(state, entry, context, opts)
     end)
   end
@@ -1704,7 +1741,7 @@ defmodule Blitz.MixWorkspace.Impact do
       metadata_only?: Map.get(context, :metadata_only?, false),
       env_keys:
         context.workspace.env_keys ++
-          MixWorkspace.task_config!(context.workspace, entry.task).env_keys,
+          Map.fetch!(context.workspace.tasks, entry.task).env_keys,
       explicit_env_keys: Enum.map(entry.original.env, &elem(&1, 0)),
       counters: context.counters,
       inspection_command: inspection_command(entry)
@@ -1751,7 +1788,7 @@ defmodule Blitz.MixWorkspace.Impact do
         |> Keyword.put(:inspection_command, commands)
         |> Keyword.put(:serial_planning?, context.ordinary? or not is_nil(context.store.owner))
 
-      states = ProjectState.snapshot_all(context.workspace, aggregate_opts)
+      states = DependencyState.snapshot_all(context.workspace, commands, aggregate_opts)
       hashes = states |> Enum.map(fn {id, value} -> {id, value[:docs_hash]} end) |> Enum.sort()
       known? = Enum.all?(states, fn {_id, value} -> value.status == :ok end)
       aggregate_hash = Hash.hash("aggregate-docs", hashes)

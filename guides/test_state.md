@@ -203,11 +203,13 @@ one mutation generation. Detected mutation, writer admission, fresh project
 evaluation and retry advance the generation conservatively. A post-command
 read-start boundary excludes facts that began before that command completed;
 nested observations inherit the minimum. Independent read-only work can reuse
-facts within a generation. External inputs, toolchain files and inherited env
-must remain stable during the invocation except for scheduled and detectable
-mutations. Exact evidence is published only after applicable current inputs
-are verified. A generation is deliberately invocation-wide, so a mutation may
-invalidate unrelated facts as well. No stat-only or clean-Git skip shortcut.
+published facts within a generation without entering the refresh lock. A refresh
+withdraws the old publication before reading; canceled refreshes cannot restore
+it. External inputs, toolchain files and inherited env must remain stable during
+the invocation except for scheduled and detectable mutations. Exact evidence is
+published only after applicable current inputs are verified. Scoped mutations
+invalidate overlapping facts; opaque mutations invalidate the invocation's facts.
+No stat-only or clean-Git skip shortcut.
 
 A requested task checks materialization at readiness using the same state as
 its validation decision. A known missing prerequisite yields real acquisition
@@ -222,7 +224,11 @@ Non-dry Impact runs acquire an atomic `.owner` directory before evidence work
 and hold it through settlement. The invocation owner alone publishes records or
 metadata candidates. Advisory reads do not acquire ownership; current coverage
 while another owner is active is provisional. Ordinary workspace and raw runs
-have no evidence ownership requirement.
+have no evidence ownership requirement. An ordinary task with preflight disabled
+and no required outputs needs no separate configuration observation when only
+one project remains or its read-only contract supplies the conflict scope.
+Standard acquisition retains its materialization verification, and formatter
+target discovery retains admitted preparation.
 
 A crash can leave a stale owner marker. Never steal ownership automatically.
 Inspect `.owner/owner.json`, verify that no invocation or child still uses that
