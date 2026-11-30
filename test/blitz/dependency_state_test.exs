@@ -1221,6 +1221,53 @@ defmodule Blitz.DependencyState4Test do
     refute File.exists?(directory)
   end
 
+  test "private probe registry supports normal cleanup and owner cancellation" do
+    parent = self()
+
+    for disposition <- [:finish, :cancel] do
+      registry = :ets.new(:private_probe_registry, [:set, :public])
+
+      {owner, owner_ref} =
+        spawn_monitor(fn ->
+          Process.put(
+            {Blitz.ProcessExecution, :cleanup_context},
+            %{coordinator: nil, registry: registry}
+          )
+
+          Probe.with_temp(fn directory ->
+            send(parent, {:private_probe_directory, self(), directory})
+
+            receive do
+              :finish -> :ok
+            end
+          end)
+        end)
+
+      try do
+        assert_receive {:private_probe_directory, ^owner, directory}, 30_000
+        assert File.dir?(directory)
+
+        assert [{guardian, registered, {:guard, ^owner}}] =
+                 :ets.tab2list(registry)
+
+        assert guardian == registered
+        guard_ref = Process.monitor(guardian)
+
+        case disposition do
+          :finish -> send(owner, :finish)
+          :cancel -> Process.exit(owner, :kill)
+        end
+
+        assert_receive {:DOWN, ^owner_ref, :process, ^owner, _reason}, 30_000
+        assert_receive {:DOWN, ^guard_ref, :process, ^guardian, :normal}, 30_000
+        refute File.exists?(directory)
+      after
+        if Process.alive?(owner), do: Process.exit(owner, :kill)
+        :ets.delete(registry)
+      end
+    end
+  end
+
   test "canceling an observation owner also removes its guarded directory" do
     parent = self()
 

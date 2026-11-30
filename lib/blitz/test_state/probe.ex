@@ -108,6 +108,13 @@ defmodule Blitz.TestState.Probe do
 
   defp register_cleanup(nil, owner, _monitor), do: Process.alive?(owner)
 
+  defp register_cleanup(%{coordinator: nil, registry: registry}, owner, _monitor) do
+    :ets.insert(registry, {self(), self(), {:guard, owner}})
+    Process.alive?(owner)
+  rescue
+    ArgumentError -> false
+  end
+
   defp register_cleanup(context, owner, monitor) do
     if :ets.info(context.registry) != :undefined,
       do: :ets.insert(context.registry, {self(), self(), {:guard, owner}})
