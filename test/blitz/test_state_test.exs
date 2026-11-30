@@ -728,6 +728,57 @@ defmodule Blitz.TestState4Test do
     end)
   end
 
+  test "inline inspection respects explicit memory ceilings and preserves evidence" do
+    for memory <- [416, 512] do
+      workspace(fn _root, config ->
+        config =
+          put_task(config, :test,
+            args: ["test"],
+            mix_env: "test",
+            preflight?: false,
+            read_only?: true,
+            resources: %{cpu: 1, memory_mib: 384}
+          )
+
+        parent = self()
+
+        sink = fn
+          :admitted, fields ->
+            send(parent, {:inline_admitted, memory, fields})
+
+          _event, _fields ->
+            :ok
+        end
+
+        opts = [
+          runner_opts: @quiet ++ [budget: [cpu: 1, memory_mib: memory]]
+        ]
+
+        internal = [
+          event_sink: sink,
+          provider: RunnerFixture.provider(1000, 4096)
+        ]
+
+        assert [%{selected: 1, executed_results: [%{reusable: true}]}] =
+                 Impact.run_many_internal!(config, [:test], opts, internal)
+
+        if memory == 416 do
+          assert_received {:inline_admitted, ^memory,
+                           %{kind: :local, id: "mix-inspection", memory_mib: 384}}
+
+          refute_received {:inline_admitted, ^memory, %{memory_mib: 448}}
+        else
+          assert_received {:inline_admitted, ^memory, %{kind: :local, memory_mib: 448}}
+
+          refute_received {:inline_admitted, ^memory, %{id: "mix-inspection"}}
+        end
+
+        assert [%{selected: 0, skipped: 1}] =
+                 Impact.run_many_internal!(config, [:test], opts, internal)
+      end)
+    end
+  end
+
   test "live warm and source-only runs reuse configuration but not stale validation" do
     workspace(fn root, config ->
       File.write!(Path.join(root, "test/sample_test.exs"), """

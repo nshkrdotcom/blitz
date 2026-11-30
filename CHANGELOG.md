@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add a development-only cold benchmark for run-owned inspector reuse.
   Normal Impact runs still use a separate child per evaluation.
 
+- Perform eligible inspections within preparation and verification workers,
+  with separate admission under constrained memory or aggregate inspection.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added

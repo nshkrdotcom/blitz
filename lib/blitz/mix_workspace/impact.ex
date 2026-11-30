@@ -147,8 +147,8 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   # The invocation owner is the only semantic state machine and publisher.
-  # A local job may ask for a fresh inspection by returning a descriptor;
-  # it has released its reservation before that child is submitted.
+  # Preparation may inspect inline under a combined reservation.
+  # Otherwise it releases its reservation before separate inspection admission.
   defp coordinate(entries, scheduler, context, opts) do
     {items, _previous} =
       entries
@@ -352,18 +352,45 @@ defmodule Blitz.MixWorkspace.Impact do
     do:
       Enum.any?(a, fn {_, x} -> Enum.any?(b, fn {_, y} -> within?(x, y) or within?(y, x) end) end)
 
+  defp aggregate_inspection?(%{entry: %{task: :docs} = entry}) do
+    policy = ImpactPolicy.policy!(Keyword.get(entry.opts, :impact_policy, []))
+    entry.project in policy[:aggregate_docs_projects]
+  end
+
+  defp aggregate_inspection?(_item), do: false
+
   defp put_item(state, item), do: %{state | items: Map.put(state.items, item.index, item)}
 
-  defp enqueue_local(state, item, phase, work, resumed \\ %{}) do
+  defp enqueue_local(state, item, phase, work, resumed \\ %{}, force_dispatch? \\ false) do
+    inline? =
+      phase in [:prepare, :verify] and
+        not force_dispatch? and
+        not state.reuse_inspector? and
+        map_size(resumed) == 0 and
+        not aggregate_inspection?(item)
+
     ref = make_ref()
-    job = %{kind: phase, index: item.index, work: work, resumed: resumed}
+
+    job = %{
+      kind: phase,
+      index: item.index,
+      work: work,
+      resumed: resumed,
+      inline?: inline?
+    }
+
     profile_job(state.context, item, phase, ref)
 
     :ok =
       Scheduler.submit(state.scheduler, ref, %{
         id: item.entry.project,
-        resources: %{cpu: 1, memory_mib: 64, priority: if(phase == :verify, do: 1, else: 0)},
+        resources: %{
+          cpu: 1,
+          memory_mib: if(inline?, do: 448, else: 64),
+          priority: if(phase == :verify, do: 1, else: 0)
+        },
         work: fn ->
+          Process.put(:blitz_inline_inspection?, inline?)
           Process.put(:blitz_pending_inspections, [])
           Process.put(:blitz_resumed_inspections, resumed)
 
@@ -573,6 +600,22 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp settle(_state, _job, {:error, {:raised, :error, %ArgumentError{} = error, stack}}),
     do: reraise(error, stack)
+
+  defp settle(state, %{inline?: true} = job, {:error, {reason, _message}})
+       when reason in [
+              :explicit_memory_ceiling,
+              :estimated_memory_infeasible,
+              :memory_headroom_timeout,
+              :memory_telemetry_timeout
+            ] do
+    item = state.items[job.index]
+
+    if state.failed? and state.fail_fast? do
+      put_item(state, %{item | phase: :blocked})
+    else
+      enqueue_local(state, item, job.kind, job.work, job.resumed, true)
+    end
+  end
 
   defp settle(state, %{index: index}, :canceled),
     do: put_item(state, %{state.items[index] | phase: :blocked})
@@ -1722,7 +1765,7 @@ defmodule Blitz.MixWorkspace.Impact do
       workspace_invalidators: invalidator_paths(context.workspace, entry.opts),
       memo: context.memo,
       observation_cache: context.memo,
-      dispatch_inspection?: true,
+      dispatch_inspection?: not Process.get(:blitz_inline_inspection?, false),
       inherited_env: context.inherited_env,
       fresh_observation?: Map.get(context, :fresh_observation?, false),
       metadata_only?: Map.get(context, :metadata_only?, false),
