@@ -19,15 +19,17 @@ defmodule Blitz.Runner do
         scheduler = Scheduler.start(self(), options, internal)
 
         try do
-          feed(scheduler, items, %{}, %{}, %{}, false, options[:fail_fast?])
+          execute(scheduler, items, options[:fail_fast?])
         after
           Scheduler.close(scheduler)
         end
       end
 
+    by_stage = Enum.group_by(items, & &1.stage)
+
     grouped =
       Enum.map(Enum.with_index(stages), fn {_stage, stage_index} ->
-        for item <- items, item.stage == stage_index, result = results[item.index], do: result
+        for item <- Map.get(by_stage, stage_index, []), result = results[item.index], do: result
       end)
 
     flat = List.flatten(grouped)
@@ -37,67 +39,70 @@ defmodule Blitz.Runner do
       else: {:ok, grouped}
   end
 
-  defp feed(scheduler, pending, running, results, blocked, failed?, fail_fast?) do
-    pending =
-      Enum.reject(pending, &(Map.has_key?(blocked, &1.command.id) or (failed? and fail_fast?)))
+  # Each ID is a chain. Only its first command, then the immediate successful
+  # successor, enters the shared admission queue. No scan of blocked suffixes.
+  defp execute(scheduler, items, fail_fast?) do
+    {ready, waiting} = Enum.split_with(items, &is_nil(&1.predecessor))
 
-    {ready, pending} =
-      Enum.split_with(pending, &(is_nil(&1.predecessor) or Map.has_key?(results, &1.predecessor)))
+    state = %{
+      scheduler: scheduler,
+      successors: Map.new(waiting, &{&1.predecessor, &1}),
+      outstanding: 0,
+      results: %{},
+      fail_fast?: fail_fast?,
+      stopped?: false
+    }
 
-    if ready != [],
-      do:
-        :ok =
-          Scheduler.submit_many(
-            scheduler,
-            Enum.map(ready, &{&1.index, %{command: &1.command, stage: &1.stage}})
-          )
+    state |> submit_ready(ready) |> collect()
+  end
 
-    running = Map.merge(running, Map.new(ready, &{&1.index, &1}))
+  defp submit_ready(state, []), do: state
 
-    if map_size(running) == 0 do
-      results
-    else
-      receive do
-        {:started, pid, _ref} when pid == scheduler.pid ->
-          feed(scheduler, pending, running, results, blocked, failed?, fail_fast?)
+  defp submit_ready(state, items) do
+    specs = Enum.map(items, &{&1.index, %{command: &1.command, stage: &1.stage}})
+    :ok = Scheduler.submit_many(state.scheduler, specs)
+    %{state | outstanding: state.outstanding + length(items)}
+  end
 
-        {:completed, pid, ref, outcome} when pid == scheduler.pid ->
-          {item, running} = Map.pop!(running, ref)
+  defp collect(%{outstanding: 0} = state), do: state.results
 
-          {results, blocked, failed?} =
-            settle(outcome, item, running, {results, blocked, failed?}, scheduler, fail_fast?)
+  defp collect(state) do
+    receive do
+      {:completed, pid, ref, outcome} when pid == state.scheduler.pid ->
+        state = %{state | outstanding: state.outstanding - 1}
+        state = settle(state, ref, outcome)
+        # Queue newly ready work before releasing admission. A ready high
+        # priority successor must compete with work already in the queue.
+        Scheduler.acknowledge(state.scheduler, ref)
+        collect(state)
 
-          Scheduler.acknowledge(scheduler, ref)
-          feed(scheduler, pending, running, results, blocked, failed?, fail_fast?)
-
-        {:DOWN, monitor, :process, pid, reason} = message
-        when monitor == scheduler.monitor and pid == scheduler.pid ->
-          send(self(), message)
-          exit({:scheduler_crash, reason})
-      end
+      {:DOWN, monitor, :process, pid, reason} = message
+      when monitor == state.scheduler.monitor and pid == state.scheduler.pid ->
+        send(self(), message)
+        exit({:scheduler_crash, reason})
     end
   end
 
-  defp settle(
-         {:ok, %Result{} = result},
-         item,
-         running,
-         {results, blocked, failed?},
-         scheduler,
-         fail_fast?
-       ) do
-    results = Map.put(results, item.index, result)
+  defp settle(state, ref, {:ok, %Result{} = result}) do
+    {next, successors} = Map.pop(state.successors, ref)
+    state = %{state | results: Map.put(state.results, ref, result), successors: successors}
 
-    if Result.failed?(result) do
-      if fail_fast?, do: Enum.each(Map.keys(running), &Scheduler.cancel_queued(scheduler, &1))
-      {results, Map.put(blocked, item.command.id, true), true}
-    else
-      {results, blocked, failed?}
+    cond do
+      state.stopped? -> state
+      Result.failed?(result) -> stop_if_requested(state)
+      is_nil(next) -> state
+      true -> submit_ready(state, [next])
     end
   end
 
-  defp settle(:canceled, item, _running, {results, blocked, failed?}, _scheduler, _fail_fast?),
-    do: {results, Map.put(blocked, item.command.id, true), failed?}
+  defp settle(state, _ref, :canceled), do: state
+
+  defp stop_if_requested(%{fail_fast?: true} = state) do
+    :ok = Scheduler.fail_fast(state.scheduler)
+    %{state | stopped?: true, successors: %{}}
+  end
+
+  defp stop_if_requested(state), do: state
 
   @doc false
   defdelegate validate_options!(opts), to: Scheduler
@@ -117,16 +122,15 @@ defmodule Blitz.Runner do
           commands = Enum.map(commands, &Command.new/1)
           ids = Enum.map(commands, & &1.id)
           if ids != Enum.uniq(ids), do: raise(ArgumentError, "duplicate id in stage #{number}")
-          Enum.map(commands, &{number, Map.get(stage, :task), &1})
+          Enum.map(commands, &{number, &1})
 
         _ ->
           raise(ArgumentError, "expected stage with a commands list")
       end)
       |> Enum.with_index()
-      |> Enum.map_reduce(%{}, fn {{stage, task, command}, index}, previous ->
+      |> Enum.map_reduce(%{}, fn {{stage, command}, index}, previous ->
         {%{
            stage: stage,
-           task: task,
            index: index,
            command: command,
            predecessor: previous[command.id]

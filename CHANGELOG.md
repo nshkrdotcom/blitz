@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Perform eligible inspections within preparation and verification workers,
   with separate admission under constrained memory or aggregate inspection.
+- Release raw same-ID successors directly and batch workspace readiness
+  submissions before releasing admission. Drain the shared queue in a single
+  pass and settle fail-fast cancellation without per-job requests.
 
 ## [0.6.0] - 2026-11-28
 

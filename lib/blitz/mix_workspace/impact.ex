@@ -172,6 +172,7 @@ defmodule Blitz.MixWorkspace.Impact do
       items: Map.new(items),
       item_order: Enum.map(items, &elem(&1, 0)),
       jobs: %{},
+      submissions: [],
       inspections: %{},
       outcomes: %{},
       results: [],
@@ -189,33 +190,47 @@ defmodule Blitz.MixWorkspace.Impact do
     state.outcomes
   end
 
-  defp ready_loop(state) do
+  defp ready_loop(state, completed \\ nil) do
     previous_items = state.items
     state = advance_ready(state)
 
-    if map_size(state.jobs) == 0 do
+    if state.items != previous_items do
+      ready_loop(state, completed)
+    else
+      state = submit_ready(state)
+      if completed, do: Scheduler.acknowledge(state.scheduler, completed)
+
       cond do
+        map_size(state.jobs) > 0 -> await_ready(state)
         Enum.all?(state.items, fn {_, item} -> item.phase in [:done, :blocked] end) -> state
-        state.items != previous_items -> ready_loop(state)
         true -> raise("workspace readiness stalled")
       end
-    else
-      await_ready(state, state.items != previous_items)
     end
   end
 
-  defp await_ready(state, changed?) do
-    receive do
-      {:started, pid, _ref} when pid == state.scheduler.pid ->
-        # Admission does not change semantic state. Preserve a follow-up sweep
-        # when the previous sweep changed items (including earlier indexes).
-        if changed?, do: ready_loop(state), else: await_ready(state, false)
+  # Admission is not a semantic transition. Publish and settle results, reach
+  # readiness quiescence, then submit the whole frontier before acknowledging.
+  defp submit_ready(%{submissions: []} = state), do: state
 
+  defp submit_ready(state) do
+    :ok = Scheduler.submit_many(state.scheduler, Enum.reverse(state.submissions))
+    %{state | submissions: []}
+  end
+
+  defp queue_job(state, ref, spec, job) do
+    %{
+      state
+      | jobs: Map.put(state.jobs, ref, job),
+        submissions: [{ref, spec} | state.submissions]
+    }
+  end
+
+  defp await_ready(state) do
+    receive do
       {:completed, pid, ref, outcome} when pid == state.scheduler.pid ->
         {job, jobs} = Map.pop!(state.jobs, ref)
         state = settle(%{state | jobs: jobs}, job, outcome)
-        Scheduler.acknowledge(state.scheduler, ref)
-        ready_loop(state)
+        ready_loop(state, ref)
 
       {:DOWN, monitor, :process, pid, reason} = message
       when monitor == state.scheduler.monitor and pid == state.scheduler.pid ->
@@ -369,33 +384,32 @@ defmodule Blitz.MixWorkspace.Impact do
 
     profile_job(state.context, item, phase, ref)
 
-    :ok =
-      Scheduler.submit(state.scheduler, ref, %{
-        id: item.entry.project,
-        resources: %{
-          cpu: 1,
-          memory_mib: if(inline?, do: 448, else: 64),
-          priority: if(phase == :verify, do: 1, else: 0)
-        },
-        work: fn ->
-          Process.put(:blitz_inline_inspection?, inline?)
-          Process.put(:blitz_pending_inspections, [])
-          Process.put(:blitz_resumed_inspections, resumed)
+    spec = %{
+      id: item.entry.project,
+      resources: %{
+        cpu: 1,
+        memory_mib: if(inline?, do: 448, else: 64),
+        priority: if(phase == :verify, do: 1, else: 0)
+      },
+      work: fn ->
+        Process.put(:blitz_inline_inspection?, inline?)
+        Process.put(:blitz_pending_inspections, [])
+        Process.put(:blitz_resumed_inspections, resumed)
 
-          value =
-            try do
-              {:value, work.()}
-            catch
-              :throw, {:inspection_required, request} -> {:inspection, request}
-            end
+        value =
+          try do
+            {:value, work.()}
+          catch
+            :throw, {:inspection_required, request} -> {:inspection, request}
+          end
 
-          {value, Process.get(:blitz_pending_inspections, [])}
-        end
-      })
+        {value, Process.get(:blitz_pending_inspections, [])}
+      end
+    }
 
     phase = if phase in [:prepare, :resolve], do: :preparing, else: :verify
     state = put_item(state, %{item | phase: phase} |> Map.delete(:resume_phase))
-    %{state | jobs: Map.put(state.jobs, ref, job)}
+    queue_job(state, ref, spec, job)
   end
 
   defp launch_prepared(state, %{metadata: %{decision: %{decision: :skip}}} = item) do
@@ -421,14 +435,9 @@ defmodule Blitz.MixWorkspace.Impact do
 
     profile_job(state.context, item, :command, ref)
 
-    :ok =
-      Scheduler.submit(state.scheduler, ref, %{
-        command: command,
-        stage: metadata.entry.spec_index
-      })
-
+    spec = %{command: command, stage: metadata.entry.spec_index}
     state = put_item(state, %{item | phase: :command})
-    %{state | jobs: Map.put(state.jobs, ref, %{kind: :command, index: item.index})}
+    queue_job(state, ref, spec, %{kind: :command, index: item.index})
   end
 
   defp invalidate_scope(state, %{scope: %{writes: []}}), do: state
@@ -532,18 +541,14 @@ defmodule Blitz.MixWorkspace.Impact do
           ref = make_ref()
           profile_job(state.context, item, :inspection, ref, job.kind)
 
-          :ok =
-            Scheduler.submit(state.scheduler, ref, %{
-              id: "mix-inspection",
-              resources: %{cpu: 1, memory_mib: 384},
-              work: fn -> MixInspector.execute_request(request) end
-            })
-
-          %{
-            state
-            | inspections: Map.put(state.inspections, request.identity, [job]),
-              jobs: Map.put(state.jobs, ref, %{kind: :inspection, request: request})
+          spec = %{
+            id: "mix-inspection",
+            resources: %{cpu: 1, memory_mib: 384},
+            work: fn -> MixInspector.execute_request(request) end
           }
+
+          state = %{state | inspections: Map.put(state.inspections, request.identity, [job])}
+          queue_job(state, ref, spec, %{kind: :inspection, request: request})
       end
     end
   end
@@ -700,20 +705,12 @@ defmodule Blitz.MixWorkspace.Impact do
     }
 
     if result && Result.failed?(result) do
-      if state.fail_fast? and not state.failed?, do: cancel_after_failure(state)
+      if state.fail_fast? and not state.failed?, do: :ok = Scheduler.fail_fast(state.scheduler)
 
       %{state | failed?: true}
     else
       state
     end
-  end
-
-  defp cancel_after_failure(state) do
-    Enum.each(state.jobs, fn {ref, job} ->
-      if job.kind == :command,
-        do: Scheduler.cancel_queued(state.scheduler, ref),
-        else: Scheduler.cancel(state.scheduler, ref)
-    end)
   end
 
   defp with_context(workspace, store, opts, internal_opts, fun, mode \\ :impact) do

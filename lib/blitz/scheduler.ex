@@ -49,8 +49,8 @@ defmodule Blitz.Scheduler do
     request(scheduler, {:submit, jobs})
   end
 
-  def cancel(scheduler, ref), do: request(scheduler, {:cancel_job, ref, :any})
-  def cancel_queued(scheduler, ref), do: request(scheduler, {:cancel_job, ref, :queued})
+  def cancel(scheduler, ref), do: request(scheduler, {:cancel_job, ref})
+  def fail_fast(scheduler), do: request(scheduler, :fail_fast)
 
   def acknowledge(scheduler, ref) when scheduler.owner == self(),
     do: send(scheduler.pid, {:acknowledge, self(), ref})
@@ -72,7 +72,6 @@ defmodule Blitz.Scheduler do
   defp flush(pid) do
     receive do
       {:completed, ^pid, _ref, _outcome} -> flush(pid)
-      {:started, ^pid, _ref} -> flush(pid)
     after
       0 -> :ok
     end
@@ -458,28 +457,38 @@ defmodule Blitz.Scheduler do
 
   defp rediscover_scope(state, sample), do: {state, sample}
 
-  defp admit_jobs(state) do
-    Enum.reduce_while(state.pending, state, fn item, acc ->
-      if MapSet.size(acc.awaiting) > 0 do
-        {:halt, acc}
-      else
-        {:cont, consider_job(acc, item)}
-      end
-    end)
-  end
+  # Walk the priority-ordered queue once. Keep non-admitted entries in
+  # order, without filtering the entire queue for each successful launch.
+  defp admit_jobs(state), do: admit_jobs(state, state.pending, [], length(state.pending))
 
-  defp consider_job(state, item) do
+  defp admit_jobs(state, [], kept, _count), do: %{state | pending: Enum.reverse(kept)}
+
+  defp admit_jobs(state, [item | rest], kept, count) do
     demand = item.resources.memory_mib
     cpu = Admission.effective_cpu(item.resources.cpu, state.budget.cpu_millicpus)
     cpu_ok? = cpu <= Admission.free_cpu(state.budget.cpu_millicpus, state.weight)
-    memory_ok? = fits_memory?(state, demand)
 
     case Admission.feasibility(demand, state.budget, state.memory) do
-      {:error, reason, message} -> admission_failure(state, item, reason, message)
-      :ok when cpu_ok? and memory_ok? -> launch_job(state, item, cpu, :nominal)
-      :ok when cpu_ok? -> %{block(state, item, memory_reason(state)) | memory_blocked?: true}
-      :ok -> block(state, item, :cpu)
+      {:error, reason, message} ->
+        state = admission_failure(state, item, reason, message)
+        %{state | pending: Enum.reverse(kept, rest)}
+
+      :ok ->
+        admit_feasible(state, item, rest, kept, count, cpu, cpu_ok?)
     end
+  end
+
+  defp admit_feasible(state, item, rest, kept, count, cpu, true) do
+    if fits_memory?(state, item.resources.memory_mib) do
+      state |> launch_job(item, cpu, :nominal) |> admit_jobs(rest, kept, count - 1)
+    else
+      state = block(state, item, memory_reason(state), count)
+      admit_jobs(%{state | memory_blocked?: true}, rest, [item | kept], count)
+    end
+  end
+
+  defp admit_feasible(state, item, rest, kept, count, _cpu, false) do
+    state |> block(item, :cpu, count) |> admit_jobs(rest, [item | kept], count)
   end
 
   defp fits_memory?(state, demand),
@@ -495,7 +504,7 @@ defmodule Blitz.Scheduler do
   defp total_reserved(state), do: state.reserved
 
   defp active_reservations(state),
-    do: Enum.count(state.running, fn {_ref, job} -> job.kind != :resource_sample end)
+    do: map_size(state.running) - if(state.memory_sample_ref, do: 1, else: 0)
 
   defp launch_job(state, item, cpu, mode) do
     options =
@@ -523,9 +532,8 @@ defmodule Blitz.Scheduler do
       queue_wait_ms: queue_wait
     }
 
-    state = state |> remove_pending(item) |> reserve(task.ref, job)
+    state = reserve(state, task.ref, job)
     state = update_stats(state, %{admitted: 1, elastic: if(mode == :elastic, do: 1, else: 0)})
-    send(state.owner, {:started, self(), item.index})
 
     event(state, :admitted, %{
       item: item.index,
@@ -593,7 +601,7 @@ defmodule Blitz.Scheduler do
          state.memory.adverse?,
          command_count(state)
        ) do
-      launch_job(state, item, cpu, :elastic)
+      state |> remove_pending(item) |> launch_job(item, cpu, :elastic)
     else
       state
     end
@@ -665,7 +673,7 @@ defmodule Blitz.Scheduler do
       if state.memory.degraded?, do: :memory_telemetry_timeout, else: :memory_headroom_timeout
 
     admission_failure(
-      state,
+      remove_pending(state, item),
       item,
       reason,
       "#{reason}: shared memory wait allowance (#{state.options.memory_wait_timeout}ms) exhausted"
@@ -682,7 +690,7 @@ defmodule Blitz.Scheduler do
         {:error, {reason, message}}
       end
 
-    state |> remove_pending(item) |> deliver(item, outcome)
+    deliver(state, item, outcome)
   end
 
   defp remove_pending(state, item),
@@ -976,9 +984,21 @@ defmodule Blitz.Scheduler do
     end
   end
 
-  defp handle_message(state, {:request, owner, token, {:cancel_job, ref, mode}})
+  defp handle_message(state, {:request, owner, token, {:cancel_job, ref}})
        when owner == state.owner do
-    state = cancel_job(state, ref, mode)
+    state = cancel_job(state, ref)
+    send(owner, {token, :ok})
+    state
+  end
+
+  defp handle_message(state, {:request, owner, token, :fail_fast}) when owner == state.owner do
+    state = cancel_pending(state)
+
+    state =
+      Enum.reduce(state.running, state, fn {ref, job}, acc ->
+        if job.kind == :local, do: cancel_active(acc, ref, job), else: acc
+      end)
+
     send(owner, {token, :ok})
     state
   end
@@ -1017,13 +1037,10 @@ defmodule Blitz.Scheduler do
   defp handle_message(state, :blitz_tick), do: retry_due(state)
   defp handle_message(state, _message), do: state
 
-  defp cancel_job(state, ref, mode) do
+  defp cancel_job(state, ref) do
     case Enum.find(state.pending, &(&1.index == ref)) do
-      nil when mode == :any ->
-        cancel_running_job(state, ref)
-
       nil ->
-        state
+        cancel_running_job(state, ref)
 
       item ->
         state |> remove_pending(item) |> deliver(item, :canceled)
@@ -1055,12 +1072,14 @@ defmodule Blitz.Scheduler do
     }
   end
 
+  defp cancel_pending(state) do
+    Enum.reduce(state.pending, %{state | pending: []}, fn item, acc ->
+      deliver(acc, item, :canceled)
+    end)
+  end
+
   defp close_jobs(state) do
-    state = %{state | closing?: true}
-
-    state =
-      Enum.reduce(state.pending, state, fn item, acc -> cancel_job(acc, item.index, :queued) end)
-
+    state = cancel_pending(%{state | closing?: true})
     Enum.reduce(state.running, state, fn {ref, job}, acc -> cancel_active(acc, ref, job) end)
   end
 
@@ -1131,7 +1150,7 @@ defmodule Blitz.Scheduler do
   defp command_count(state),
     do: Enum.count(state.running, fn {_ref, job} -> job.kind == :command end)
 
-  defp block(state, item, reason) do
+  defp block(state, item, reason, count) do
     if state.block_events[item.index] == reason do
       state
     else
@@ -1152,8 +1171,8 @@ defmodule Blitz.Scheduler do
           id: item.id,
           reason: reason,
           active: map_size(state.running),
-          ready: length(state.pending),
-          pending: length(state.pending),
+          ready: count,
+          pending: count,
           weight: state.weight
         })
       )

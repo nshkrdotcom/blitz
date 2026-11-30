@@ -31,7 +31,6 @@ defmodule Blitz.SchedulerTest do
 
     try do
       assert :ok = Scheduler.submit(scheduler, a, job(self(), "a"))
-      assert_receive {:started, ^pid, ^a}, 30_000
       assert_receive {:entered, "a", worker}, 30_000
       assert :ok = Scheduler.submit(scheduler, b, job(self(), "b"))
       assert :ok = Scheduler.submit(scheduler, c, job(self(), "c"))
@@ -43,7 +42,6 @@ defmodule Blitz.SchedulerTest do
       send(worker, :release)
       assert_receive {:completed, ^pid, ^a, {:ok, "a"}}, 30_000
       Scheduler.acknowledge(scheduler, a)
-      assert_receive {:started, ^pid, ^c}, 30_000
       assert_receive {:entered, "c", next}, 30_000
       send(next, :release)
       assert_receive {:completed, ^pid, ^c, {:ok, "c"}}, 30_000
@@ -72,6 +70,56 @@ defmodule Blitz.SchedulerTest do
       send(next, :release)
       assert_receive {:completed, ^pid, ^b, {:ok, "next"}}, 30_000
       Scheduler.acknowledge(scheduler, b)
+    after
+      Scheduler.close(scheduler)
+    end
+  end
+
+  test "fail-fast cancels queued and local work but settles active commands normally" do
+    owner = self()
+
+    executor = fn command, _options ->
+      send(owner, {:entered, "command", self()})
+
+      receive do
+        :release -> Blitz.Result.from_command(command, 0, 1, [])
+      after
+        30_000 -> exit(:gate_timeout)
+      end
+    end
+
+    opts = Keyword.put(@quiet, :budget, cpu: 2, memory_mib: 768)
+
+    scheduler =
+      Scheduler.start(owner, opts, provider: RunnerFixture.provider(), executor: executor)
+
+    pid = scheduler.pid
+    command = Blitz.command(id: "command", command: "fixture", resources: [memory_mib: 384])
+    a = make_ref()
+    b = make_ref()
+    c = make_ref()
+
+    try do
+      :ok =
+        Scheduler.submit_many(scheduler, [
+          {a, %{command: command}},
+          {b, job(owner, "local")},
+          {c, job(owner, "queued")}
+        ])
+
+      assert_receive {:entered, "command", active}, 30_000
+      assert_receive {:entered, "local", local}, 30_000
+      :ok = Scheduler.fail_fast(scheduler)
+      assert_receive {:completed, ^pid, ^c, :canceled}, 30_000
+      assert_receive {:completed, ^pid, ^b, :canceled}, 30_000
+      refute Process.alive?(local)
+      assert Process.alive?(active)
+      refute_received {:entered, "queued", _}
+      Scheduler.acknowledge(scheduler, c)
+      Scheduler.acknowledge(scheduler, b)
+      send(active, :release)
+      assert_receive {:completed, ^pid, ^a, {:ok, %{exit_code: 0}}}, 30_000
+      Scheduler.acknowledge(scheduler, a)
     after
       Scheduler.close(scheduler)
     end

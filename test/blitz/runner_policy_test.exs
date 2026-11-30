@@ -152,6 +152,49 @@ defmodule Blitz.RunnerPolicyTest do
     assert_receive {:blitz_event, :run_finished, %{max_weight: 1900}}, 30_000
   end
 
+  test "a ready successor competes with queued work by priority across empty stages" do
+    {_fixture, provider, clock} = start_fixture(cpu: 1000)
+
+    stages = [
+      %{commands: [command("a", priority: 1), command("b")]},
+      %{commands: []},
+      %{commands: [command("a", priority: 2)]}
+    ]
+
+    task = launch(stages, provider, clock)
+    assert_receive {:started, "a", first}, 30_000
+    send(first, {:finish, 0})
+    assert_receive {:started, id, second}, 30_000
+    assert id == "a"
+    send(second, {:finish, 0})
+    assert_receive {:started, "b", last}, 30_000
+    send(last, {:finish, 0})
+    assert {:ok, [[%{id: "a"}, %{id: "b"}], [], [%{id: "a"}]]} = Task.await(task, 30_000)
+  end
+
+  test "collect-all blocks an entire failed chain without losing independent successors" do
+    {_fixture, provider, clock} = start_fixture(cpu: 1000)
+
+    stages = [
+      %{commands: [command("a", priority: 1), command("b")]},
+      %{commands: [command("a"), command("b")]},
+      %{commands: [command("a")]}
+    ]
+
+    task = launch(stages, provider, clock)
+    assert_receive {:started, "a", first}, 30_000
+    send(first, {:finish, 3})
+    assert_receive {:started, id, second}, 30_000
+    assert id == "b"
+    send(second, {:finish, 0})
+    assert_receive {:started, next_id, third}, 30_000
+    assert next_id == "b"
+    send(third, {:finish, 0})
+
+    assert {:error, _, [[%{id: "a", exit_code: 3}, %{id: "b"}], [%{id: "b"}], []]} =
+             Task.await(task, 30_000)
+  end
+
   test "initial empty-active shortage recovers through a fake monotonic tick" do
     {fixture, provider, clock} = start_fixture(headroom: 64)
     task = launch([%{commands: [command("recover")]}], provider, clock)
