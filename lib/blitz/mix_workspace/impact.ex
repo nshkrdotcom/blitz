@@ -37,11 +37,13 @@ defmodule Blitz.MixWorkspace.Impact do
         summary(plan)
       end)
     else
-      Store.with_lock(store, fn -> run_locked!(workspace, specs, store, git, opts) end)
+      Store.with_lock(store, fn fresh_index? ->
+        run_locked!(workspace, specs, store, git, opts, fresh_index?)
+      end)
     end
   end
 
-  defp run_locked!(workspace, specs, store, git, opts) do
+  defp run_locked!(workspace, specs, store, git, opts, fresh_index?) do
     Store.compact_audit!(store)
     deadline = planning_deadline(opts)
     plans = blueprints(workspace, specs, store, git, opts, deadline)
@@ -53,7 +55,7 @@ defmodule Blitz.MixWorkspace.Impact do
         summaries
 
       :miss ->
-        execute_plans!(plans, store, digest, opts, git)
+        execute_plans!(plans, store, digest, opts, git, fresh_index?)
     end
   end
 
@@ -145,7 +147,9 @@ defmodule Blitz.MixWorkspace.Impact do
     do: {task, args, []}
 
   defp normalize_task_spec({task, args, opts})
-       when is_atom(task) and is_list(args) and is_list(opts), do: {task, args, opts}
+       when is_atom(task) and is_list(args) and is_list(opts) do
+    {task, args, opts}
+  end
 
   defp validate_store!(workspace, store) do
     roots = [
@@ -332,7 +336,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp select_decision(_, _, _, _),
     do: {:run, "missing clean baseline coverage", :missing_clean_baseline}
 
-  defp execute_plans!(plans, store, pipeline, opts, git) do
+  defp execute_plans!(plans, store, pipeline, opts, git, fresh_index?) do
     indexed =
       plans
       |> Enum.with_index()
@@ -343,7 +347,7 @@ defmodule Blitz.MixWorkspace.Impact do
     # Actual writers can change other projects' observed inputs. Isolate only
     # those stage boundaries, not every task family, and never clear unrelated
     # historical evidence merely because acquisition was attempted.
-    outcomes = execute_batches!(indexed, store, opts, [])
+    outcomes = execute_batches!(indexed, store, opts, [], fresh_index?)
 
     summaries =
       plans
@@ -379,9 +383,9 @@ defmodule Blitz.MixWorkspace.Impact do
         _ -> false
       end)
 
-  defp execute_batches!([], _store, _opts, outcomes), do: Enum.reverse(outcomes)
+  defp execute_batches!([], _store, _opts, outcomes, _fresh_index?), do: Enum.reverse(outcomes)
 
-  defp execute_batches!(stages, store, opts, outcomes) do
+  defp execute_batches!(stages, store, opts, outcomes, fresh_index?) do
     # Fully known validation stages can pipeline. A stage containing a
     # possible writer is a boundary, but its proven/possible validations
     # can still share admission. Reclassify after any writer completes.
@@ -389,18 +393,19 @@ defmodule Blitz.MixWorkspace.Impact do
 
     case {batch, remaining} do
       {[], [entry | rest]} ->
-        outcomes = execute_stage!(entry, store, opts, outcomes)
-        execute_batches!(rest, store, opts, outcomes)
+        outcomes = execute_stage!(entry, store, opts, outcomes, fresh_index?)
+        execute_batches!(rest, store, opts, outcomes, false)
 
       {[_ | _], _} ->
-        outcomes = append_batch!(batch, store, opts, outcomes, :validation)
-        execute_batches!(remaining, store, opts, outcomes)
+        outcomes = append_batch!(batch, store, opts, outcomes, :validation, fresh_index?)
+        execute_batches!(remaining, store, opts, outcomes, false)
     end
   end
 
-  defp execute_stage!({_index, _plan, %{commands: []}}, _store, _opts, outcomes), do: outcomes
+  defp execute_stage!({_index, _plan, %{commands: []}}, _store, _opts, outcomes, _fresh_index?),
+    do: outcomes
 
-  defp execute_stage!({index, plan, stage}, store, opts, outcomes) do
+  defp execute_stage!({index, plan, stage}, store, opts, outcomes, fresh_index?) do
     [first | rest] = stage.commands
     kind = admission_kind(command_kind(plan, stage, first))
 
@@ -420,13 +425,20 @@ defmodule Blitz.MixWorkspace.Impact do
       end
 
     outcomes =
-      append_batch!([{index, plan, %{stage | commands: group}}], store, opts, outcomes, kind)
+      append_batch!(
+        [{index, plan, %{stage | commands: group}}],
+        store,
+        opts,
+        outcomes,
+        kind,
+        fresh_index?
+      )
 
-    execute_stage!({index, plan, %{stage | commands: remaining}}, store, opts, outcomes)
+    execute_stage!({index, plan, %{stage | commands: remaining}}, store, opts, outcomes, false)
   end
 
-  defp append_batch!(batch, store, opts, outcomes, batch_kind) do
-    {error, entries} = run_batch(batch, opts, Store.empty?(store), batch_kind)
+  defp append_batch!(batch, store, opts, outcomes, batch_kind, fresh_index?) do
+    {error, entries} = run_batch(batch, opts, fresh_index?, batch_kind)
     outcomes = Enum.reverse(entries, outcomes)
 
     if error do
@@ -447,7 +459,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     aliases =
       if Path.basename(command.command) == "mix" and config.read_only? != true do
-        DependencyState.literal_aliases(command.cd || plan.workspace.root)
+        DependencyState.literal_aliases(command.cd || plan.workspace.root, command)
       else
         :unknown
       end
@@ -555,7 +567,7 @@ defmodule Blitz.MixWorkspace.Impact do
     if before.known? and before.reusable? do
       Store.revoke!(plan.store, before.task_state_hash)
     else
-      Store.revoke_task!(plan.store, command.id, stage.task)
+      Store.revoke_command!(plan.store, command.id, stage.task, before.command_hash)
     end
 
     result = execute.()
@@ -588,6 +600,7 @@ defmodule Blitz.MixWorkspace.Impact do
       workspace_state_hash: decision.workspace_state_hash,
       project_state_hash: decision.project_task_hash,
       task_state_hash: decision.task_state_hash,
+      command_hash: decision.command_hash,
       project_path: result.id,
       task: Atom.to_string(stage.task),
       stage: Atom.to_string(stage.task),

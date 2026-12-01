@@ -78,6 +78,7 @@ defmodule Blitz.TestState.Store do
     index =
       Map.take(record, [
         :task_state_hash,
+        :command_hash,
         :project_path,
         :task,
         :status,
@@ -98,26 +99,29 @@ defmodule Blitz.TestState.Store do
     :ok
   end
 
-  def revoke_task!(store, project, task) do
+  def revoke_command!(store, project, task, command_hash) do
     ensure_store!(store)
     task = to_string(task)
 
     Enum.each(record_paths(store), fn path ->
       case read_json(path) do
-        %{"project_path" => ^project, "task" => ^task} -> remove!(path)
-        _ -> :ok
+        %{"project_path" => ^project, "task" => ^task, "command_hash" => ^command_hash} ->
+          remove!(path)
+
+        _ ->
+          :ok
       end
     end)
   end
 
   def with_lock(store, fun) do
-    ensure_store!(store)
+    ensure_owner!(store)
     lock = Path.join(store.root, "lock")
 
     case File.mkdir(lock) do
       :ok ->
         try do
-          fun.()
+          fun.(initialize_index!(store))
         after
           File.rmdir!(lock)
         end
@@ -132,6 +136,11 @@ defmodule Blitz.TestState.Store do
   end
 
   def ensure_store!(store) do
+    ensure_owner!(store)
+    File.mkdir_p!(records(store))
+  end
+
+  defp ensure_owner!(store) do
     File.mkdir_p!(store.root)
 
     unless owned?(store) do
@@ -140,9 +149,24 @@ defmodule Blitz.TestState.Store do
 
       File.write!(marker_path(store), @marker, [:exclusive])
     end
+  end
 
-    File.mkdir_p!(records(store))
-    :ok
+  # A freshly created index cannot have any historical passes. Checking
+  # this under the lock avoids enumerating existing history on a warm run.
+  defp initialize_index!(store) do
+    path = records(store)
+
+    case File.mkdir(path) do
+      :ok ->
+        true
+
+      {:error, :eexist} ->
+        File.mkdir_p!(path)
+        false
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "create state index", path: path
+    end
   end
 
   def write_clean_baseline!(store, baseline) do
@@ -349,7 +373,6 @@ defmodule Blitz.TestState.Store do
   defp owned?(store), do: File.read(marker_path(store)) == {:ok, @marker}
   defp marker_path(store), do: Path.join(store.root, ".blitz-state")
   defp records(store), do: Path.join(store.root, "states")
-  def empty?(store), do: record_paths(store) == []
 
   defp record_paths(store), do: Path.wildcard(Path.join(records(store), "*.json"))
   defp record_path(store, digest), do: Path.join(records(store), digest <> ".json")

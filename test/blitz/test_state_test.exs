@@ -67,7 +67,9 @@ defmodule Blitz.TestStateTest do
         status: "passed"
       })
 
-      Store.with_lock(store, fn -> Store.prune!(store, keep_task_state_hashes: [kept_hash]) end)
+      Store.with_lock(store, fn _fresh_index? ->
+        Store.prune!(store, keep_task_state_hashes: [kept_hash])
+      end)
 
       assert Store.covered?(store, kept_hash)
       refute Store.covered?(store, stale_hash)
@@ -192,7 +194,7 @@ defmodule Blitz.TestStateTest do
     audit = File.read!(Path.join(store.root, "results.ndjson"))
     commit_audit = File.read!(Path.join(store.root, "commits/abc123.ndjson"))
 
-    Store.with_lock(store, fn ->
+    Store.with_lock(store, fn _fresh_index? ->
       Store.prune!(store,
         keep_per_task: 2,
         keep_manifests: 2,
@@ -225,7 +227,10 @@ defmodule Blitz.TestStateTest do
     assert JSON.decode!(File.read!(Path.join(store.root, "baseline.json")))["sentinel"] ==
              "preserved"
 
-    Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: 0, keep_manifests: 0) end)
+    Store.with_lock(store, fn _fresh_index? ->
+      Store.prune!(store, keep_per_task: 0, keep_manifests: 0)
+    end)
+
     assert Path.wildcard(Path.join(store.root, "states/*.json")) == []
     assert Path.wildcard(Path.join(store.root, "manifests/*.json")) == []
     assert :error = Store.latest_clean_baseline(store, workspace)
@@ -273,11 +278,14 @@ defmodule Blitz.TestStateTest do
       rewrite_timestamp!(manifest_record_path(store, digest), 1)
     end
 
-    Store.with_lock(store, fn -> Store.prune!(store) end)
+    Store.with_lock(store, fn _fresh_index? -> Store.prune!(store) end)
     assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 102
     assert length(Path.wildcard(Path.join(store.root, "manifests/*.json"))) == 65
 
-    Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: 1, keep_manifests: 1) end)
+    Store.with_lock(store, fn _fresh_index? ->
+      Store.prune!(store, keep_per_task: 1, keep_manifests: 1)
+    end)
+
     kept = Enum.map(groups, &Enum.max/1)
 
     assert Enum.sort(Path.wildcard(Path.join(store.root, "states/*.json"))) ==
@@ -309,7 +317,11 @@ defmodule Blitz.TestStateTest do
     })
 
     before = File.read!(manifest_record_path(store, manifest))
-    assert_raise File.Error, fn -> Store.with_lock(store, fn -> Store.prune!(store) end) end
+
+    assert_raise File.Error, fn ->
+      Store.with_lock(store, fn _fresh_index? -> Store.prune!(store) end)
+    end
+
     assert File.read!(manifest_record_path(store, manifest)) == before
     refute File.exists?(Path.join(store.root, "lock"))
   end
@@ -1089,7 +1101,7 @@ defmodule Blitz.TestStateTest do
       File.mkdir_p!(Path.join([store.root, "output"]))
       File.write!(Path.join(store.root, "results.ndjson"), "stale\n")
 
-      Store.with_lock(store, fn -> Store.prune!(store) end)
+      Store.with_lock(store, fn _fresh_index? -> Store.prune!(store) end)
 
       assert File.exists?(Path.join([store.root, "baseline.json"]))
       refute File.exists?(Path.join(store.root, "results.ndjson"))

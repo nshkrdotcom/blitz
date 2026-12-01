@@ -672,7 +672,7 @@ defmodule Blitz.ImpactSafetyTest do
       Keyword.put(workspace(root), :tasks, compile: [args: ["compile"]], test: [args: ["test"]])
 
     [%{commands: [command]}] = MixWorkspace.plan(config, :compile)
-    assert Enum.sort(DependencyState.literal_aliases(root)) == ["compile", "setup"]
+    assert Enum.sort(DependencyState.literal_aliases(root, command)) == ["compile", "setup"]
     assert {:ok, %{aliases: aliases}} = DependencyState.observe(root, command)
     assert "compile" in aliases
 
@@ -721,6 +721,93 @@ defmodule Blitz.ImpactSafetyTest do
     [%{decisions: [decision]}] = Impact.plan(config, :compile, [], opts).stages
     refute Store.covered?(store, decision.task_state_hash)
     assert decision.semantics == :writer
+  end
+
+  @tag :tmp_dir
+  test "an opaque command preserves passing history for different argv", %{tmp_dir: root} do
+    project!(root, "demo")
+    config = [root: root, tasks: [compile: [args: ["compile"], preflight?: false]]]
+
+    assert %{executed_results: [%{status: "passed"}]} =
+             Impact.run!(config, :compile, [], runner: @runner)
+
+    assert %{executed_results: [%{status: "unverified"}]} =
+             Impact.run!(config, :compile, [], options("true"))
+
+    assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], runner: @runner)
+  end
+
+  @tag :tmp_dir
+  test "alternate Mix project selection cannot reuse the default project's evidence", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo")
+    alternate = Path.join(root, "alternate.exs")
+    File.cp!(Path.join(root, "mix.exs"), alternate)
+
+    config = [
+      root: root,
+      tasks: [compile: [args: ["compile"], env: fn _ -> [{"MIX_EXS", alternate}] end]]
+    ]
+
+    assert %{selected: 1} = Impact.run!(config, :compile, [], runner: @runner)
+    File.write!(alternate, "raise \"alternate project changed\"")
+
+    assert_raise Blitz.Error, ~r/alternate project changed/, fn ->
+      Impact.run!(config, :compile, [], runner: @runner)
+    end
+  end
+
+  @tag :tmp_dir
+  test "explicit deps.get discovery uses its selection flags rather than the CLI environment",
+       %{tmp_dir: root} do
+    project!(root, "demo", ~s([{:package, ">= 0.0.0", only: :test, targets: [:device]}]))
+
+    command =
+      Blitz.command(
+        id: ".",
+        command: "mix",
+        args: ["deps.get"],
+        cd: root,
+        env: [
+          {"MIX_ENV", "dev"},
+          {"MIX_TARGET", "host"}
+        ]
+      )
+
+    assert {:ok, %{declarations: [%{app: "package"}]}} = DependencyState.observe(root, command)
+
+    command = %{command | args: ["deps.get", "--only", "dev", "--target", "device"]}
+    assert {:ok, %{declarations: []}} = DependencyState.observe(root, command)
+
+    command = %{command | args: ["deps.get", "--only", "test", "--target", "device"]}
+    assert {:ok, %{declarations: [%{app: "package"}]}} = DependencyState.observe(root, command)
+
+    command = %{command | args: ["test"], env: [{"MIX_ENV", nil}]}
+    assert :unknown = DependencyState.observe(root, command)
+  end
+
+  @tag :tmp_dir
+  test "umbrella roots stay unverified and sibling dependencies use paths", %{tmp_dir: root} do
+    project!(Path.join(root, "apps/sibling"), "sibling")
+    project!(Path.join(root, "apps/consumer"), "consumer", ~s([{:sibling, in_umbrella: true}]))
+
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Umbrella.MixProject do
+      use Mix.Project
+      def project, do: [apps_path: "apps"]
+    end
+    """)
+
+    [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
+    assert :unknown = DependencyState.observe(root, command)
+
+    consumer = Path.join(root, "apps/consumer")
+    sibling = Path.join(root, "apps/sibling")
+    command = %{command | cd: consumer, env: [{"MIX_ENV", "test"}]}
+
+    assert {:ok, %{declarations: [%{app: "sibling", path: ^sibling, env: "test"}]}} =
+             DependencyState.observe(consumer, command)
   end
 
   @tag :tmp_dir
@@ -1044,7 +1131,10 @@ defmodule Blitz.ImpactSafetyTest do
       entries: Enum.map(hashes, &%{project_path: ".", task: "test", task_state_hash: &1})
     })
 
-    Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: 2, keep_manifests: 1) end)
+    Store.with_lock(store, fn _fresh_index? ->
+      Store.prune!(store, keep_per_task: 2, keep_manifests: 1)
+    end)
+
     refute Store.covered?(store, old)
     assert Enum.all?([middle, newest, other], &Store.covered?(store, &1))
     assert length(Path.wildcard(Path.join(store.root, "manifests/*.json"))) == 1
@@ -1053,7 +1143,7 @@ defmodule Blitz.ImpactSafetyTest do
     assert File.exists?(Path.join(store.root, "results.ndjson"))
 
     assert_raise ArgumentError, fn ->
-      Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: -1) end)
+      Store.with_lock(store, fn _fresh_index? -> Store.prune!(store, keep_per_task: -1) end)
     end
   end
 
@@ -1090,7 +1180,7 @@ defmodule Blitz.ImpactSafetyTest do
       })
     end
 
-    Store.with_lock(store, fn -> Store.prune!(store) end)
+    Store.with_lock(store, fn _fresh_index? -> Store.prune!(store) end)
     assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 36
     assert length(Path.wildcard(Path.join(store.root, "manifests/*.json"))) == 65
     assert Store.covered?(store, keep)

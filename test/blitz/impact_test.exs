@@ -276,7 +276,7 @@ defmodule Blitz.ImpactTest do
     assert [_] = Impact.run!(workspace, :check, [], options).executed_results
     store = Store.new(root, [])
 
-    Store.with_lock(store, fn ->
+    Store.with_lock(store, fn _fresh_index? ->
       assert_raise ArgumentError, ~r/state is locked/, fn ->
         Impact.run!(workspace, :check, [], options)
       end

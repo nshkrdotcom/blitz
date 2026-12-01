@@ -34,8 +34,14 @@ arbitrary native code or detached children. The inspection budget is not an
 end-to-end pipeline or filesystem-I/O deadline. Dynamic acquisition uses
 the actual lockfile, dependency directory, active declarations and path closure.
 Only confirmed missing materialization schedules automatic acquisition.
-Unknown discovery prevents evidence reuse but does not itself schedule
-`deps.get`. Ordinary planning retains the fixed-path lockfile/bootstrap
+Unknown discovery prevents evidence reuse and automatic acquisition. Use
+the umbrella child project paths for reusable evidence. Alternate project
+files selected with `MIX_EXS` and Mix CLI environment or target selection
+that cannot be established from the command remain unknown. Workspace tasks
+set `MIX_ENV` by default, and task environments can set `MIX_TARGET` explicitly.
+Explicit `mix deps.get` evidence checks the dependencies selected by
+`--only` and `--target`, which default to all environments and targets.
+Ordinary planning retains the fixed-path lockfile/bootstrap
 heuristic without evaluating dynamic dependency helpers, including fixed
 paths exposed through literal attributes and data-only helpers. Nonconventional
 ordinary configuration may need inspected preflight or an explicit acquisition
@@ -45,8 +51,9 @@ command is mapped once; automatic acquisition then shares the target's mapped
 ID, cwd and explicit environment, retaining acquisition-only keys. Preflight is planned before execution; an existing
 planned acquisition is rechecked at readiness. Unknown state omits automatic acquisition even in a
 forced run. Known materialized state skips acquisition unless explicitly
-forced. Explicitly configured acquisition tasks can still run or be forced. If a previous task introduces wholly new dependencies,
-plan acquisition explicitly in that pipeline.
+forced. Explicitly configured acquisition tasks can still run or be forced.
+Plan acquisition explicitly after a pipeline task that can introduce a new
+dependency or remove an existing checkout.
 
 ## Decisions and pipelines
 
@@ -65,8 +72,9 @@ again. If actual discovery reveals a different scheduling classification,
 Blitz releases the unused reservation, drains active workers, observes again
 and retries the command exclusively. The command has not executed and its
 evidence has not been changed by the deferred attempt. Genuine opaque writers
-remain exclusive. Writers do not indiscriminately clear every project's
-historical passes.
+remain exclusive. When inputs are unknown at launch, Blitz revokes passes
+for the same project, task and command identity. Other command identities
+keep their historical passes.
 
 ```elixir
 Blitz.MixWorkspace.Impact.run_many!(workspace, [

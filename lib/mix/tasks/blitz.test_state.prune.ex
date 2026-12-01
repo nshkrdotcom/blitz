@@ -39,7 +39,7 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
     opts = Enum.map(opts, &normalize_limit!/1)
     root = opts[:root] || File.cwd!()
     store = Store.new(root, opts)
-    Store.with_lock(store, fn -> Store.prune!(store, opts) end)
+    Store.with_lock(store, fn _fresh_index? -> Store.prune!(store, opts) end)
 
     Mix.shell().info("Pruned Blitz test state at #{store.root}")
   after

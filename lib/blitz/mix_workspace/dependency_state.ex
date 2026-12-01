@@ -39,12 +39,16 @@ defmodule Blitz.MixWorkspace.DependencyState do
   def acquisition_status(%Command{} = command, deadline, inspect?) do
     root = command.cd || File.cwd!()
 
-    case configuration(root, command, deadline, inspect?) do
-      {:ok, config} -> configured_acquisition(root, config, command, deadline, inspect?)
-      # Preserve the released missing-directory bootstrap only for fixed
-      # paths and a readable lock. Its other entries may belong to inactive deps.
-      :unknown when not inspect? -> missing_directory(root, command)
-      :unknown -> :unknown
+    if supported_context?(root, command) do
+      case configuration(root, command, deadline, inspect?) do
+        {:ok, config} -> configured_acquisition(root, config, command, deadline, inspect?)
+        # Preserve the released missing-directory bootstrap only for fixed
+        # paths and a readable lock. Its other entries may belong to inactive deps.
+        :unknown when not inspect? -> missing_directory(root, command)
+        :unknown -> :unknown
+      end
+    else
+      :unknown
     end
   rescue
     _ -> :unknown
@@ -164,6 +168,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp locked_children(_, _), do: []
 
   defp configuration(root, command, deadline, inspect? \\ true) do
+    if supported_context?(root, command),
+      do: inspect_configuration(root, command, deadline, inspect?),
+      else: :unknown
+  end
+
+  defp inspect_configuration(root, command, deadline, inspect?) do
     case literal_configuration(root, command) do
       {:ok, config} ->
         {:ok, config}
@@ -183,7 +193,20 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # A scheduling hint, not evidence. Do not start an extra VM merely to
   # decide whether stages may overlap. If the alias set is not statically
   # established, the stage must be fenced until actual discovery.
-  def literal_aliases(root), do: declared_aliases(root)
+  def literal_aliases(root, command) do
+    if supported_context?(root, command), do: declared_aliases(root), else: :unknown
+  end
+
+  # The inspector loads cwd/mix.exs. Without an explicit or inherited MIX_ENV
+  # the Mix CLI can choose a different environment for each task (including
+  # deps.get and its validation target). Decline evidence and acquisition
+  # when those contexts cannot be established from the command.
+  defp supported_context?(root, command) do
+    project_file = effective(command, "MIX_EXS") || "mix.exs"
+
+    Path.expand(project_file, root) == Path.expand("mix.exs", root) and
+      (Path.basename(command.command) != "mix" or effective(command, "MIX_ENV") != nil)
+  end
 
   # A conventional project/0 may have dynamic values but a fixed keyword
   # shape. Alias keys alone can be read without evaluating those values.
@@ -287,15 +310,34 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
       fields = project_value(body, {attrs, context}, functions, MapSet.new([:project]))
 
-      if Keyword.keyword?(fields) and Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)),
-        do: {:ok, fields},
-        else: :unknown
+      if Keyword.keyword?(fields) and Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)) and
+           known_target?(command, fields, functions, context),
+         do: {:ok, fields},
+         else: :unknown
     else
       _ -> :unknown
     end
   end
 
   defp literal_project(_, _), do: :unknown
+
+  defp known_target?(command, project, functions, context) do
+    if effective(command, "MIX_TARGET") do
+      true
+    else
+      cli =
+        case functions[:cli] do
+          {:def, value, attrs} ->
+            project_value(value, {attrs, context}, functions, MapSet.new([:cli]))
+
+          _ ->
+            []
+        end
+
+      cli[:default_target] in [nil, :host] and cli[:preferred_targets] in [nil, []] and
+        project[:preferred_cli_target] in [nil, []]
+    end
+  end
 
   defp literal_forms([], functions, attrs), do: {:ok, functions, attrs}
 
@@ -315,7 +357,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp literal_forms(_, _, _), do: :unknown
 
   defp project_value({:@, _, [{name, _, args}]}, {attrs, _context}, _functions, _seen)
-       when args in [nil, []], do: Map.fetch!(attrs, name)
+       when args in [nil, []] do
+    Map.fetch!(attrs, name)
+  end
 
   # The generated Mix project uses this pure environment comparison for
   # start_permanent. Compare against the child's environment without running
@@ -356,7 +400,10 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp normalize_config(config, root, command) do
     env = effective(command, "MIX_ENV") || "dev"
-    target = effective(command, "MIX_TARGET") || "host"
+    {filter_env, filter_target} = dependency_scope(command)
+
+    if config[:apps_path],
+      do: raise(ArgumentError, "umbrella root discovery requires child projects")
 
     %{
       deps:
@@ -364,9 +411,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
         |> Keyword.get(:deps, [])
         |> Enum.map(&normalize_dep/1)
         |> Enum.filter(fn {_app, _requirement, opts} ->
-          active?(opts[:only], env) and active?(opts[:targets], target)
+          active?(opts[:only], filter_env) and active?(opts[:targets], filter_target)
         end)
-        |> Enum.map(&dep_entry(&1, root)),
+        |> Enum.map(&dep_entry(&1, root, env)),
       deps_path: deps_path(root, command, Keyword.get(config, :deps_path, "deps")),
       lockfile: Path.expand(Keyword.get(config, :lockfile, "mix.lock"), root),
       aliases: config |> Keyword.get(:aliases, []) |> Keyword.keys() |> Enum.map(&to_string/1)
@@ -377,15 +424,31 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp normalize_dep({app, req}), do: {app, req, []}
   defp normalize_dep({app, req, opts}), do: {app, req, opts}
 
-  defp dep_entry({app, requirement, opts}, root) do
+  defp dep_entry({app, requirement, opts}, root, env) do
+    sibling? = opts[:in_umbrella] && is_nil(opts[:path])
+    path = opts[:path] || if(sibling?, do: "../#{app}")
+    dep_env = opts[:env] || if(sibling?, do: env, else: :prod)
+
     %{
       app: to_string(app),
-      path: if(opts[:path], do: Path.expand(to_string(opts[:path]), root)),
-      env: to_string(opts[:env] || :prod),
+      path: if(path, do: Path.expand(to_string(path), root)),
+      env: to_string(dep_env),
       declaration: inspect({app, requirement, opts}, limit: :infinity, printable_limit: :infinity)
     }
   end
 
+  defp dependency_scope(command) do
+    case {Path.basename(command.command), command.args} do
+      {"mix", ["deps.get" | args]} ->
+        {options, _, _} = OptionParser.parse(args, switches: [only: :string, target: :string])
+        {options[:only], options[:target]}
+
+      _ ->
+        {effective(command, "MIX_ENV") || "dev", effective(command, "MIX_TARGET") || "host"}
+    end
+  end
+
+  defp active?(_, nil), do: true
   defp active?(nil, _), do: true
   defp active?(values, value), do: Enum.any?(List.wrap(values), &(to_string(&1) == value))
 
@@ -434,7 +497,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # inspector cache. Arbitrary Mix configuration is trusted project code, but
   # its Mix stack, modules, application env and persistent terms stay isolated.
   @inspect_project ~S"""
-  [response, milliseconds, response_limit | task_args] = System.argv()
+  [response, milliseconds, response_limit, scope | task_args] = System.argv()
+  [filter_env, filter_target] = JSON.decode!(scope)
   System.argv(task_args)
   # The parent also has a monotonic deadline. This local watchdog prevents
   # normal BEAM code from continuing indefinitely if the parent closes its
@@ -450,10 +514,21 @@ defmodule Blitz.MixWorkspace.DependencyState do
   Mix.env(String.to_atom(System.get_env("MIX_ENV") || "dev"))
   Mix.target(String.to_atom(System.get_env("MIX_TARGET") || "host"))
   active = fn values, actual ->
-    is_nil(values) or actual in Enum.map(List.wrap(values), &to_string/1)
+    is_nil(values) or is_nil(actual) or actual in Enum.map(List.wrap(values), &to_string/1)
   end
   Mix.Project.in_project(:blitz_discovery, File.cwd!(), fn _ ->
     config = Mix.Project.config()
+    if Mix.Project.umbrella?(config), do: System.halt(2)
+
+    if is_nil(System.get_env("MIX_TARGET")) do
+      project = Mix.Project.get!()
+      cli = if function_exported?(project, :cli, 0), do: project.cli(), else: []
+
+      if cli[:default_target] not in [nil, :host] or cli[:preferred_targets] not in [nil, []] or
+           config[:preferred_cli_target] not in [nil, []],
+         do: System.halt(2)
+    end
+
     root = File.cwd!()
     deps =
       for dep <- Keyword.get(config, :deps, []),
@@ -462,12 +537,15 @@ defmodule Blitz.MixWorkspace.DependencyState do
             {app, req} -> {app, req, []}
             {app, req, opts} -> {app, req, opts}
           end),
-          active.(opts[:only], to_string(Mix.env())),
-          active.(opts[:targets], to_string(Mix.target())) do
+          active.(opts[:only], filter_env),
+          active.(opts[:targets], filter_target) do
+        sibling? = opts[:in_umbrella] && is_nil(opts[:path])
+        path = opts[:path] || if(sibling?, do: "../#{app}")
+        dep_env = opts[:env] || if(sibling?, do: Mix.env(), else: :prod)
         %{
           app: to_string(app),
-          path: if(opts[:path], do: Path.expand(to_string(opts[:path]), root)),
-          env: to_string(opts[:env] || :prod),
+          path: if(path, do: Path.expand(to_string(path), root)),
+          env: to_string(dep_env),
           declaration: inspect({app, req, opts}, limit: :infinity, printable_limit: :infinity)
         }
       end
@@ -541,6 +619,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
         {to_charlist(key), if(is_nil(value), do: false, else: to_charlist(value))}
       end)
 
+    {filter_env, filter_target} = dependency_scope(command)
+    scope = JSON.encode!([filter_env, filter_target])
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining > 0 do
@@ -558,7 +638,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
              "--",
              response,
              Integer.to_string(remaining),
-             Integer.to_string(@max_response_bytes) | command.args
+             Integer.to_string(@max_response_bytes),
+             scope | command.args
            ]},
           {:cd, root},
           {:env, env}
