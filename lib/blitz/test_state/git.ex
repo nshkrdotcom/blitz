@@ -3,21 +3,28 @@ defmodule Blitz.TestState.Git do
 
   @spec metadata(String.t()) :: map()
   def metadata(root) do
-    if represented_scope?(root) do
-      %{
-        repo?: true,
-        commit: cmd(root, ["rev-parse", "HEAD"]),
-        tree: cmd(root, ["rev-parse", "HEAD^{tree}"]),
-        dirty?: dirty?(root)
-      }
+    case represented_prefix(root) do
+      nil ->
+        %{repo?: false, commit: nil, tree: nil, dirty?: nil}
+
+      prefix ->
+        {commit, tree} = revisions(root)
+        %{repo?: true, commit: commit, tree: tree, dirty?: dirty?(root, prefix)}
+    end
+  end
+
+  defp revisions(root) do
+    with value when is_binary(value) <- cmd(root, ["rev-parse", "HEAD", "HEAD^{tree}"]),
+         [commit, tree] <- String.split(value, "\n") do
+      {commit, tree}
     else
-      %{repo?: false, commit: nil, tree: nil, dirty?: nil}
+      _ -> {cmd(root, ["rev-parse", "HEAD"]), cmd(root, ["rev-parse", "HEAD^{tree}"])}
     end
   end
 
   @spec changed_files(String.t(), keyword()) :: {:ok, [String.t()]} | :unknown
   def changed_files(root, opts \\ []) do
-    if represented_scope?(root) do
+    if is_binary(represented_prefix(root)) do
       base = Keyword.get(opts, :base)
       head = Keyword.get(opts, :head)
 
@@ -57,20 +64,25 @@ defmodule Blitz.TestState.Git do
 
   # An ignored nested workspace is not represented by its ancestor's tree.
   # Exact filesystem evidence still works, but its clean commit is no hint.
-  defp represented_scope?(root) do
+  defp represented_prefix(root) do
     case cmd(root, ["rev-parse", "--show-prefix"]) do
-      nil -> false
-      "" -> true
-      _prefix -> cmd(root, ["ls-files", "--cached", "-z", "--", "."]) not in [nil, ""]
+      nil ->
+        nil
+
+      "" ->
+        ""
+
+      prefix ->
+        if cmd(root, ["ls-files", "--cached", "-z", "--", "."]) not in [nil, ""],
+          do: prefix
     end
   rescue
-    ErlangError -> false
+    ErlangError -> nil
   end
 
-  defp dirty?(root) do
+  defp dirty?(root, prefix) do
     # Porcelain -z returns repository-relative paths without quoting. Keep
     # enclosing changes conservative, but ignore this workspace's own store.
-    prefix = cmd(root, ["rev-parse", "--show-prefix"]) || ""
     store = Path.join(prefix, ".blitz")
 
     case System.cmd("git", ["-C", root, "status", "--porcelain", "-z", "--no-renames"],

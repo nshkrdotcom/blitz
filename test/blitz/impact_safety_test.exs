@@ -65,6 +65,12 @@ defmodule Blitz.ImpactSafetyTest do
 
     assert %{selected: 1} = Impact.run!(workspace, :compile, [], opts)
     assert %{selected: 0, fast_skipped?: true} = Impact.run!(workspace, :compile, [], opts)
+
+    # A previously successful forced task must still be forced next time.
+    specs = [{:compile, [], [force: true]}]
+    assert [%{selected: 1}] = Impact.run_many!(workspace, specs, opts)
+    assert [%{selected: 1}] = Impact.run_many!(workspace, specs, opts)
+
     File.touch!(Path.join(root, ".blitz/fail"))
 
     assert_raise Blitz.Error, fn ->

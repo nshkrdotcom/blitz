@@ -94,12 +94,6 @@ defmodule Blitz.MixWorkspace.Impact do
       policy = Keyword.get(options, :impact_policy, [])
       {workspace_hash, _} = workspace_state(workspace, policy, paths)
 
-      baseline =
-        case Store.latest_clean_baseline(store, workspace_hash) do
-          {:ok, entries} -> entries
-          :error -> nil
-        end
-
       selected =
         if options[:only_projects],
           do: Enum.filter(paths, &(&1 in options[:only_projects])),
@@ -132,10 +126,8 @@ defmodule Blitz.MixWorkspace.Impact do
         git: git,
         opts: options,
         policy: policy,
-        changed: changed_files(workspace.root, options),
         project_paths: paths,
         targets: targets,
-        baseline: baseline,
         workspace_state_hash: workspace_hash
       }
     end)
@@ -168,7 +160,21 @@ defmodule Blitz.MixWorkspace.Impact do
       do: raise(ArgumentError, "state directory cannot contain the workspace or a project")
   end
 
+  # Baselines and changed paths explain decisions, but never authorize a pass.
+  # Load them only when producing diagnostics or entering normal scheduling.
+  defp with_diagnostics(plan) do
+    baseline =
+      case Store.latest_clean_baseline(plan.store, plan.workspace_state_hash) do
+        {:ok, entries} -> entries
+        :error -> nil
+      end
+
+    Map.merge(plan, %{baseline: baseline, changed: changed_files(plan.workspace.root, plan.opts)})
+  end
+
   defp observe_plan(plan, deadline) do
+    plan = with_diagnostics(plan)
+
     stages =
       Enum.map(plan.stages, fn stage ->
         Map.put(
@@ -337,6 +343,8 @@ defmodule Blitz.MixWorkspace.Impact do
     do: {:run, "missing clean baseline coverage", :missing_clean_baseline}
 
   defp execute_plans!(plans, store, pipeline, opts, git, fresh_index?) do
+    plans = Enum.map(plans, &with_diagnostics/1)
+
     indexed =
       plans
       |> Enum.with_index()
@@ -743,15 +751,17 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp verify_manifest_command({stage, command}, seen, plan, expected, deadline) do
-    if DependencyState.expired?(deadline) do
-      {:halt, :miss}
+    with false <- stage.preflight?,
+         false <- DependencyState.expired?(deadline),
+         input = observe(plan, stage, command, deadline),
+         digest = input.task_state_hash,
+         true <- MapSet.member?(expected, digest),
+         covered? = input.known? and Store.covered?(plan.store, digest),
+         coverage = {covered?, false, false, nil},
+         {:skip, _, _} <- select_decision(plan.opts[:force], false, input, coverage) do
+      {:cont, MapSet.put(seen, digest)}
     else
-      decision = decision(plan, stage, command, deadline)
-
-      if decision.decision == :skip and decision.covered? and
-           MapSet.member?(expected, decision.task_state_hash),
-         do: {:cont, MapSet.put(seen, decision.task_state_hash)},
-         else: {:halt, :miss}
+      _ -> {:halt, :miss}
     end
   end
 
