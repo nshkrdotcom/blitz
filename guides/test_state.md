@@ -201,9 +201,7 @@ scoped dependency context. Current canonical root facts are shared in the run
 observation table; Git inventories, file contents and selected snapshots have
 one mutation generation. Detected mutation, writer admission, fresh project
 evaluation and retry advance the generation conservatively. Terminal verification
-forces new reads after the command completes. Composite inventories are
-rebuilt; leaf reads can be shared only within that verification and only while
-their mutation revisions match. Each verification has its own read identity.
+forces new reads after the command completes, including nested leaf reads.
 Fresh configuration evaluation also invalidates its resolved dependency and
 declared configuration input scope; unknown resolution invalidates
 conservatively. Independent read-only work can reuse published facts within a

@@ -1184,7 +1184,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
     context =
       context
-      |> Map.put(:fresh_observation?, make_ref())
+      |> Map.put(:fresh_observation?, true)
       |> Map.put(:metadata_only?, not proof_required?(metadata.entry, config, context))
 
     post_state = fresh_snapshot(metadata.entry, context)
@@ -1729,12 +1729,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp fresh_snapshot(entry, context, extra_opts) do
     opts = observation_opts(entry, context, extra_opts)
-
-    fields = %{
-      project: entry.project,
-      task: entry.task,
-      fresh?: opts[:fresh_observation?] not in [nil, false]
-    }
+    fields = %{project: entry.project, task: entry.task, fresh?: opts[:fresh_observation?]}
 
     profile_span(context, :snapshot, fields, fn ->
       state = DependencyState.snapshot(context.workspace, entry.command, opts)
@@ -1827,7 +1822,7 @@ defmodule Blitz.MixWorkspace.Impact do
       profile_event(context, :materialization_probe, %{
         project: entry.project,
         task: entry.task,
-        fresh?: Map.get(context, :fresh_observation?) not in [nil, false],
+        fresh?: Map.get(context, :fresh_observation?, false),
         status: elem(result, 0)
       })
     end

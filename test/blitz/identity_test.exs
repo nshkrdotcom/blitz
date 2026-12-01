@@ -115,7 +115,7 @@ defmodule Blitz.IdentityTest do
 
     File.write!(source, "two")
 
-    terminal = Keyword.put(opts, :fresh_observation?, make_ref())
+    terminal = Keyword.put(opts, :fresh_observation?, true)
     current = FileFingerprint.project(root, ".", terminal)
 
     refute current.source_hash == initial.source_hash
@@ -123,14 +123,13 @@ defmodule Blitz.IdentityTest do
 
     reads = :ets.lookup_element(counters, :file_opens, 2)
     assert FileFingerprint.project(root, ".", terminal).source_hash == current.source_hash
-    assert :ets.lookup_element(counters, :file_opens, 2) == reads
+    assert :ets.lookup_element(counters, :file_opens, 2) > reads
 
     modified = File.stat!(source).mtime
     File.write!(source, "six")
     File.touch!(source, modified)
 
-    latest =
-      FileFingerprint.project(root, ".", Keyword.put(opts, :fresh_observation?, make_ref()))
+    latest = FileFingerprint.project(root, ".", terminal)
 
     refute latest.source_hash == current.source_hash
     assert :ok = Observation.invalidate(opts, [root])

@@ -23,45 +23,37 @@ defmodule Blitz.TestState.Observation do
     {opaque, Enum.reduce(roots, current, &Map.put(&2, Path.expand(&1), revision))}
   end
 
-  # A verification's unique reference admits only leaf reads made within
-  # that verification. A plain true still forces every read. Composite
-  # inventories must be rebuilt even when their leaves are current.
-  def read(opts, identity, fun),
-    do: read_fact(opts, identity, fn _ -> fun.() end, opts[:fresh_observation?])
+  def read(opts, identity, fun), do: read_composite(opts, identity, fn _ -> fun.() end)
 
-  def read_composite(opts, identity, fun),
-    do: read_fact(opts, identity, fun, opts[:fresh_observation?] not in [nil, false])
-
-  defp read_fact(opts, identity, fun, freshness) do
+  def read_composite(opts, identity, fun) do
     case opts[:observation_cache] do
       nil ->
         {fun.(opts), :read}
 
       table ->
-        read_published(table, identity, opts, fun, freshness)
+        read_published(table, identity, opts, fun)
     end
   end
 
-  defp read_published(table, identity, opts, fun, freshness) do
+  defp read_published(table, identity, opts, fun) do
     key = {:input_fact, identity}
 
-    case cached(table, key, identity, freshness) do
+    case cached(table, key, identity, opts) do
       {:ok, value} ->
         {value, :cached}
 
       :miss ->
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
-          cached_or_refresh(table, key, identity, opts, fun, freshness)
+          cached_or_refresh(table, key, identity, opts, fun)
         end)
     end
   end
 
   # Published facts need no ticket. Refreshes remove the previous publication
   # before reading, so a concurrent miss joins the same serialized refresh.
-  defp cached(table, key, identity, freshness) do
-    case :ets.lookup(table, key) do
-      [{^key, before, scope, value}]
-      when freshness in [nil, false] or (is_reference(freshness) and freshness == scope) ->
+  defp cached(table, key, identity, opts) do
+    case {:ets.lookup(table, key), opts[:fresh_observation?]} do
+      {[{^key, before, value}], fresh?} when fresh? in [nil, false] ->
         if epochs(table, identity) == before, do: {:ok, value}, else: :miss
 
       _other ->
@@ -69,18 +61,18 @@ defmodule Blitz.TestState.Observation do
     end
   end
 
-  defp cached_or_refresh(table, key, identity, opts, fun, freshness) do
-    case cached(table, key, identity, freshness) do
+  defp cached_or_refresh(table, key, identity, opts, fun) do
+    case cached(table, key, identity, opts) do
       {:ok, value} -> {value, :cached}
-      :miss -> refresh(table, key, identity, opts, fun, freshness)
+      :miss -> refresh(table, key, identity, opts, fun)
     end
   end
 
-  defp refresh(table, key, identity, opts, fun, freshness) do
+  defp refresh(table, key, identity, opts, fun) do
     :ets.delete(table, key)
     before = epochs(table, identity)
     value = fun.(opts)
-    if epochs(table, identity) == before, do: :ets.insert(table, {key, before, freshness, value})
+    if epochs(table, identity) == before, do: :ets.insert(table, {key, before, value})
     {value, :read}
   end
 

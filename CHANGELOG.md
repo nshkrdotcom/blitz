@@ -57,8 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bind workspace membership to invocation selection and share its semantic hash
   per task variant rather than rediscovering and hashing all projects at every
   occurrence. New invocations rediscover configured projects.
-- Rebuild terminal inventories while sharing current leaf reads within a single
-  verification. Independent verifications still require their own fresh reads.
 - Publish mutation revisions in one row, independent of cached fact count, and
   cover filesystem-root mutations.
 
