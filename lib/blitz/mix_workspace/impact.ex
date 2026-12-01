@@ -150,9 +150,15 @@ defmodule Blitz.MixWorkspace.Impact do
   defp obvious_writer?(command) do
     if Path.basename(command.command) == "mix" do
       case command.args do
-        ["format" | args] -> "--check-formatted" not in args
-        [task | _] -> task in ["deps.get", "deps.update", "deps.clean", "deps.unlock", "clean"]
-        [] -> true
+        ["format" | args] ->
+          {opts, _, _} = OptionParser.parse(args, strict: [check_formatted: :boolean])
+          not Keyword.get(opts, :check_formatted, false)
+
+        [task | _] ->
+          task in ["deps.get", "deps.update", "deps.clean", "deps.unlock", "clean"]
+
+        [] ->
+          true
       end
     else
       false

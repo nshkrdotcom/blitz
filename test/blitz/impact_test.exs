@@ -277,6 +277,23 @@ defmodule Blitz.ImpactTest do
     assert_raise ArgumentError, fn -> Store.new(root, store_dir: root) end
   end
 
+  test "format is a writer unless Mix receives an enabled check flag", %{root: root} do
+    workspace =
+      config(root, tasks: [format: [args: ["format"], evidence: "fixture-format"]])
+
+    opts = [only_projects: ["a"]]
+
+    assert [{"a", :run, :no_current_pass}] =
+             Impact.plan(workspace, :format, ["--check-formatted"], opts).planned
+
+    for args <- [
+          ["--check-formatted", "--no-check-formatted", "example.ex"],
+          ["--", "example.ex", "--check-formatted"]
+        ] do
+      assert [{"a", :run, :writer}] = Impact.plan(workspace, :format, args, opts).planned
+    end
+  end
+
   test "real Mix tasks run directly and reuse only explicitly declared evidence", %{root: root} do
     project = Path.join(root, "a")
 
