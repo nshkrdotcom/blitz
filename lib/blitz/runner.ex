@@ -16,6 +16,11 @@ defmodule Blitz.Runner do
       if items == [] do
         %{}
       else
+        options =
+          if options.timeout == :infinity,
+            do: options,
+            else: ProcessExecution.execution_options!(options)
+
         budget = Resources.detect(options.budget)
 
         owner = self()
@@ -38,7 +43,7 @@ defmodule Blitz.Runner do
             do: Map.fetch!(outcomes, item.index)
       end)
 
-    results = for %Result{} = result <- List.flatten(grouped), do: result
+    results = grouped |> List.flatten() |> Enum.flat_map(&results_for/1)
 
     if Enum.any?(results, &Result.failed?/1),
       do: {:error, Error.new(results), grouped},
@@ -50,12 +55,17 @@ defmodule Blitz.Runner do
     opts =
       Keyword.validate!(opts,
         budget: [],
+        timeout: :infinity,
         memory_wait_timeout: 5_000,
         fail_fast?: false,
         announce?: true,
         emit_output?: true,
         prefix_output?: true
       )
+
+    unless opts[:timeout] == :infinity or
+             (is_integer(opts[:timeout]) and opts[:timeout] > 0),
+           do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
 
     unless is_integer(opts[:memory_wait_timeout]) and opts[:memory_wait_timeout] >= 0,
       do: raise(ArgumentError, "memory_wait_timeout must be nonnegative")
@@ -116,7 +126,10 @@ defmodule Blitz.Runner do
       owner: owner,
       policy: policy,
       observed?: budget.observed?,
-      wait_since: nil
+      wait_since: nil,
+      started: now(),
+      heartbeat: now(),
+      total: length(items)
     }
 
     state |> admit() |> loop()
@@ -125,9 +138,12 @@ defmodule Blitz.Runner do
   defp loop(%{pending: [], running: running} = state) when map_size(running) == 0,
     do: state.results
 
-  defp loop(%{running: running} = state) when map_size(running) > 0, do: await(state, 250)
+  defp loop(%{running: running} = state) when map_size(running) > 0 do
+    await(heartbeat(state), if(state.pending == [], do: 1_000, else: 250))
+  end
 
   defp loop(state) do
+    state = heartbeat(state)
     # With no active workers, at least one remaining item must be ready.
     # An impossible static demand fails immediately; transient pressure gets
     # a bounded wait. A telemetry failure after a good sample never expands admission.
@@ -248,7 +264,12 @@ defmodule Blitz.Runner do
 
   defp launch(state, item, cpu) do
     table = state.table
-    options = state.options
+
+    options =
+      if Map.has_key?(state.options, :group),
+        do: state.options,
+        else: ProcessExecution.execution_options!(state.options)
+
     policy = state.policy
 
     task =
@@ -265,6 +286,7 @@ defmodule Blitz.Runner do
     %{
       state
       | running: Map.put(state.running, task.ref, job),
+        options: options,
         free_cpu: state.free_cpu - cpu,
         reserved: state.reserved + item.demand.memory_mib,
         wait_since: nil
@@ -335,9 +357,31 @@ defmodule Blitz.Runner do
   end
 
   defp complete(state, item, result) do
-    failed? = match?(%Result{}, result) and Result.failed?(result)
+    failed? = Enum.any?(results_for(result), &Result.failed?/1)
     blocked = if failed?, do: MapSet.put(state.blocked, item.command.id), else: state.blocked
     %{state | results: Map.put(state.results, item.index, result), blocked: blocked}
+  end
+
+  defp results_for(%Result{} = result), do: [result]
+  defp results_for({:executed, %Result{} = result, _}), do: [result]
+  defp results_for(_), do: []
+
+  defp heartbeat(%{options: %{announce?: false}} = state), do: state
+
+  defp heartbeat(state) do
+    time = now()
+
+    if time - state.heartbeat >= 10_000 do
+      IO.puts(
+        "Blitz: #{map_size(state.results)}/#{state.total} finished, " <>
+          "#{map_size(state.running)} active, #{length(state.pending)} queued, " <>
+          "#{div(time - state.started, 1_000)}s elapsed"
+      )
+
+      %{state | heartbeat: time}
+    else
+      state
+    end
   end
 
   defp now, do: System.monotonic_time(:millisecond)

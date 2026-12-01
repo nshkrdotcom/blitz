@@ -1,8 +1,8 @@
 defmodule Mix.Tasks.Blitz.Workspace.Impact do
   use Mix.Task
 
-  @moduledoc "Run a workspace task with declared-input evidence: `mix blitz.workspace.impact TASK [--force|--dry-run|--explain] -- [child args]`."
-  @shortdoc "Run a Blitz workspace task with exact current-pass reuse"
+  @moduledoc "Run a workspace task with impact-aware evidence: `mix blitz.workspace.impact TASK [--force|--dry-run|--explain] -- [child args]`."
+  @shortdoc "Run a Blitz workspace task with automatic impact-aware reuse"
 
   alias Blitz.MixWorkspace.Impact, as: WorkspaceImpact
 

@@ -24,6 +24,35 @@ defmodule Blitz.CLITest do
     assert_raise Mix.Error, fn -> CLI.parse(["test", "--seed", "0"], :impact) end
   end
 
+  test "execution and admission deadlines remain separate options" do
+    assert {"test", ["--seed", "0"], impact, runner} =
+             CLI.parse(
+               [
+                 "test",
+                 "--base",
+                 "main",
+                 "--head",
+                 "HEAD",
+                 "--retention",
+                 "audit",
+                 "--blitz-timeout",
+                 "5000",
+                 "--blitz-memory-wait-timeout",
+                 "250",
+                 "--",
+                 "--seed",
+                 "0"
+               ],
+               :impact
+             )
+
+    assert impact[:base] == "main"
+    assert impact[:head] == "HEAD"
+    assert impact[:retention] == "audit"
+    assert runner[:timeout] == 5000
+    assert runner[:memory_wait_timeout] == 250
+  end
+
   test "unknown Blitz switches, missing values and invalid budgets are rejected" do
     for args <- [
           ["test", "--blitz-workers", "2"],

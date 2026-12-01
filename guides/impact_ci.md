@@ -1,77 +1,109 @@
 # Impact CI
 
-Impact is opt-in exact-current-pass reuse, not changed-file inference or a
-baseline comparison. A missing or unverifiable input contract means execute.
-There is no child configuration evaluation, hidden Mix command or inspector VM.
+Impact CI automatically determines which project/task states need execution.
+It uses the same resource scheduler as ordinary workspace runs. Verified skips
+are resolved before command resource admission.
 
-```text
-ordinary workspace: plan actual commands -> shared scheduler
-
-Impact: own store -> plan actual commands -> ready decision
-                                            | exact pass: skip
-                                            | otherwise: admit real command
-                                            v
-                       revoke -> observe -> run -> verify -> publish if safe
+```bash
+mix blitz.workspace.impact test
+mix blitz.workspace.impact compile --dry-run
+mix blitz.workspace.impact docs --base main --head HEAD
+mix blitz.workspace.impact test --force
+mix blitz.workspace.impact test --blitz-cpu 1.5 -- --seed 0
 ```
 
-The decision is made only when the same-ID predecessor is finished. Cold misses
-avoid hashing solely to establish a miss. A warm pass requires one matching
-filesystem observation and present required paths/outputs; it does not reserve a
-command worker's resources. A real read-only attempt revokes first, observes
-before and after, and publishes only after success with matching known inputs
-and present required outputs. A dirty old pass may require a decision observation
-plus two execution observations. No shared observation cache hides this cost.
+Conventional tasks need only their existing Mix args and optional environment
+settings. Blitz discovers dependencies from Mix configuration, observes the
+local path closure and the lock/materialization state, and applies built-in
+input profiles. It does not require a second dependency graph. Literal Mix
+project definitions are read without evaluating them. Dynamic configuration is
+inspected in a fresh Elixir process with the command's effective environment;
+ordinary workspace runs do not launch that inspector. Unknown discovery or
+unreadable inputs prevent reuse, rather than implying no dependencies.
 
-## Declare what validation means
+## Decisions and pipelines
 
-- `dependencies`: map from workspace-relative or absolute project roots to all
-  their direct local path dependencies, including external roots and leaves.
-  Use `[]` for a known leaf. Missing reachable declarations are unknown. This
-  graph governs input hashing, not execution ordering.
-- `inputs`: workspace-wide paths relative to the controlling root; per-task
-  `inputs` relative to each child project. Include relevant external config,
-  generated/materialized state, actual toolchain identity, and other nonstandard
-  inputs. The lockfile is hashed as data, never executed.
-- `evidence`: nonempty task semantic key, asserting a complete read-only input
-  contract. Change it when validation semantics or opaque state changes. A key is
-  not an automatic proof that the assertion is true.
-- `required_outputs`: project-relative or absolute regular files/directories
-  that must be present at skip and publication. This is an existence check, not
-  output-byte verification. Declare content separately when relevant.
-- `requires`: prerequisite paths checked by the real runner before each launch,
-  and during evidence observation. Existence alone is not authenticity.
-
-For a task with `acquire: :deps_get`, acquisition is an actual writer stage on
-all selected projects, and evidence is revoked before that stage. Separate
-acquisition from repeat validation to use warm evidence. Do not declare a writer
-as read-only; common direct Mix writers are recognized even if declared read-only.
-Custom tasks and mappers require truthful consumer assertions. Read-only tasks may
-write their own isolated generated outputs, but must not mutate another task's
-validation inputs. Use writer fences otherwise. Outside writers and concurrent
-ordinary runs are not coordinated with Impact.
+`Blitz.MixWorkspace.Impact.run_many!/3` accepts ordered task families and
+optional per-task options. The common `runner:` options belong to the whole
+invocation. Tasks pipeline by project ID; independent IDs can overlap. Actual
+writer stages (including acquisition and mutating formatting) form boundaries
+between validation batches so subsequent decisions observe the resulting state.
+They do not indiscriminately clear every project's historical passes.
 
 ```elixir
-alias Blitz.MixWorkspace.Impact
-
-summary = Impact.run!(workspace, :test, ["--seed", "0"],
-  runner: [budget: [cpu: 4]], explain: true)
-
-summary.executed_results
-summary.skipped
-
-Impact.run_many!(workspace, [:format, {:test, ["--seed", "0"]}])
+Blitz.MixWorkspace.Impact.run_many!(workspace, [
+  {:deps_get, []},
+  {:format, ["--check-formatted"]},
+  {:compile, []},
+  {:test, []},
+  {:credo, ["--strict"]},
+  {:dialyzer, []},
+  {:docs, []}
+], runner: [budget: [cpu: 2]])
 ```
 
-A summary has `task`, `stages`, `executed_results`, `skipped`, and `planned`.
-Stage outcomes contain actual `Blitz.Result` structs or explicit skip/plan
-records. No fabricated successful execution is returned for skips. Errors raise
-`Blitz.Error`; independent active work may already have completed. `force: true`
-requests actual execution; fail-fast may leave later work unattempted. Only
-attempts are authoritative for revocation. `dry_run: true` never creates a store
-or runs commands. Its answer is advisory, and steps after a writer are planned
-to run rather than trusting old evidence. `only_projects` filters by configured
-project IDs. A `command_mapper` must preserve project id and cwd; provide a
-`semantic_key` covering opaque behavior or it is treated as a writer.
+The ready command's exact identity is checked before skipping. Before actual
+execution its previous exact pass is revoked. A new pass requires a successful
+exit, known matching before/after inputs, present dependency materialization,
+and required outputs. Failed, interrupted, or unverifiable work cannot create
+passing evidence. A prior exact historical state can be reused after returning
+to that state. Clean baselines explain unimpacted coverage; a clean-pipeline
+manifest can avoid scheduling when its current commands and authoritative
+passes still match. It is not a Git-only bypass of current input checks.
 
-CLI: `mix blitz.workspace.impact TASK [--force|-f] [--dry-run] [--explain]
-[--store-dir DIR] [Blitz runner options] -- [child arguments]`.
+Decisions are `:run`, `:skip` or `:force_run`. `coverage_source` identifies
+exact state, clean baseline, changed-file impact, missing coverage, missing
+inputs/outputs, preflight, forced work, or unverifiable semantics. Dry-runs
+explain observations without executing configured tasks or writing evidence;
+dynamic configuration inspection may still evaluate trusted project code in
+its isolated child. Summaries retain selected/skipped/total counts and executed
+results. `only_projects` and `command_mapper` remain available in API options.
+
+## Input profiles
+
+- `mix.exs`: project configuration and declarations.
+- `mix.lock`: dependency-sensitive tasks. Acquisition uses declaration identity
+  by default; `impact_policy: [deps_get_lockfile_self_invalidation: true]`
+  opts into lockfile-sensitive acquisition evidence.
+- Markdown, docs and guides: documentation tasks.
+- Test files: format, test and Credo.
+- Elixir source and configuration: relevant validation families.
+- Dependency-sensitive tasks include transitive local dependency sources and
+  resolved materialized dependency contents. Paths outside the configured
+  workspace are also observed, not silently omitted.
+- Formatter and Credo source profiles stay local; lock and materialized tooling
+  inputs are included. Declare any custom imported/plugin source inputs not
+  represented by the conventional profile.
+
+Root workspace invalidators and source-selection overlays participate in the
+identity. `impact_policy` supports `workspace_invalidators`,
+`aggregate_docs_projects` and acquisition lockfile behavior. Base/head and
+explicit changed files describe impact, but exact current evidence is the
+skip authority, not the Git diff alone.
+
+## Optional task contracts
+
+Use these only for inputs and semantics beyond conventional defaults:
+
+```elixir
+test: [args: ["test"], mix_env: :test,
+       inputs: ["integration/schema.sql"],
+       required_outputs: ["_build/test/lib/my_app/ebin"]]
+```
+
+`requires` checks prerequisite paths at launch; `required_outputs` checks
+presence before reuse and after success. Workspace-level `inputs` extend every
+selected task. `evidence` supplies a semantic identity for an opaque task;
+`read_only?: true` explicitly asserts reusable validation semantics, and
+`read_only?: false` disables reuse and fences the writer. Unknown Mix aliases
+and unknown Mix tasks execute unless their semantics are explicitly established.
+An actual `mix format` writer never becomes a read-only check merely by adding
+an evidence key. An explicit command mapper must truthfully represent the
+configured task and its inputs. Mutable external services require a suitable
+explicit input or forced execution.
+
+Ordinary runs do not publish or revoke Impact evidence. Consumers should use
+Impact for authoritative repeat validation. No evidence proves that an
+arbitrary asynchronous command has completed unreported work. See
+[Test state](test_state.md) for storage and [Resource scheduling](resource_scheduling.md)
+for execution and cancellation limitations.

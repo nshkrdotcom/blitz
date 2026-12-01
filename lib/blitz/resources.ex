@@ -42,7 +42,7 @@ defmodule Blitz.Resources do
       groups: memory_groups,
       linux?: linux?,
       observed?: not is_nil(headroom),
-      telemetry_required?: linux?
+      telemetry_required?: memory_groups != []
     }
   end
 

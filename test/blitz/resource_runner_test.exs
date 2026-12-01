@@ -6,6 +6,7 @@ defmodule Blitz.ResourceRunnerTest do
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @capacity Resources.detect()
+  @group_tools Blitz.ProcessExecution.group_tools_available?()
 
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "one memory budget controls overlapping stages" do
@@ -140,13 +141,53 @@ defmodule Blitz.ResourceRunnerTest do
     end
   end
 
-  test "preserves native exit status 124" do
+  @tag skip: not @group_tools
+  test "timeout preserves a real process exit of 124 as an ordinary exit" do
     command = Gate.command("exit124", "exit124", 124)
 
     assert {:error, %Error{}, [[%{failure_kind: :exit, exit_code: 124}]]} =
              Blitz.run([%{commands: [command]}],
+               timeout: 5_000,
                announce?: false,
                emit_output?: false
              )
+  end
+
+  @tag skip: not @group_tools
+  test "deadline terminates a command group including descendants and retains streamed output" do
+    pid_file =
+      Path.join(System.tmp_dir!(), "blitz_grandchild_#{System.unique_integer([:positive])}.pid")
+
+    on_exit(fn ->
+      case File.read(pid_file) do
+        {:ok, pid} -> _ = System.cmd("kill", ["-KILL", String.trim(pid)], stderr_to_stdout: true)
+        _ -> :ok
+      end
+
+      File.rm(pid_file)
+    end)
+
+    command =
+      Blitz.command(
+        id: "blocked",
+        command: "sh",
+        args: ["-c", "sleep 30 & echo $! > #{pid_file}; printf 'started\\n'; wait"]
+      )
+
+    assert {:error, %Error{}, [[result]]} =
+             Blitz.run([%{commands: [command]}],
+               timeout: 500,
+               announce?: false,
+               emit_output?: false
+             )
+
+    assert result.failure_kind == :timeout
+    assert result.exit_code == nil
+    assert result.output_tail == ["started"]
+
+    grandchild_pid = pid_file |> File.read!() |> String.trim()
+    assert grandchild_pid =~ ~r/^\d+$/
+    {_out, status} = System.cmd("kill", ["-0", grandchild_pid], stderr_to_stdout: true)
+    assert status != 0
   end
 end

@@ -5,6 +5,7 @@ defmodule Blitz.CLI do
   # passes through OptionParser's positional/invalid buckets.
   @values %{
     "--blitz-cpu" => {:budget, :cpu, :cpu},
+    "--blitz-timeout" => {:runner, :timeout, :timeout},
     "--blitz-memory-mib" => {:budget, :memory_mib, :positive},
     "--blitz-memory-wait-timeout" => {:runner, :memory_wait_timeout, :nonnegative}
   }
@@ -19,7 +20,10 @@ defmodule Blitz.CLI do
     "--no-blitz-prefix-output" => {:prefix_output?, false}
   }
   @impact_values %{
-    "--store-dir" => {:impact, :store_dir, :string}
+    "--store-dir" => {:impact, :store_dir, :string},
+    "--base" => {:impact, :base, :string},
+    "--head" => {:impact, :head, :string},
+    "--retention" => {:impact, :retention, :retention}
   }
   @impact_booleans %{
     "--dry-run" => {:dry_run, true},
@@ -122,6 +126,9 @@ defmodule Blitz.CLI do
   defp boolean!(_value, flag), do: Mix.raise("#{flag} does not accept a value")
 
   defp value!(_flag, value, :string), do: value
+  defp value!(_flag, "infinity", :timeout), do: :infinity
+  defp value!(flag, value, :timeout), do: value!(flag, value, :positive)
+  defp value!(_flag, value, :retention) when value in ["compact", "audit"], do: value
 
   defp value!(flag, value, :cpu) do
     case Float.parse(value) do

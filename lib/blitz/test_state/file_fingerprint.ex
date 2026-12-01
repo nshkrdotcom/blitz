@@ -1,0 +1,203 @@
+defmodule Blitz.TestState.FileFingerprint do
+  @moduledoc false
+
+  alias Blitz.TestState.{Git, Hash}
+
+  @generated ~w(.git .blitz _build deps doc)
+
+  # Read each source file once per observation; the task profiles share the
+  # same content digests rather than rereading each file for every category.
+  def project(root, project_path, store \\ nil) do
+    directory = Blitz.MixWorkspace.canonical_path(Path.expand(project_path, root))
+    store = if store, do: Blitz.MixWorkspace.canonical_path(store)
+    {files, listed?} = project_files(directory, store)
+    entries = Map.new(files, &{&1, entry(Path.join(directory, &1))})
+    entries = Map.put_new_lazy(entries, "mix.exs", fn -> entry(Path.join(directory, "mix.exs")) end)
+    entries = Map.put_new_lazy(entries, "mix.lock", fn -> entry(Path.join(directory, "mix.lock")) end)
+    {after_files, after_listed?} = project_files(directory, store)
+
+    %{
+      project_path: project_path,
+      known?: listed? and after_listed? and files == after_files and
+        Enum.all?(entries, fn {_, value} -> known?(value) end),
+      files_hash: hash_entries(entries, fn _ -> true end),
+      source_hash: hash_entries(entries, &source_file?/1),
+      test_hash: hash_entries(entries, &test_file?/1),
+      docs_hash: hash_entries(entries, &docs_file?/1),
+      format_hash: hash_entries(entries, &format_file?/1),
+      credo_hash: hash_entries(entries, &credo_file?/1),
+      config_hash: hash_entries(entries, &config_file?/1),
+      mix_exs_hash: Hash.hash("mix.exs", entries["mix.exs"]),
+      mix_lock_hash: Hash.hash("mix.lock", entries["mix.lock"])
+    }
+  end
+
+  # Explicit inputs and materialized dependencies may include generated
+  # content. Only repository metadata is excluded in that case.
+  def path_state(path, store \\ nil) do
+    store = if store, do: Blitz.MixWorkspace.canonical_path(store)
+    # Resolve the parent only, retaining the final symlink itself in identity.
+    path = Path.expand(path)
+    tree(Path.join(Blitz.MixWorkspace.canonical_path(Path.dirname(path)), Path.basename(path)), store)
+  end
+
+  def known?({:unknown, _}), do: false
+  def known?(_), do: true
+
+  defp project_files(directory, store) do
+    case Git.repo_files(directory) do
+      {:ok, files} ->
+        files =
+          files
+          |> Enum.reject(fn file ->
+            excluded?(file) or nested_project_file?(directory, file) or
+              inside?(Path.join(directory, file), store)
+          end)
+          |> Enum.sort()
+
+        # An ignored nested project may be invisible to an enclosing Git
+        # repository. Observe its filesystem rather than hashing an empty list.
+        if File.regular?(Path.join(directory, "mix.exs")) and "mix.exs" not in files,
+          do: walk(directory, "", store),
+          else: {files, true}
+
+      :unknown ->
+        walk(directory, "", store)
+    end
+  end
+
+  defp walk(root, relative, store) do
+    directory = Path.join(root, relative)
+
+    case File.ls(directory) do
+      {:ok, names} ->
+        names
+        |> Enum.sort()
+        |> Enum.reduce({[], true}, fn name, {files, known?} ->
+          child = if relative == "", do: name, else: Path.join(relative, name)
+          path = Path.join(root, child)
+
+          cond do
+            name in @generated or inside?(path, store) -> {files, known?}
+            File.dir?(path) and File.regular?(Path.join(path, "mix.exs")) -> {files, known?}
+            true ->
+              case File.lstat(path) do
+                {:ok, %{type: :directory}} ->
+                  {nested, nested_known?} = walk(root, child, store)
+                  {files ++ nested, known? and nested_known?}
+
+                {:ok, _} -> {[child | files], known?}
+                {:error, _} -> {files, false}
+              end
+          end
+        end)
+        |> then(fn {files, known?} -> {Enum.sort(files), known?} end)
+
+      {:error, _} -> {[], false}
+    end
+  end
+
+  defp tree(path, store) do
+    cond do
+      inside?(path, store) -> {:unknown, :state_store_is_not_an_input}
+      true ->
+        case File.lstat(path) do
+          {:ok, %{type: :directory}} -> directory_state(path, store)
+          {:error, :enoent} -> :missing
+          {:ok, _} -> entry(path)
+          {:error, reason} -> {:unknown, reason}
+        end
+    end
+  end
+
+  defp directory_state(path, store) do
+    with {:ok, names} <- File.ls(path),
+         names = Enum.sort(names),
+         entries =
+           for name <- names, name != ".git", not inside?(Path.join(path, name), store),
+             do: {name, tree(Path.join(path, name), store)},
+         {:ok, after_names} <- File.ls(path),
+         true <- names == Enum.sort(after_names) do
+      if Enum.all?(entries, fn {_, value} -> known?(value) end),
+        do: {:directory, Hash.hash("directory", entries)},
+        else: {:unknown, :directory_input_unknown}
+    else
+      _ -> {:unknown, :directory_changed_or_unreadable}
+    end
+  end
+
+  defp entry(path) do
+    case File.lstat(path, time: :posix) do
+      {:ok, %{type: :regular} = stat} -> file_state(path, stat)
+      {:ok, %{type: :symlink} = link} -> symlink_state(path, link)
+      {:error, :enoent} -> :missing
+      {:error, reason} -> {:unknown, reason}
+      _ -> {:unknown, :unsupported_file_type}
+    end
+  end
+
+  defp symlink_state(path, link) do
+    with {:ok, target} <- File.read_link(path),
+         {:ok, %{type: :regular} = stat} <- File.stat(path, time: :posix),
+         {:file, _, _} = value <- file_state(path, stat),
+         {:ok, after_link} <- File.lstat(path, time: :posix),
+         true <- stable_stat(link) == stable_stat(after_link),
+         {:ok, ^target} <- File.read_link(path) do
+      {:symlink, target, value}
+    else
+      _ -> {:unknown, :unsupported_or_changed_symlink}
+    end
+  end
+
+  defp file_state(path, stat) do
+    with {:ok, {:ok, digest}} <-
+           File.open(path, [:read, :binary, :raw], fn io ->
+             hash_chunks(io, :crypto.hash_init(:sha256))
+           end),
+         {:ok, after_stat} <- File.stat(path, time: :posix),
+         true <- stable_stat(stat) == stable_stat(after_stat) do
+      {:file, stat.mode, digest}
+    else
+      _ -> {:unknown, :file_changed_or_unreadable}
+    end
+  end
+
+  defp hash_chunks(io, context) do
+    case :file.read(io, 65_536) do
+      {:ok, bytes} -> hash_chunks(io, :crypto.hash_update(context, bytes))
+      :eof -> {:ok, :crypto.hash_final(context)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp stable_stat(stat),
+    do: Map.take(stat, [:type, :mode, :size, :mtime, :ctime, :inode, :major_device, :minor_device])
+
+  defp hash_entries(entries, predicate) do
+    entries
+    |> Enum.filter(fn {path, _} -> predicate.(path) end)
+    |> Enum.sort()
+    |> then(&Hash.hash("files", &1))
+  end
+
+  defp inside?(_path, nil), do: false
+  defp inside?(path, store), do: path == store or String.starts_with?(path, store <> "/")
+
+  defp nested_project_file?(root, file) do
+    file != "mix.exs" and
+      file |> Path.dirname() |> ancestor_dirs() |> Enum.any?(fn dir ->
+        File.regular?(Path.join([root, dir, "mix.exs"]))
+      end)
+  end
+
+  defp ancestor_dirs("."), do: []
+  defp ancestor_dirs(dir), do: dir |> Path.split() |> Enum.scan(&Path.join(&2, &1))
+  defp excluded?(path), do: Enum.any?(Path.split(path), &(&1 in @generated))
+
+  defp source_file?(path), do: String.starts_with?(path, ["lib/", "src/", "priv/", "config/"]) or path == "mix.exs"
+  defp test_file?(path), do: String.starts_with?(path, "test/")
+  defp docs_file?(path), do: String.ends_with?(path, ".md") or String.starts_with?(path, ["guides/", "docs/"])
+  defp format_file?(path), do: String.ends_with?(path, [".ex", ".exs"])
+  defp credo_file?(path), do: String.ends_with?(path, [".ex", ".exs"])
+  defp config_file?(path), do: String.starts_with?(path, "config/") or path in [".formatter.exs", ".credo.exs"]
+end

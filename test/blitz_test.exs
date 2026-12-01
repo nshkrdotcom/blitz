@@ -76,9 +76,7 @@ defmodule BlitzTest do
 
   test "returns a structured error when commands fail" do
     elixir = System.find_executable("elixir")
-    cwd = Path.join(File.cwd!(), "tmp/blitz-cwd-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(cwd)
-    on_exit(fn -> File.rm_rf!(cwd) end)
+    cwd = System.tmp_dir!()
 
     commands = [
       Blitz.command(
@@ -334,8 +332,37 @@ defmodule BlitzTest do
   end
 
   @tag :scheduler_regression
-  test "retains captured output after a worker is killed" do
-    table = :ets.new(:crash_tail, [:set, :public])
+  test "reports timed out workers distinctly from command exits" do
+    if Blitz.ProcessExecution.group_tools_available?() do
+      command = Blitz.command(id: "blocked", command: "sh", args: ["-c", "sleep 30"])
+
+      assert {:error, %Error{} = error, [[failure]]} =
+               Blitz.run([%{commands: [command]}], timeout: 250, announce?: false)
+
+      assert failure.failure_kind == :timeout
+      assert failure.exit_code == nil
+      assert failure.duration_ms >= 0
+      assert Exception.message(error) =~ "reason: timeout after 250ms"
+    end
+  end
+
+  @tag :scheduler_regression
+  test "reports staged worker timeouts without launching pending commands" do
+    if Blitz.ProcessExecution.group_tools_available?() do
+      command = Blitz.command(id: "a", command: "sh", args: ["-c", "sleep 30"])
+      stages = [%{commands: [command]}, %{commands: [Gate.command("a", "a2")]}]
+
+      assert {:error, %Error{} = error, [[result], []]} =
+               Blitz.run(stages, timeout: 250, announce?: false)
+
+      assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
+      assert result.output_tail == []
+    end
+  end
+
+  @tag :scheduler_regression
+  test "retains captured output after a worker is killed for a timeout" do
+    table = :ets.new(:timeout_tail, [:set, :public])
     parent = self()
 
     task =
@@ -351,14 +378,15 @@ defmodule BlitzTest do
         end
       end)
 
-    # Establish that the tail was stored before killing the worker.
+    # Establish that the tail was stored before killing the worker. No
+    # subprocess is required to produce output within a real-time deadline.
     assert_receive :tail_stored, 30_000
     assert Task.shutdown(task, :brutal_kill) == nil
     refute Process.alive?(task.pid)
     tail = OutputBuffer.tail_from_store(table, 0)
     assert tail == ["starting"]
 
-    failure = Result.worker_crash(Gate.command("blocked", "blocked"), 0, tail, "killed")
+    failure = Result.timeout(Gate.command("blocked", "blocked"), 0, tail, 50)
     assert failure.output_tail == ["starting"]
     assert Exception.message(Error.new([failure])) =~ "starting"
   end

@@ -7,8 +7,10 @@ and evidence state separate from the checkout. Do not provision Docker images or
 install toolchains automatically.
 
 Run raw no-op and real Mix command workloads, ordinary workspace runs, and
-Impact cold (empty evidence), warm (exact current evidence), dirty (specific
-input change) and forced work. Confirm actual executed IDs and skip decisions;
+Impact cold (empty evidence), warm (exact historical evidence), dirty (specific
+input change) and forced work. Include return to a previously passed source
+state and unchanged clean pipelines; check automatic acquisition and granular
+invalidation with real workspace fixtures. Confirm actual executed IDs and skip decisions;
 missing or unknown inputs must execute. Count actual equivalent work, not plans
 or fabricated results. Benchmark acquisition separately and only compare equal
 materialization work. Compare default admission and matched explicit budgets /

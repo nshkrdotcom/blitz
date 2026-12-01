@@ -7,31 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.6.0] - 2026-11-30
 
+### Added
+
+- Preserve automatic Mix dependency discovery and acquisition, task-specific
+  input profiles, historical passing states, clean baselines, pipeline summaries,
+  audit retention, pruning, deadlines and progress reporting on the released
+  feature foundation.
+- Support fractional CPU quotas and demands, task-specific resource estimates,
+  explicit memory ceilings and bounded waits for transient memory pressure.
+- Add shared CLI parsing for runner options, including fractional CPU budgets,
+  execution deadlines and memory wait deadlines, with exact child argument
+  passthrough. Retain Impact base/head, explanation, force and retention controls.
+- Support explicit prerequisite paths, additional evidence inputs, semantic
+  identities and required outputs as optional extensions to automatic discovery.
+- Add native comparative benchmark tooling and focused regression coverage.
+
 ### Changed
 
-- Reconstruct on the released static stage model: one lightweight scheduler,
-  actual command stages, strict fractional CPU admission and bounded memory
-  waits. Ordinary workspace execution never uses evidence infrastructure.
-- Run exact child argv, cwd and environment through native OTP ports. Remove
-  hard command deadlines and retain bounded memory-admission waiting.
-- Make acquisition and prerequisites explicit. Use command options, not new
-  environment variables.
-- Replace automatic Impact observation with declared dependency graphs, source
-  and additional input hashing, read-only semantic keys, required outputs and
-  exact current-pass evidence. Cold, dirty and forced attempts revoke before
-  executing and publish only on successful stable observation. Unknown inputs
-  execute without a pass. Writer stages fence evidence; warm skips reserve no
-  command resources. The store uses exclusive invocation ownership and atomic
-  current-record replacement.
+- Keep a single static stage scheduler; skip verified commands before resource
+  admission and recheck inputs at actual execution readiness. Ordinary workspace
+  execution does not use Impact evidence or isolated project inspection.
+- Separate subprocess execution from scheduling. Resolve the executable against
+  the child's working directory and effective PATH, preserve exact argv and
+  environment removals, retain bounded output tails and complete optional logs,
+  and preserve the progress heartbeat. Use child-local ANSI configuration
+  rather than rewriting Mix invocations.
+- Retain conditional GNU timeout/kill support for finite deadlines and group
+  cancellation on supported hosts; ordinary execution works with native ports
+  when those tools are absent. No third-party runtime dependency is introduced.
+- Discover conventional literal Mix dependencies without evaluating project code
+  in the coordinator. Evaluate dynamic project configuration in a fresh child
+  only when Impact needs it. Check locked dependency presence and observe
+  transitive path inputs and materialized dependency contents.
+- Read project source bytes once per observation and share content digests
+  across task profiles. Use deterministic term hashing and OTP crypto.
+- Revoke exact passing evidence before execution and publish only after a
+  successful command with stable, known inputs and present prerequisites and
+  outputs. A baseline or manifest is a hint, not an independent skip authority.
+  Keep historical exact passes across source changes; verify current command
+  identity before using a clean-pipeline manifest. Fence actual writer stages
+  without clearing unrelated historical passes indiscriminately.
+- Use an exclusively owned, atomically written JSON state store with exact
+  digest records, optional audit streams and explicit pruning. **Breaking:**
+  the new store at `.blitz/state` does not read or migrate older evidence.
 
 ### Removed
 
-- Automatic Mix dependency inspection and materialization inference, persistent
-  inspector infrastructure, generalized dynamic orchestration, shared
-  observation caches, CPU elasticity, diagnostic machinery and evidence
-  history/baseline manifests. No migration, compatibility adapters or pruning.
-- Old configuration, options and evidence contracts are not supported. This is
-  a breaking replacement; callers must explicitly declare their input contract.
+- Remove old-format evidence readers, custom JSON encoding and append-index
+  scans. Do not restore retained Mix inspectors, dynamic preparation jobs,
+  observation-cache frameworks, CPU elasticity or compatibility implementations
+  from development experiments.
 
 ## [0.5.0] - 2026-11-27
 
@@ -224,6 +249,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial release.
 
+[0.6.0]: https://github.com/nshkrdotcom/blitz/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nshkrdotcom/blitz/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/nshkrdotcom/blitz/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nshkrdotcom/blitz/compare/v0.4.0...v0.4.1

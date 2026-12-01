@@ -1,10 +1,12 @@
-# Run in a workspace with a child project at apps/core and a pinned toolchain.
+# Run from a workspace with a child Mix project at apps/core.
 workspace = [
   projects: ["apps/core"],
-  dependencies: %{"apps/core" => []},
-  tasks: [format: [args: ["format", "--check-formatted"], read_only?: true]]
+  tasks: [
+    deps_get: [args: ["deps.get"], preflight?: false],
+    format: [args: ["format", "--check-formatted"]]
+  ]
 ]
 
-# No automatic configuration evaluation or dependency fetching during planning.
-[%{commands: [_]}] = Blitz.MixWorkspace.plan(workspace, :format)
-:ok = Blitz.MixWorkspace.run!(workspace, :format, [])
+# Ordinary planning automatically adds acquisition when necessary.
+Blitz.MixWorkspace.plan(workspace, :format)
+Blitz.MixWorkspace.run!(workspace, :format, [])

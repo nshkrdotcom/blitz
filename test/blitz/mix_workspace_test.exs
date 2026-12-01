@@ -106,7 +106,7 @@ defmodule Blitz.MixWorkspaceTest do
       workspace =
         workspace_config(root,
           tasks: [
-            deps_get: [args: ["deps.get"]],
+            deps_get: [args: ["deps.get"], preflight?: false],
             test: [
               args: ["test"],
               mix_env: "test",
@@ -138,7 +138,7 @@ defmodule Blitz.MixWorkspaceTest do
     end)
   end
 
-  test "plans explicit acquisition for every selected project and validates task resources" do
+  test "plans isolated dependency preflight and task stages with resource demand" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".", mix_lock?: true)
       create_mix_project!(root, "apps/alpha", mix_lock?: true)
@@ -149,22 +149,17 @@ defmodule Blitz.MixWorkspaceTest do
           tasks: [
             deps_get: [
               args: ["deps.get"],
+              preflight?: false,
               resources: [cpu: 1, memory_mib: 128]
             ],
-            test: [
-              args: ["test"],
-              acquire: :deps_get,
-              requires: ["mix.lock", "deps/demo"],
-              resources: [cpu: 3, memory_mib: 1024]
-            ]
+            test: [args: ["test"], resources: [cpu: 3, memory_mib: 1024]]
           ]
         )
 
       assert [%{task: :deps_get, commands: deps}, %{task: :test, commands: tests}] =
                MixWorkspace.plan(workspace, :test)
 
-      assert Enum.map(deps, & &1.id) == [".", "apps/alpha", "apps/bravo"]
-      assert Enum.all?(tests, &(&1.requires == ["mix.lock", "deps/demo"]))
+      assert Enum.map(deps, & &1.id) == [".", "apps/alpha"]
       assert Enum.map(tests, & &1.id) == [".", "apps/alpha", "apps/bravo"]
       assert Enum.all?(deps, &(&1.resources.cpu == 1))
       assert Enum.all?(tests, &(&1.resources.cpu == 3 and &1.resources.memory_mib == 1024))
@@ -200,7 +195,8 @@ defmodule Blitz.MixWorkspaceTest do
       end
 
     assert error.message =~ "unknown tasks.test config key :argz"
-    assert error.message =~ "acquire, args, color, env, evidence"
+    assert error.message =~ "args, color, env, evidence"
+    assert error.message =~ "preflight?"
   end
 
   test "unknown top-level workspace config keys are rejected" do
@@ -212,13 +208,15 @@ defmodule Blitz.MixWorkspaceTest do
       end
 
     assert error.message =~ "unknown workspace config key :paralelism"
-    assert error.message =~ "dependencies, inputs, isolation, projects, root, tasks"
+    assert error.message =~ "inputs, isolation, projects, root, tasks"
   end
 
   test "normalized workspace maps stay accepted on re-entry" do
     workspace = MixWorkspace.load!(blitz_workspace: workspace_config("/tmp/workspace"))
     assert workspace == MixWorkspace.load!(workspace)
-    assert workspace.tasks.test.resources == %{}
+
+    assert Blitz.Command.demand!("mix", workspace.tasks.test.args, workspace.tasks.test.resources).cpu ==
+             2
   end
 
   test "obsolete workspace scheduling configuration is rejected" do
@@ -236,7 +234,7 @@ defmodule Blitz.MixWorkspaceTest do
       workspace =
         workspace_config(root,
           tasks: [
-            deps_get: [args: ["deps.get"]],
+            deps_get: [args: ["deps.get"], preflight?: false],
             compile: [args: ["compile"], mix_env: :inherit]
           ]
         )
@@ -256,7 +254,7 @@ defmodule Blitz.MixWorkspaceTest do
         workspace_config(root,
           projects: ["apps/demo"],
           tasks: [
-            deps_get: [args: ["deps.get"]],
+            deps_get: [args: ["deps.get"], preflight?: false],
             probe_env: [
               args: [
                 "run",
@@ -265,7 +263,8 @@ defmodule Blitz.MixWorkspaceTest do
                 "-e",
                 "IO.puts(\"ENV=\" <> to_string(Mix.env()))"
               ],
-              mix_env: "prod"
+              mix_env: "prod",
+              preflight?: false
             ]
           ]
         )
@@ -312,6 +311,77 @@ defmodule Blitz.MixWorkspaceTest do
     end)
   end
 
+  @tag :ansi_regression
+  test "inherits ANSI colors for workspace mix test without a color flag" do
+    with_tmp_workspace(fn root ->
+      workspace = ansi_workspace(root)
+
+      with_ansi(true, fn ->
+        output = capture_io(fn -> assert :ok = MixWorkspace.run!(workspace, :test, []) end)
+
+        assert output =~ "==> .: mix test\n"
+        assert output =~ ". | \e[33mansi probe\e[0m"
+        assert output =~ ". | \e[32m."
+      end)
+    end)
+  end
+
+  @tag :ansi_regression
+  test "retains inherited ANSI in streamed mix output, result tails and logs" do
+    with_tmp_workspace(fn root ->
+      workspace = ansi_workspace(root)
+      [%{commands: [command]}] = MixWorkspace.plan(workspace, :test)
+      output_path = Path.join(root, "command.log")
+      command = %{command | output_path: output_path}
+
+      with_ansi(true, fn ->
+        output =
+          capture_io(fn ->
+            assert [[result]] = Blitz.run!([%{commands: [command]}], prefix_output?: false)
+            assert result.command == "mix"
+            assert result.args == ["test"]
+            assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
+          end)
+
+        assert output =~ "\e[33mansi probe\e[0m"
+        assert output =~ "\e[32m."
+        assert File.read!(output_path) =~ "\e[33mansi probe\e[0m"
+        assert File.read!(output_path) =~ "\e[32m."
+      end)
+    end)
+  end
+
+  @tag :ansi_regression
+  test "does not force ANSI for non-ANSI parents, no-color flags or quiet runs" do
+    with_tmp_workspace(fn root ->
+      workspace = ansi_workspace(root)
+
+      cases = [{false, [], true}, {true, ["--no-color"], true}, {true, [], false}]
+
+      for {ansi?, args, emit?} <- cases do
+        [%{commands: [command]}] = MixWorkspace.plan(workspace, :test, args)
+
+        with_ansi(ansi?, fn ->
+          output =
+            capture_io(fn ->
+              assert [[result]] =
+                       Blitz.run!([%{commands: [command]}], announce?: false, emit_output?: emit?)
+
+              assert "ansi probe" in result.output_tail
+              refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
+            end)
+
+          if emit? do
+            assert output =~ ". | ansi probe"
+            refute output =~ "\e["
+          else
+            assert output == ""
+          end
+        end)
+      end
+    end)
+  end
+
   test "generic mix task can run multiple workspace stages in one process" do
     with_tmp_workspace(fn root ->
       File.mkdir_p!(Path.join(root, "lib"))
@@ -332,7 +402,7 @@ defmodule Blitz.MixWorkspaceTest do
               app: :sample_workspace,
               version: "0.1.0",
               elixir: "~> 1.18",
-              deps: [{:blitz, path: #{inspect(File.cwd!())}, runtime: false}],
+              deps: [{:blitz, path: #{inspect(File.cwd!())}}],
               blitz_workspace: [
                 root: __DIR__,
                 projects: ["."],
@@ -378,7 +448,7 @@ defmodule Blitz.MixWorkspaceTest do
       root: root,
       projects: [".", "apps/*"],
       tasks: [
-        deps_get: [args: ["deps.get"]],
+        deps_get: [args: ["deps.get"], preflight?: false],
         format: [args: ["format"]],
         compile: [args: ["compile", "--warnings-as-errors"]],
         test: [args: ["test"], mix_env: "test", color: true],
@@ -391,6 +461,32 @@ defmodule Blitz.MixWorkspaceTest do
     Keyword.merge(config, overrides)
   end
 
+  defp ansi_workspace(root) do
+    create_mix_project!(root, ".", tests?: true)
+
+    File.write!(
+      Path.join(root, "mix.exs"),
+      ~s|\nIO.puts(:stderr, IO.ANSI.format([:yellow, "ansi probe"]))\n|,
+      [:append]
+    )
+
+    workspace_config(root,
+      projects: ["."],
+      tasks: [test: [args: ["test"], mix_env: "test"]]
+    )
+  end
+
+  defp with_ansi(enabled?, fun) do
+    previous = IO.ANSI.enabled?()
+    Application.put_env(:elixir, :ansi_enabled, enabled?)
+
+    try do
+      fun.()
+    after
+      Application.put_env(:elixir, :ansi_enabled, previous)
+    end
+  end
+
   defp test_database_env(%{project_path: project_path}) do
     [
       {"PGDATABASE",
@@ -400,8 +496,8 @@ defmodule Blitz.MixWorkspaceTest do
 
   defp with_tmp_workspace(fun) do
     root =
-      File.cwd!()
-      |> Path.join("tmp/blitz_workspace_#{System.unique_integer([:positive])}")
+      System.tmp_dir!()
+      |> Path.join("blitz_workspace_#{System.unique_integer([:positive])}")
 
     File.rm_rf!(root)
     File.mkdir_p!(root)

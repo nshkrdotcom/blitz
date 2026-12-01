@@ -46,5 +46,6 @@ samples, and retain the entire series. Use paired alternating order, at least
 seven independent repetitions (more when variance is high), medians and spread.
 Do not time fixture creation, compilation of the library, or reset work unless
 that is the explicit scenario. Reset equivalent fixture states before every
-cold/dirty/forced sample; preserve evidence for warm samples. No performance
+cold/dirty/forced sample; preserve evidence for warm samples and compare historical return-to-state
+reuse with equivalent fixtures. No performance
 claim follows merely from a smaller source tree.

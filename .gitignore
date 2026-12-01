@@ -28,5 +28,5 @@ blitz-*.tar
 # Operator-owned Mix Workspace Ops overlays.
 /.mix_workspace_ops/
 
-# Invocation-owned evidence and local QC logs.
-.blitz/
+# Local Impact evidence.
+/.blitz/

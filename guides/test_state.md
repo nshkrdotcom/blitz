@@ -1,68 +1,66 @@
 # Test state
 
-The store is a local current-pass index, not a cache of build products or a
-history database. Default path: `.blitz/evidence` beneath the workspace root.
-`store_dir:` (or `--store-dir`) selects a dedicated, initially empty directory.
-Blitz refuses to adopt arbitrary preexisting data. Existing stores from other
-implementations are not migrated; choose a clean directory after validating the
-location. Keep the store local, trusted and ignored by source control.
+Blitz memoizes verified task outcomes, not build artifacts. Its compact default
+store is `.blitz/state`; `--store-dir` selects another directory. The store uses
+one fresh format. Older data is neither read nor migrated. Do not point a new
+store at unrelated existing files. No environment variable selects retention,
+store locations or scheduling policy.
 
-One invocation owns the store via an atomic lock-directory creation. A readable
-owner marker contains the OS PID, BEAM PID and random ownership token. Concurrent
-Impact owners fail rather than wait or silently take over. Each project/task has
-one atomically renamed ASCII digest record, overwritten by a new successful
-identity. No external terms are decoded. A malformed or missing record is a miss.
-A writer fences all other Impact work and removes the current pass index. A real
-validation revokes its own prior pass before observation and execution.
+```text
+.blitz/state/
+  .blitz-state            ownership marker
+  lock/                   present while an Impact writer owns the store
+  states/<digest>.json    latest outcome for that exact task identity
+  baseline.json           latest verified clean-baseline entries
+  manifests/<digest>.json verified clean-pipeline summary and state references
+  results.ndjson          optional audit stream
+  commits/<commit>.ndjson optional per-commit audit stream
+```
 
-## Input identity and boundaries
+Every exact digest has one authoritative state record. Passes are revoked
+before a new attempt and written atomically after stable, successful validation.
+Failed/unverified outcomes and missing or malformed records cannot authorize
+reuse. A baseline or pipeline manifest references the same records; neither
+can resurrect a revoked pass. Historical exact states remain available for
+A-to-B-to-A reuse. Resource estimates are no longer semantic input identities.
 
-The SHA-256 identity includes command id, executable, exact arguments, cwd,
-effective inherited environment plus overrides, prerequisites, declared required
-outputs, evidence key and mapper semantic key; the transitive declared local
-project closure; workspace conventional configuration and extra paths; per-task
-extra paths; executable bytes and conventional asdf selection files. Environment
-values enter the digest only and are not stored as a plaintext inventory.
+An exclusive lock protects cooperating Impact writers and pruning. Other
+processes may still mutate source files, and ordinary Blitz execution is not a
+workspace-wide lock. If a process is forcibly terminated and leaves a lock,
+remove it only after confirming the prior writer and any external work are no
+longer active. The lock is intentionally not a PID-tracking or recovery service.
 
-Project trees include untracked files and ordinary content, not just Git diffs.
-The project-root generated entries `.git`, `.blitz`, `_build`, `deps`, and `doc`
-are omitted from the implicit source tree. Nested known project roots are hashed
-through the declared dependency closure, not accidentally through the parent.
-The evidence store itself is excluded. Explicit input paths can include generated
-and external state. Input files are streamed; file metadata and directory entries
-are checked for observable mutation. Missing declared files, inaccessible files,
-unsupported special files or internal symlinks prevent a reusable pass. Explicit
-roots may resolve a symlink, and that resolved identity enters the hash.
+## Retention and pruning
 
-Conventional workspace inputs: `mix.exs`, `mix.lock`, `config`, `.formatter.exs`,
-`.credo.exs`, `.tool-versions` (presence or absence included). Tool discovery
-hashes resolved executable files, the controlling BEAM's version and relevant
-asdf selection files. It does not invoke a toolchain merely to identify it or
-infer the target behind an arbitrary shim. You must declare opaque actual
-installation state, remote dependency content, dynamically loaded files,
-external services/data and other nonstandard semantics, or omit `evidence` and
-always execute. No automatic arbitrary Mix dependency discovery, package-source
-attestation or external database snapshot. Complete declared inputs are the
-consumer's responsibility. Broad source hashing may conservatively invalidate
-on changes that do not affect a particular task.
+Compact mode keeps exact outcome records without append streams. Audit mode
+(`--retention audit`) adds complete outcome metadata, including captured
+failure tails and optional per-commit logs. Compact invocation removes audit
+artifacts in the owned store. Use the prune task to remove stale manifest hints
+and compact artifacts without discarding useful historical passes:
 
-This contract assumes a trusted stable workspace and truthful, synchronous
-read-only tasks. A command must finish its validation work before it exits.
-It is not an adversarial filesystem snapshot, cannot detect all change-and-
-restore races (including ABA within file timestamp granularity), and cannot
-coordinate writes by unrelated processes. Required output checks establish
-presence only. An ordinary workspace invocation does not read or revoke passes.
-Do not use old evidence after an ordinary failed authoritative validation; use
-Impact force or discard the pass index. Separate writable invocations are not
-safe merely because they use different store directories.
+```sh
+mix blitz.test_state.prune
+mix blitz.test_state.prune --store-dir /tmp/blitz-state
+```
 
-## Recovery
+Explicit store pruning can retain a chosen subset of task/pipeline digests.
+To intentionally discard all evidence, remove the owned store when no writer
+is active. Never remove an arbitrary consumer directory as part of migration.
 
-After an abnormal owner death a lock can remain. Do not automatically remove it.
-First establish that the owner, its external work, and any other writers
-have stopped. Inspect the dedicated store and owner marker; discard the
-entire `passes` directory, then remove `lock`. Re-run validation; never recover
-or reuse possibly in-flight pass files. Temporary files, if left behind, are
-ignored. Atomic rename is not a power-loss durability guarantee; there is no
-fsync-based transaction log. After uncertain filesystem recovery discard all
-passes. The format is private and has no compatibility or migration promise.
+## Evidence identity and boundaries
+
+Identity includes actual mapped argv, cwd, effective child environment (hashed,
+not stored in plaintext), executable/toolchain observations, configured task
+semantics, workspace invalidators, the task's source profile, discovered
+transitive dependencies, lock/materialization state and declared inputs.
+Implementation identity invalidates evidence when relevant observation code
+changes. Standard asdf selection files are included; arbitrary custom wrappers
+or tool installations may need explicit input declarations.
+
+Before/after observations detect observable changes, not all possible
+change-and-restore races. Git-ignored custom inputs and generated outputs are
+not automatically all task inputs. Required paths must exist for skip and
+publication, and materialization checks are not a cryptographic package
+provenance verifier. Keep normal Mix dependency acquisition configured and
+use explicit inputs/outputs for nonconventional state. Unknown inputs prevent
+reuse; they do not silently turn into an empty dependency list.

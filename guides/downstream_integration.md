@@ -1,57 +1,59 @@
 # Downstream integration
 
-Declare Blitz as a tooling dependency. Use one stage plan, not per-project
-nested runner invocations. `Blitz.command/1` accepts an explicit executable and
-argv, resources, id, cwd, environment overrides, required paths and optional
-output path. `Blitz.run!/2` raises on failure; `Blitz.run/2` returns grouped actual
-results and a structured error. Commands of one id are ordered; for a global
-barrier, use separate completed invocations. Avoid write conflicts on shared
-build/dependency directories.
+Use a sibling path dependency while developing Blitz and its consumer together:
 
-A controlling Mix project supplies `:blitz_workspace` in `project/0`, or callers
-pass the equivalent keyword/map to `Blitz.MixWorkspace.plan/3`, `run!/4`, or
-`Impact.run!/4`. Workspace keys: `root`, `projects`, `tasks`, `isolation`,
-`dependencies`, `inputs`. Projects can be paths or globs; only directories
-containing `mix.exs` are selected. Physical aliases within the selection are
-rejected. `projects` defaults to `["."]`; `root` defaults to cwd.
+```elixir
+{:blitz, path: "../blitz", runtime: false}
+```
 
-Task keys: `args` (required), `mix_env`, `color`, `env`, `resources`, `acquire`,
-`requires`, `read_only?`, `evidence`, `inputs`, `required_outputs`. Unknown keys
-are rejected. `mix_env: :inherit` uses the controlling `Mix.env()`. Explicit
-`color: true` appends `--color` unless a color flag is already present. No
-implicit color rewrite. `env` may be a map/list, a unary callback, or an MFA
-whose first argument is a context with `project_path`, `project_root`, `root`,
-`task`, and `task_config`. Explicit `nil` removes an inherited variable.
+After coordinated validation and publication of Blitz, replace the path with
+`{:blitz, "~> 0.6.0", runtime: false}` and resolve the published version. Ensure
+the consumer recompiles the local Blitz dependency when the sibling changes.
+Blitz does not choose dependency sources. Existing explicit operator overlays
+remain the responsibility of their owning tool and are fingerprinted by impact CI.
 
-Isolation keys: `deps_path` and `build_path` (default true), `hex_home` (default
-nil, share normal Hex cache), `unset_env` (default `["HEX_API_KEY"]`). They use
-only standard Mix/Hex process environment semantics: `MIX_ENV`, `MIX_DEPS_PATH`,
-`MIX_BUILD_PATH`, optional `HEX_HOME`, and explicit unsets. Callback overrides are
-applied last. No global environment mutation or Blitz-specific variable is
-needed. The caller is responsible for environments with external mutable inputs,
-including database names, credentials and cache paths. `hashed_project_name/3`
-can derive a byte-bounded project-local name. Do not pass secrets as command
-arguments when announcements/logs may be visible.
+## Consumer CI
 
-`acquire: :task` names one configured acquisition task; it cannot recursively
-acquire. It runs for each selected project, followed by the actual requested
-command of that id. `requires` checks the declared materialization paths, not
-provenance; configure acquisition to verify lock/checkouts as necessary. For
-Impact, declare the complete dependency graph and input contract or do not opt
-into evidence. Ordinary execution never opens evidence stores.
+Keep the consumer's familiar `mix ci` entry point. It should construct the
+correct stage plan and let Blitz schedule it. Commands sharing an id across
+stages must really depend on one another. Different ids must be safe to overlap;
+Blitz does not infer shared mutable files, ports, databases or application state.
+A consumer with independent test shards normally needs only one stage:
 
-## CLI
+```elixir
+commands = for {id, files} <- shards do
+  Blitz.command(id: id, command: "mix", args: ["test" | files],
+    cd: project_root, resources: [cpu: 2, memory_mib: 768])
+end
 
-Both Mix tasks accept `--blitz-cpu`, `--blitz-memory-mib`,
-`--blitz-memory-wait-timeout` (milliseconds), and
-boolean pairs `--blitz-fail-fast` / `--no-blitz-fail-fast`, `--blitz-announce` /
-`--no-blitz-announce`, `--blitz-emit-output` / `--no-blitz-emit-output`, and
-`--blitz-prefix-output` / `--no-blitz-prefix-output`. Unknown reserved flags are
-errors. Impact accepts `--force` (`-f`), `--dry-run`, `--explain`, `--store-dir`.
-Use `--` before child arguments to prevent interception. Options take explicit
-values; no environment defaults. A direct `run!` workspace invocation defaults
-to fail-fast; raw runs default to continuing independent work.
+Blitz.run!([%{commands: commands}])
+```
 
-There are no adapters, legacy flags, historical manifest authorities, or
-retention/prune tasks. Replace obsolete configuration rather than translating it
-inside Blitz.
+If a shell script prepares isolation before invoking Mix, declare that wrapper's
+real workload demand rather than treating it as a tiny shell command. Remove
+repo-local worker-count heuristics, CPU-slot allocators and `max_concurrency`
+settings. Do not remove necessary build/dependency isolation or release gates.
+Budget ceilings are exceptional limits, not machine-class presets.
+
+For workspace pipelines, call `Blitz.MixWorkspace.Impact.run_many!/3` with the
+ordered task families and explicit task options. `command_mapper` can adapt
+commands to consumer wrappers; `only_projects` can select project subsets.
+The mapper must preserve project ids and provide resource estimates for the
+actual workload. For exact validation, use `force: true` or non-impact execution.
+Blitz performs automatic acquisition for conventional missing materialization
+and checks dependency presence before reusing acquisition evidence. Preserve
+the configured `deps_get` task and `preflight?` control. Additional custom
+outputs or inputs can be declared where a task needs them; do not duplicate
+the Mix dependency graph. Use `--` before child-only flags in Impact CLI calls.
+Ordinary workspace runs remain non-authoritative for Impact evidence; use
+Impact for validation whose successful outcome should be reusable.
+
+## Validation
+
+Check a clean and dirty workspace, per-project isolation, source-overlay
+invalidation, forced execution, correct failure propagation, and one full
+consumer workload. Record wall time and memory pressure when comparing scheduling
+policies. Do not infer speedup from the configured CPU count. A single actual
+consumer run after integration is more useful than repeated synthetic release
+qualifications. See [Resource scheduling](resource_scheduling.md) for limitations
+on advisory admission, timeouts and estimated memory.
