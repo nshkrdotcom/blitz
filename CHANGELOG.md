@@ -19,13 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   execution deadlines and memory wait deadlines, with exact child argument
   passthrough. Retain Impact base/head, explanation, force and retention controls.
 - Support explicit prerequisite paths, additional evidence inputs, semantic
-  identities and required outputs as optional extensions to automatic discovery.
+  identities, required outputs and optional inherited-environment input scopes
+  as extensions to automatic discovery.
 - Add native comparative benchmark tooling and focused regression coverage.
 
 ### Changed
 
 - Keep a single static stage scheduler; skip verified commands before resource
-  admission and recheck inputs at actual execution readiness. Ordinary workspace
+  admission. Hand immediate dirty observations to the admitted worker, discard
+  observations across admission waits, and stop manifest verification at the
+  first mismatch. Ordinary workspace
   execution does not use Impact evidence or isolated project inspection.
 - Separate subprocess execution from scheduling. Resolve the executable against
   the child's working directory and effective PATH, preserve exact argv and
@@ -37,19 +40,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when those tools are absent. No third-party runtime dependency is introduced.
 - Discover conventional literal Mix dependencies without evaluating project code
   in the coordinator. Evaluate dynamic project configuration in a fresh child
-  only when Impact needs it. Check locked dependency presence and observe
-  transitive path inputs and materialized dependency contents.
+  only when Impact needs it. Bound dynamic inspection time, output consumption
+  and response size; propagate unknown discovery without granting reuse.
+  Check locked dependency presence and observe transitive path inputs and
+  materialized dependency contents.
 - Read project source bytes once per observation and share content digests
   across task profiles. Use deterministic term hashing and OTP crypto.
 - Revoke exact passing evidence before execution and publish only after a
   successful command with stable, known inputs and present prerequisites and
   outputs. A baseline or manifest is a hint, not an independent skip authority.
   Keep historical exact passes across source changes; verify current command
-  identity before using a clean-pipeline manifest. Fence actual writer stages
-  without clearing unrelated historical passes indiscriminately.
+  identity before using a clean-pipeline manifest. Use actual task semantics
+  for both reuse and writer fencing; reclassify following writer boundaries,
+  serialize opaque writers, and reject unexpected writers in shared batches.
+  Do not clear unrelated historical passes indiscriminately.
 - Use an exclusively owned, atomically written JSON state store with exact
-  digest records, optional audit streams and explicit pruning. **Breaking:**
-  the new store at `.blitz/state` does not read or migrate older evidence.
+  digest records, optional audit streams and explicit pruning. Keep configurable
+  recent passing states per project/task and valid manifests during pruning;
+  remove invalid references without resurrecting revoked evidence. **Breaking:**
+  the fresh store at `.blitz/state` does not read or migrate older evidence.
 
 ### Removed
 

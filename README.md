@@ -124,7 +124,9 @@ have passing coverage. `Blitz.MixWorkspace.Impact.run_many!/3` plans multiple
 families and checks reusable evidence at command readiness. Blitz automatically
 discovers local dependencies and applies task-specific input profiles; no
 duplicate dependency graph or mandatory semantic key is needed for conventional
-Mix tasks. Exact historical passes, clean baselines and verified pipeline
+Mix tasks. Dynamic discovery is isolated and bounded; unknown or aliased
+commands are conservatively fenced unless their validation semantics are
+established. Exact historical passes, clean baselines and verified pipeline
 manifests remain available. A failed or interrupted attempt cannot resurrect a
 revoked pass through a baseline or manifest. Ordinary workspace execution does
 not enter the evidence path. See the
@@ -133,7 +135,10 @@ not enter the evidence path. See the
 
 Use `mix blitz.workspace test --blitz-cpu 1.5 -- --seed 0` to set a runner
 ceiling without rewriting child arguments. The new evidence store starts at
-`.blitz/state`; older evidence data is not read or migrated.
+`.blitz/state`; older evidence data is not read or migrated. Use
+`mix blitz.test_state.prune` to bound retained historical passes and manifests.
+For custom tasks, optional `env_inputs` scopes inherited environment identity
+without changing the environment delivered to the command.
 
 ## Breaking changes from 0.4.x
 

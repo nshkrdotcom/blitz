@@ -13,25 +13,52 @@ defmodule Blitz.MixWorkspace.ProjectState do
     runner = Map.new(Keyword.get(opts, :runner, [])) |> Map.put_new(:emit_output?, true)
     env = effective_env(command, runner)
     command = %{command | env: ProcessExecution.child_env(command, runner), cd: root}
+    deadline = DependencyState.deadline(Map.get(runner, :timeout, :infinity))
+    discovery = DependencyState.observe_until(root, command, deadline)
+
+    aliases =
+      case discovery do
+        {:ok, observation} -> observation.aliases
+        :unknown -> DependencyState.literal_aliases(root)
+      end
+
+    semantics = semantics(command, config, task, aliases)
+
+    profile =
+      case semantics do
+        {_, family} -> family
+        :writer -> :unknown
+      end
+
     state = FileFingerprint.project(root, ".", store.root)
 
     {dependency, graph, dependency_known?, materialized?} =
-      dependencies(workspace, command, task, store, state, project_paths, opts)
+      dependencies(
+        workspace,
+        command,
+        profile,
+        store,
+        state,
+        project_paths,
+        opts,
+        discovery,
+        deadline
+      )
 
     inputs = additional_inputs(workspace, command, config, store)
     tools = toolchain(command, env)
-    aggregate = aggregate_docs(workspace, command, task, store, opts)
+    aggregate = aggregate_docs(workspace, command, profile, store, opts, project_paths)
 
     identity = %{
       project: command.id,
       task: task,
       argv: [command.command | command.args],
       cwd: root,
-      env: Hash.hash("environment", env),
+      env: Hash.hash("environment", environment_identity(command, config, env)),
       requires: command.requires,
       required_outputs: config.required_outputs,
-      semantics: config.evidence,
-      project_inputs: task_inputs(state, task),
+      semantics: {semantics, config.evidence, config.env_inputs},
+      project_inputs: task_inputs(state, profile),
       dependency_inputs: dependency,
       additional_inputs: inputs,
       aggregate_docs: aggregate,
@@ -45,13 +72,14 @@ defmodule Blitz.MixWorkspace.ProjectState do
     %{
       hash: Hash.hash("task inputs", identity),
       project_task_hash:
-        Hash.hash("project task", {task_inputs(state, task), dependency, inputs, aggregate}),
+        Hash.hash("project task", {task_inputs(state, profile), dependency, inputs, aggregate}),
       env_hash: identity.env,
       graph: graph,
       known?: known?,
       materialized?: materialized?,
       outputs?: outputs_present?(command, config),
-      reusable?: reusable?(command, config, task, dependency)
+      reusable?: semantics != :writer and dependency != :unknown,
+      semantics: semantics
     }
   rescue
     _error in [ArgumentError, File.Error, ErlangError, FunctionClauseError, KeyError] ->
@@ -63,7 +91,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
         known?: false,
         materialized?: false,
         outputs?: false,
-        reusable?: false
+        reusable?: false,
+        semantics: :writer
       }
   end
 
@@ -74,11 +103,80 @@ defmodule Blitz.MixWorkspace.ProjectState do
     end)
   end
 
-  defp dependencies(workspace, command, task, store, state, project_paths, opts) do
+  # Restrict inherited inputs only under an explicit task contract. All
+  # explicit child overrides/removals and standard toolchain/loader settings
+  # remain in identity, regardless of the optional inherited allowlist.
+  defp environment_identity(_command, %{env_inputs: :all}, env), do: env
+
+  defp environment_identity(command, %{env_inputs: names}, env) do
+    required =
+      names ++
+        Enum.map(command.env, &elem(&1, 0)) ++
+        [
+          "PATH",
+          "PATHEXT",
+          "HOME",
+          "USERPROFILE",
+          "SHELL",
+          "LANG",
+          "LANGUAGE",
+          "LC_ALL",
+          "TZ",
+          "ERL_LIBS",
+          "ERL_AFLAGS",
+          "ERL_FLAGS",
+          "ERL_ZFLAGS",
+          "CC",
+          "CXX",
+          "CFLAGS",
+          "CPPFLAGS",
+          "LDFLAGS",
+          "LIBRARY_PATH",
+          "CPATH",
+          "PKG_CONFIG_PATH",
+          "MAKEFLAGS"
+        ]
+
+    present =
+      Enum.filter(Map.keys(env), fn name ->
+        name in required or
+          String.starts_with?(
+            name,
+            [
+              "MIX_",
+              "HEX_",
+              "ELIXIR_",
+              "ERL_",
+              "ERLANG_",
+              "ASDF_",
+              "REBAR_",
+              "LC_",
+              "LD_",
+              "DYLD_"
+            ]
+          )
+      end)
+
+    # Include absent explicit/declared variables as nil so removal and empty
+    # strings are distinct, and a newly present relevant variable invalidates.
+    Map.new(Enum.uniq(required ++ present), &{&1, Map.get(env, &1)})
+  end
+
+  defp dependencies(
+         workspace,
+         command,
+         task,
+         store,
+         state,
+         project_paths,
+         opts,
+         discovery,
+         deadline
+       ) do
     # Format and Credo retain their released granular file profiles, while
     # still observing project declaration/alias information. Dependency-
     # sensitive tasks include the automatically discovered transitive closure.
-    case DependencyState.observe(command.cd, command) do
+    case discovery do
       {:ok, observation} ->
         if task not in [:format, :credo] do
           material = materialized_inputs(observation, task, store)
@@ -94,7 +192,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
               observation,
               task,
               store,
-              project_paths
+              project_paths,
+              deadline
             )
 
           lock_identity =
@@ -129,7 +228,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
     end
   end
 
-  defp closure(_, [], nodes, graph, known?, materialized?, _, _, _, _),
+  defp closure(_, [], nodes, graph, known?, materialized?, _, _, _, _, _),
     do: {nodes, graph, known?, materialized?}
 
   defp closure(
@@ -142,7 +241,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
          resolution,
          task,
          store,
-         project_paths
+         project_paths,
+         deadline
        ) do
     path = Path.expand(path)
     physical = MixWorkspace.canonical_path(path)
@@ -164,10 +264,11 @@ defmodule Blitz.MixWorkspace.ProjectState do
         resolution,
         task,
         store,
-        project_paths
+        project_paths,
+        deadline
       )
     else
-      case discovery || DependencyState.observe(path, command) do
+      case discovery || DependencyState.observe_until(path, command, deadline) do
         {:ok, observed} ->
           children = for dep <- observed.declarations, dep.path, do: dep
           # A path dependency is resolved by the consuming project's lock
@@ -200,7 +301,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
             resolution,
             task,
             store,
-            project_paths
+            project_paths,
+            deadline
           )
 
         :unknown ->
@@ -214,7 +316,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
             resolution,
             task,
             store,
-            project_paths
+            project_paths,
+            deadline
           )
       end
     end
@@ -292,9 +395,9 @@ defmodule Blitz.MixWorkspace.ProjectState do
     Enum.all?(inputs, fn {_, value} -> FileFingerprint.known?(value) and value != :missing end)
   end
 
-  defp aggregate_docs(workspace, command, :docs, store, opts) do
+  defp aggregate_docs(workspace, command, :docs, store, opts, project_paths) do
     if command.id in Keyword.get(opts[:impact_policy] || [], :aggregate_docs_projects, []) do
-      Enum.map(MixWorkspace.project_paths(workspace), fn path ->
+      Enum.map(project_paths, fn path ->
         state = FileFingerprint.project(workspace.root, path, store.root)
         {path, if(state.known?, do: state.docs_hash, else: {:unknown, :docs_inputs})}
       end)
@@ -303,7 +406,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
     end
   end
 
-  defp aggregate_docs(_, _, _, _, _), do: []
+  defp aggregate_docs(_, _, _, _, _, _), do: []
 
   defp toolchain(command, env) do
     names =
@@ -353,23 +456,57 @@ defmodule Blitz.MixWorkspace.ProjectState do
       Enum.all?(config.required_outputs, &File.exists?(Path.expand(&1, command.cd)))
   end
 
-  defp reusable?(_command, %{read_only?: false}, _task, _), do: false
-  defp reusable?(_command, _config, _task, :unknown), do: false
+  # The same classifier governs stage fencing and evidence reuse. A semantic
+  # key by itself does not assert that a custom command is nonmutating.
+  @families %{
+    "deps.get" => :deps_get,
+    "compile" => :compile,
+    "test" => :test,
+    "format" => :format,
+    "credo" => :credo,
+    "dialyzer" => :dialyzer,
+    "docs" => :docs
+  }
 
-  defp reusable?(command, config, _task, dependency) do
+  def semantics(_command, %{read_only?: false}, _task, _aliases), do: :writer
+
+  def semantics(command, config, task, aliases) do
     case {Path.basename(command.command), command.args} do
-      {"mix", [task | args]} ->
-        declared? = config.read_only? == true or not is_nil(config.evidence)
+      {"mix", [name | args]} ->
+        family = @families[name]
+        declared? = config.read_only? == true
 
-        known_task? =
-          task in ["deps.get", "compile", "test", "format", "credo", "dialyzer", "docs"]
+        conventional? =
+          not is_nil(family) and is_list(aliases) and
+            not overridden?(name, aliases)
 
-        (declared? or (known_task? and task not in dependency.aliases)) and
-          (task != "format" or check_formatted?(args))
+        cond do
+          name == "format" and not check_formatted?(args) -> :writer
+          name == "deps.get" and (declared? or conventional?) -> {:acquisition, :deps_get}
+          conventional? -> {:validation, family}
+          declared? -> {:validation, family || :unknown}
+          true -> :writer
+        end
+
+      _ when config.read_only? == true and task == :deps_get ->
+        {:acquisition, :deps_get}
+
+      _ when config.read_only? == true ->
+        {:validation, task}
 
       _ ->
-        true
+        :writer
     end
+  end
+
+  defp overridden?(name, aliases) do
+    Enum.any?(aliases, fn alias_name ->
+      alias_name == name or
+        alias_name in ["loadpaths", "deps.loadpaths", "loadconfig", "app.config"] or
+        (name in ["compile", "test", "credo", "dialyzer", "docs"] and
+           (alias_name == "compile" or alias_name == "app.start" or
+              String.starts_with?(alias_name, "compile.")))
+    end)
   end
 
   def check_formatted?(args) do

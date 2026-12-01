@@ -9,13 +9,18 @@
   evidence are core workspace features. Additional contracts are optional
   extensions. Exact passing evidence is authoritative; revoke before work and
   publish only verified success. Ordinary execution does not use evidence.
+  Bound isolated discovery, classify actual command semantics consistently for
+  reuse and writer fencing, and never retain observations across admission waits.
+  Preserve historical reuse; prune explicitly rather than scanning on every run.
 - Resource estimates describe demand, not developer machines. Keep CPU/memory
   sizing in Resources, use explicit options, and do not claim kernel isolation.
   Preserve deadlines, conditional process supervision, exact argv and output.
   No new mandatory external runtime utilities or third-party runtime deps.
 - No Blitz-specific environment variables or global environment mutations.
   Read the effective environment only where needed for child execution and
-  evidence identity. Do not use it for scheduling or store defaults.
+  evidence identity. Do not use it for scheduling or store defaults. Default to
+  complete effective environment identity; an explicit task input scope may
+  narrow inherited inputs but must never silently omit child overrides.
 - Preserve behavioral tests, use observable synchronization for concurrency,
   and keep README, guides and changelog accurate. Keep historical release links.
 - Use native existing asdf installations (one Elixir 1.18 and one 1.20).

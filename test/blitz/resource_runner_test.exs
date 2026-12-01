@@ -112,6 +112,63 @@ defmodule Blitz.ResourceRunnerTest do
     end)
   end
 
+  test "ready observation is handed off only to an immediate launch" do
+    parent = self()
+    commands = [Gate.command("first", "first"), Gate.command("second", "second")]
+
+    policy = %{
+      skip: fn _, command ->
+        send(parent, {:observed, command.id})
+        {:run, {:observation, command.id}}
+      end,
+      run: fn _, command, prepared, execute ->
+        send(parent, {:prepared, command.id, prepared, self()})
+
+        if command.id == "first" do
+          receive do
+            :release -> :ok
+          after
+            10_000 -> raise "test synchronization expired"
+          end
+        end
+
+        execute.()
+      end
+    }
+
+    invocation =
+      Task.async(fn ->
+        Blitz.Runner.run(
+          [%{commands: commands}],
+          [budget: [cpu: 1], announce?: false, emit_output?: false],
+          policy
+        )
+      end)
+
+    assert_receive {:observed, "first"}, 5_000
+    assert_receive {:prepared, "first", {:observation, "first"}, worker}, 5_000
+    assert_receive {:observed, "second"}, 5_000
+    send(worker, :release)
+    assert_receive {:prepared, "second", nil, _}, 5_000
+    assert {:ok, [[%{id: "first"}, %{id: "second"}]]} = Task.await(invocation, 10_000)
+  end
+
+  test "a verified skip does not require a viable command resource reservation" do
+    command = Blitz.command(id: "skip", command: "not-needed", resources: [memory_mib: 512])
+
+    policy = %{
+      skip: fn _, _ -> {:skip, "already passed", %{covered?: true}} end,
+      run: fn _, _, _, _ -> flunk("a proven skip must not launch") end
+    }
+
+    assert {:ok, [[{:skip, "already passed", %{covered?: true}}]]} =
+             Blitz.Runner.run(
+               [%{commands: [command]}],
+               [budget: [cpu: 1, memory_mib: 1], announce?: false, emit_output?: false],
+               policy
+             )
+  end
+
   test "rejects obsolete worker-count controls and ambiguous stage ids" do
     command = Gate.command("a", "a")
     assert_raise ArgumentError, fn -> Blitz.run([%{commands: [command]}], max_concurrency: 1) end

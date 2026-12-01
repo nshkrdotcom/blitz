@@ -35,17 +35,23 @@ longer active. The lock is intentionally not a PID-tracking or recovery service.
 Compact mode keeps exact outcome records without append streams. Audit mode
 (`--retention audit`) adds complete outcome metadata, including captured
 failure tails and optional per-commit logs. Compact invocation removes audit
-artifacts in the owned store. Use the prune task to remove stale manifest hints
-and compact artifacts without discarding useful historical passes:
+artifacts in the owned store. Pruning keeps the 32 most recently published
+passing exact states per project/task and 64 valid pipeline manifests by
+default, removes nonpassing/malformed records and trims invalid baseline
+references. This is explicit maintenance, not a full-store scan on every run.
+Set the limits as needed; zero discards the corresponding retained index.
 
 ```sh
 mix blitz.test_state.prune
-mix blitz.test_state.prune --store-dir /tmp/blitz-state
+mix blitz.test_state.prune --keep-per-task 16 --keep-manifests 32
+mix blitz.test_state.prune --store-dir /tmp/blitz-state --retention audit
 ```
 
-Explicit store pruning can retain a chosen subset of task/pipeline digests.
-To intentionally discard all evidence, remove the owned store when no writer
-is active. Never remove an arbitrary consumer directory as part of migration.
+Audit pruning retains append logs; choose compact mode to remove them. Pass
+retention is per project/task, not a global disk quota. Audit streams can grow
+until explicitly compacted. To intentionally discard all evidence, remove the
+owned store when no writer is active. Never remove an arbitrary consumer
+directory as part of migration.
 
 ## Evidence identity and boundaries
 
@@ -55,7 +61,11 @@ semantics, workspace invalidators, the task's source profile, discovered
 transitive dependencies, lock/materialization state and declared inputs.
 Implementation identity invalidates evidence when relevant observation code
 changes. Standard asdf selection files are included; arbitrary custom wrappers
-or tool installations may need explicit input declarations.
+or tool installations may need explicit input declarations. The default
+`env_inputs: :all` is conservative. An optional list of inherited variable
+names narrows that part of identity under a caller-owned contract; explicit
+child environment values/removals and conventional toolchain, loader and locale
+variables remain included. This never changes the actual child environment.
 
 Before/after observations detect observable changes, not all possible
 change-and-restore races. Git-ignored custom inputs and generated outputs are

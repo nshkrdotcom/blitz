@@ -17,18 +17,33 @@ settings. Blitz discovers dependencies from Mix configuration, observes the
 local path closure and the lock/materialization state, and applies built-in
 input profiles. It does not require a second dependency graph. Literal Mix
 project definitions are read without evaluating them. Dynamic configuration is
-inspected in a fresh Elixir process with the command's effective environment;
-ordinary workspace runs do not launch that inspector. Unknown discovery or
-unreadable inputs prevent reuse, rather than implying no dependencies.
+inspected in a fresh Elixir process with the command's effective environment
+and task arguments; ordinary workspace runs do not launch that inspector.
+Each dependency observation shares a monotonic discovery budget of up to 15
+seconds across its dynamic child inspections, or the shorter finite runner
+`timeout`. Child output consumption and the JSON response size are limited
+(1 MiB and 8 MiB respectively). On failure, excess output or timeout, discovery
+is unknown, never an empty dependency list. The parent closes the port and
+its child-local watchdog halts normal BEAM code; this is not containment of
+arbitrary native code or detached children. The inspection budget is not an
+end-to-end pipeline or filesystem-I/O deadline.
 
 ## Decisions and pipelines
 
 `Blitz.MixWorkspace.Impact.run_many!/3` accepts ordered task families and
 optional per-task options. The common `runner:` options belong to the whole
-invocation. Tasks pipeline by project ID; independent IDs can overlap. Actual
-writer stages (including acquisition and mutating formatting) form boundaries
-between validation batches so subsequent decisions observe the resulting state.
-They do not indiscriminately clear every project's historical passes.
+invocation. Validation tasks pipeline by project ID; independent IDs can
+overlap. Stage classification and evidence eligibility use the same actual
+command semantics. Conventional acquisition forms its own batch, with distinct
+projects eligible to overlap. Unknown tasks, overridden aliases, mutating
+formatting and other opaque writers are fenced and serialized rather than
+allowed to overlap unrelated validations or each other. Project alias keys
+are checked without launching an extra inspection VM; if their shape cannot
+be established statically, that stage receives a conservative fence. Following
+a writer, later stages are classified again. If actual discovery reveals a
+writer in a batch already admitting validations, Blitz fails that command
+closed rather than executing it unsafely. Writers do not indiscriminately clear
+every project's historical passes.
 
 ```elixir
 Blitz.MixWorkspace.Impact.run_many!(workspace, [
@@ -42,8 +57,11 @@ Blitz.MixWorkspace.Impact.run_many!(workspace, [
 ], runner: [budget: [cpu: 2]])
 ```
 
-The ready command's exact identity is checked before skipping. Before actual
-execution its previous exact pass is revoked. A new pass requires a successful
+The ready command's exact identity is checked before skipping. A dirty
+observation can be handed directly to an immediately admitted worker; if
+admission is delayed, it is discarded and the worker observes again before
+execution. There is no retained observation cache. Before actual execution its
+previous exact pass is revoked. A new pass requires a successful
 exit, known matching before/after inputs, present dependency materialization,
 and required outputs. Failed, interrupted, or unverifiable work cannot create
 passing evidence. A prior exact historical state can be reused after returning
@@ -93,14 +111,23 @@ test: [args: ["test"], mix_env: :test,
 
 `requires` checks prerequisite paths at launch; `required_outputs` checks
 presence before reuse and after success. Workspace-level `inputs` extend every
-selected task. `evidence` supplies a semantic identity for an opaque task;
-`read_only?: true` explicitly asserts reusable validation semantics, and
-`read_only?: false` disables reuse and fences the writer. Unknown Mix aliases
-and unknown Mix tasks execute unless their semantics are explicitly established.
-An actual `mix format` writer never becomes a read-only check merely by adding
-an evidence key. An explicit command mapper must truthfully represent the
-configured task and its inputs. Mutable external services require a suitable
-explicit input or forced execution.
+selected task. `evidence` supplies a semantic identity for a task; it is not an assertion
+that the task is nonmutating. `read_only?: true` explicitly asserts validation
+semantics for custom tasks, aliases or opaque mapped commands;
+`read_only?: false` disables reuse and fences the writer. An actual mutating
+`mix format` is always a writer, including conflicting check-only flags.
+Conventional Mix task profiles are determined from the actual command, not
+just the workspace task name. A non-Mix mapper requires a truthful read-only
+contract to use the configured input profile. Custom task code, wrappers,
+plugins and mutable external services require appropriate additional inputs
+or forced execution.
+
+By default the entire effective child environment is hashed. If a consumer
+can establish which inherited variables affect its validation, it may narrow
+that identity explicitly, for example `env_inputs: ["DATABASE_URL"]`. Explicit
+child overrides/removals and conventional toolchain, loader and locale
+variables remain included. The actual child environment is unchanged. Do not
+omit inherited variables that dynamic configuration or commands may read.
 
 Ordinary runs do not publish or revoke Impact evidence. Consumers should use
 Impact for authoritative repeat validation. No evidence proves that an

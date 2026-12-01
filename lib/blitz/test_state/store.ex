@@ -3,7 +3,9 @@ defmodule Blitz.TestState.Store do
 
   alias Blitz.TestState.Hash
 
-  @marker "blitz task state\n"
+  @marker "blitz task evidence\n"
+  @keep_per_task 32
+  @keep_manifests 64
   defstruct [:root, retention: :compact]
 
   @type t :: %__MODULE__{root: String.t(), retention: :compact | :audit}
@@ -23,21 +25,25 @@ defmodule Blitz.TestState.Store do
 
   # One exact result index is authoritative. Neither a baseline nor a manifest
   # may turn a missing, malformed or revoked pass into successful coverage.
-  def covered?(store, digest) do
-    case read_record(store, digest) do
-      %{
-        "task_state_hash" => ^digest,
-        "status" => "passed",
-        "result_id" => id,
-        "project_path" => project,
-        "task" => task
-      } ->
-        valid_digest?(id) and is_binary(project) and is_binary(task)
+  def covered?(store, digest), do: pass_record?(read_record(store, digest), digest)
 
-      _ ->
-        false
-    end
+  defp pass_record?(
+         %{
+           "task_state_hash" => digest,
+           "status" => "passed",
+           "result_id" => id,
+           "project_path" => project,
+           "task" => task,
+           "recorded_at_us" => timestamp
+         },
+         expected
+       )
+       when digest == expected do
+    valid_digest?(digest) and valid_digest?(id) and is_binary(project) and
+      is_binary(task) and is_integer(timestamp)
   end
+
+  defp pass_record?(_, _), do: false
 
   defp read_record(store, digest) do
     if owned?(store) and valid_digest?(digest), do: read_json(record_path(store, digest))
@@ -51,9 +57,19 @@ defmodule Blitz.TestState.Store do
     record =
       record
       |> Map.put(:recorded_at, now())
+      |> Map.put(:recorded_at_us, System.system_time(:microsecond))
       |> then(&Map.put(&1, :result_id, Hash.hash("result", &1)))
 
-    index = Map.take(record, [:task_state_hash, :project_path, :task, :status, :result_id])
+    index =
+      Map.take(record, [
+        :task_state_hash,
+        :project_path,
+        :task,
+        :status,
+        :result_id,
+        :recorded_at_us
+      ])
+
     audit!(store, record)
     write_json!(record_path(store, digest), index)
     record
@@ -148,22 +164,31 @@ defmodule Blitz.TestState.Store do
   def write_pipeline_manifest!(store, %{pipeline_hash: digest} = manifest) do
     ensure_store!(store)
     unless valid_digest?(digest), do: raise(ArgumentError, "invalid pipeline digest")
+    manifest = Map.put(manifest, :recorded_at_us, System.system_time(:microsecond))
     write_json!(manifest_path(store, digest), manifest)
     manifest
   end
 
-  def passed_pipeline_manifest(store, digest) do
+  def pipeline_manifest(store, digest) do
     if owned?(store) and valid_digest?(digest) do
       case read_json(manifest_path(store, digest)) do
         %{
           "pipeline_hash" => ^digest,
           "status" => "passed",
           "task_state_hashes" => hashes,
-          "total_commands" => count
+          "total_commands" => count,
+          "recorded_at_us" => timestamp
         }
-        when is_list(hashes) and is_integer(count) and count >= 0 ->
-          if Enum.all?(hashes, &covered?(store, &1)),
-            do: {:ok, %{pipeline_hash: digest, total_commands: count, task_state_hashes: hashes}},
+        when is_list(hashes) and is_integer(count) and count >= 0 and is_integer(timestamp) ->
+          if Enum.all?(hashes, &valid_digest?/1),
+            do:
+              {:ok,
+               %{
+                 pipeline_hash: digest,
+                 total_commands: count,
+                 task_state_hashes: hashes,
+                 recorded_at_us: timestamp
+               }},
             else: :error
 
         _ ->
@@ -174,36 +199,96 @@ defmodule Blitz.TestState.Store do
     end
   end
 
-  # Keep exact historical coverage, including A -> B -> A. Compact mode has
-  # no append stream to compact. Explicit pruning may remove unwanted states;
-  # no ledger or manifest can resurrect them afterward.
+  # Pruning is explicit, not a tax on every Impact run. Keep recent exact
+  # successful states per project/task, so A -> B -> A remains useful.
+  # Nonpassing records are not reusable; their history belongs in audit mode.
   def prune!(store, opts \\ []) do
+    per_task = retention_limit!(opts, :keep_per_task, @keep_per_task)
+    manifests = retention_limit!(opts, :keep_manifests, @keep_manifests)
+    keep_states = if opts[:keep_task_state_hashes], do: MapSet.new(opts[:keep_task_state_hashes])
+    keep_pipelines = if opts[:keep_pipeline_hashes], do: MapSet.new(opts[:keep_pipeline_hashes])
     ensure_store!(store)
+    compact_audit!(store)
 
-    if store.retention == :compact do
-      compact_audit!(store)
+    record_paths(store)
+    |> Enum.flat_map(&prunable_pass(&1, keep_states))
+    |> Enum.group_by(fn {_, project, task, _} -> {project, task} end)
+    |> Enum.each(fn {_, records} ->
+      records
+      |> Enum.sort_by(fn {path, _, _, timestamp} -> {timestamp, path} end, :desc)
+      |> Enum.drop(per_task)
+      |> Enum.each(fn {path, _, _, _} -> remove!(path) end)
+    end)
 
-      if keep = opts[:keep_task_state_hashes] do
-        keep = MapSet.new(keep)
+    Path.wildcard(Path.join(store.root, "manifests/*.json"))
+    |> Enum.flat_map(&prunable_manifest(store, &1, keep_pipelines))
+    |> Enum.sort_by(fn {path, timestamp} -> {timestamp, path} end, :desc)
+    |> Enum.drop(manifests)
+    |> Enum.each(fn {path, _} -> remove!(path) end)
 
-        Enum.each(record_paths(store), fn path ->
-          unless MapSet.member?(keep, Path.basename(path, ".json")), do: remove!(path)
-        end)
-      end
-
-      # Remove unusable manifest hints, not valid historical pass records.
-      keep_pipelines = if opts[:keep_pipeline_hashes], do: MapSet.new(opts[:keep_pipeline_hashes])
-
-      Enum.each(Path.wildcard(Path.join(store.root, "manifests/*.json")), fn path ->
-        digest = Path.basename(path, ".json")
-
-        if (not is_nil(keep_pipelines) and not MapSet.member?(keep_pipelines, digest)) or
-             passed_pipeline_manifest(store, digest) == :error,
-           do: remove!(path)
-      end)
-    end
-
+    prune_baseline!(store)
     :ok
+  end
+
+  defp retention_limit!(opts, key, default) do
+    value = Keyword.get(opts, key, default)
+
+    unless is_integer(value) and value >= 0,
+      do: raise(ArgumentError, "#{key} must be a nonnegative integer")
+
+    value
+  end
+
+  defp prunable_pass(path, keep) do
+    digest = Path.basename(path, ".json")
+
+    record = read_json(path)
+
+    if pass_record?(record, digest) and (is_nil(keep) or MapSet.member?(keep, digest)) do
+      [{path, record["project_path"], record["task"], record["recorded_at_us"]}]
+    else
+      remove!(path)
+      []
+    end
+  end
+
+  defp prunable_manifest(store, path, keep) do
+    digest = Path.basename(path, ".json")
+
+    case pipeline_manifest(store, digest) do
+      {:ok, %{recorded_at_us: timestamp, task_state_hashes: hashes}} ->
+        if (is_nil(keep) or MapSet.member?(keep, digest)) and
+             Enum.all?(hashes, &covered?(store, &1)) do
+          [{path, timestamp}]
+        else
+          remove!(path)
+          []
+        end
+
+      :error ->
+        remove!(path)
+        []
+    end
+  end
+
+  defp prune_baseline!(store) do
+    path = Path.join(store.root, "baseline.json")
+
+    case read_json(path) do
+      %{"status" => "passed", "entries" => entries} = baseline when is_list(entries) ->
+        entries =
+          Enum.filter(entries, fn
+            %{"task_state_hash" => digest} -> covered?(store, digest)
+            _ -> false
+          end)
+
+        if entries == [],
+          do: remove!(path),
+          else: write_json!(path, Map.put(baseline, "entries", entries))
+
+      _ ->
+        remove!(path)
+    end
   end
 
   def compact_audit!(%{retention: :compact} = store) do

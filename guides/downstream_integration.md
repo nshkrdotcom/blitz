@@ -39,7 +39,10 @@ For workspace pipelines, call `Blitz.MixWorkspace.Impact.run_many!/3` with the
 ordered task families and explicit task options. `command_mapper` can adapt
 commands to consumer wrappers; `only_projects` can select project subsets.
 The mapper must preserve project ids and provide resource estimates for the
-actual workload. For exact validation, use `force: true` or non-impact execution.
+actual workload. Opaque mapped commands are fenced writers unless the task
+explicitly establishes `read_only?: true`; an evidence key alone is not such
+an assertion. Conventional Mix commands retain automatic classification.
+For exact validation, use `force: true` or non-impact execution.
 Blitz performs automatic acquisition for conventional missing materialization
 and checks dependency presence before reusing acquisition evidence. Preserve
 the configured `deps_get` task and `preflight?` control. Additional custom

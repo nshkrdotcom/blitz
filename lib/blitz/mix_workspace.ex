@@ -174,7 +174,8 @@ defmodule Blitz.MixWorkspace do
         :inputs,
         :required_outputs,
         :evidence,
-        :read_only?
+        :read_only?,
+        :env_inputs
       ],
       "tasks.#{name}"
     )
@@ -200,7 +201,8 @@ defmodule Blitz.MixWorkspace do
       inputs: path_list!(Map.get(config, :inputs, [])),
       required_outputs: path_list!(Map.get(config, :required_outputs, [])),
       read_only?: read_only,
-      evidence: evidence
+      evidence: evidence,
+      env_inputs: environment_inputs!(Map.get(config, :env_inputs, :all))
     }
   end
 
@@ -307,6 +309,21 @@ defmodule Blitz.MixWorkspace do
   end
 
   defp path_list!(_), do: Mix.raise("expected a list of paths")
+
+  defp environment_inputs!(:all), do: :all
+
+  defp environment_inputs!(names) when is_list(names) do
+    unless Enum.all?(
+             names,
+             &(is_binary(&1) and &1 != "" and
+                 not String.contains?(&1, ["=", <<0>>]))
+           ),
+           do: Mix.raise("env_inputs must contain nonempty environment variable names")
+
+    names |> Enum.uniq() |> Enum.sort()
+  end
+
+  defp environment_inputs!(_), do: Mix.raise("env_inputs must be :all or a list of names")
 
   @doc false
   def canonical_path(path), do: resolve_path(Path.split(Path.expand(path)), nil, 40)

@@ -3,11 +3,19 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   alias Blitz.{Command, ProcessExecution}
 
+  @inspection_timeout 15_000
+  @max_response_bytes 8 * 1024 * 1024
+  @max_inspection_output 1024 * 1024
+
   # A small literal fast path for conventional, self-contained Mix projects.
   # Never execute project code in the coordinator VM. Anything beyond this
   # restricted syntax is evaluated in a fresh child with the command's env.
-  def observe(root, command) do
-    with {:ok, config} <- configuration(root, command),
+  def observe(root, command, timeout \\ :infinity) do
+    observe_until(root, command, deadline(timeout))
+  end
+
+  def observe_until(root, command, deadline) do
+    with {:ok, config} <- configuration(root, command, deadline),
          {:ok, lock} <- read_lock(config.lockfile) do
       deps = config.deps
 
@@ -124,12 +132,75 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end
   end
 
-  defp configuration(root, command) do
+  defp configuration(root, command, deadline) do
     case literal_configuration(root, command) do
-      {:ok, config} -> {:ok, config}
-      :unknown -> inspect_project(root, command)
+      {:ok, config} ->
+        {:ok, config}
+
+      :unknown ->
+        remaining = deadline - System.monotonic_time(:millisecond)
+        if remaining > 0, do: inspect_project(root, command, deadline), else: :unknown
     end
   end
+
+  # A scheduling hint, not evidence. Do not start an extra VM merely to
+  # decide whether stages may overlap. If the alias set is not statically
+  # established, the stage must be fenced until actual discovery.
+  def literal_aliases(root), do: declared_aliases(root)
+
+  # A conventional project/0 may have dynamic values but a fixed keyword
+  # shape. Alias keys alone can be read without evaluating those values.
+  # Computed project/alias lists or other top-level executable forms remain
+  # unknown and receive a stage fence.
+  defp declared_aliases(root) do
+    with {:ok, source} <- File.read(Path.join(root, "mix.exs")),
+         {:ok, {:defmodule, _, [_, [do: {:__block__, _, [use_mix | forms]}]]}} <-
+           Code.string_to_quoted(source, emit_warnings: false),
+         {:use, _, [{:__aliases__, _, [:Mix, :Project]}]} <- use_mix,
+         true <- Enum.all?(forms, &declaration_form?/1),
+         {:ok, fields} <- fixed_definition(forms, :project, [:def]),
+         true <- Keyword.keyword?(fields),
+         true <- Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)),
+         {:ok, aliases} <- fixed_aliases(Keyword.get(fields, :aliases, []), forms),
+         true <- Keyword.keyword?(aliases),
+         true <- Keyword.keys(aliases) == Enum.uniq(Keyword.keys(aliases)) do
+      Enum.map(Keyword.keys(aliases), &to_string/1)
+    else
+      _ -> :unknown
+    end
+  rescue
+    _ -> :unknown
+  end
+
+  defp declaration_form?({kind, _, _}) when kind in [:def, :defp, :@, :alias], do: true
+  defp declaration_form?(_), do: false
+
+  defp fixed_definition(forms, name, kinds) do
+    definitions =
+      Enum.filter(forms, fn
+        {kind, _, [{^name, _, _}, _]} -> kind in kinds
+        {kind, _, [{:when, _, [{^name, _, _} | _]}, _]} -> kind in kinds
+        _ -> false
+      end)
+
+    case definitions do
+      [{_, _, [{^name, _, args}, [do: value]]}] when args in [nil, []] -> {:ok, value}
+      _ -> :unknown
+    end
+  end
+
+  defp fixed_aliases({:aliases, _, args}, forms) when args in [nil, []],
+    do: fixed_definition(forms, :aliases, [:def, :defp])
+
+  defp fixed_aliases(aliases, _forms) when is_list(aliases), do: {:ok, aliases}
+  defp fixed_aliases(_, _), do: :unknown
+
+  def deadline(:infinity), do: System.monotonic_time(:millisecond) + @inspection_timeout
+
+  def deadline(timeout) when is_integer(timeout) and timeout > 0,
+    do: System.monotonic_time(:millisecond) + min(timeout, @inspection_timeout)
+
+  def deadline(_), do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
 
   defp literal_configuration(root, command) do
     with {:ok, source} <- File.read(Path.join(root, "mix.exs")),
@@ -253,8 +324,18 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # inspector cache. Arbitrary Mix configuration is trusted project code, but
   # its Mix stack, modules, application env and persistent terms stay isolated.
   @inspect_project ~S"""
-  [response] = System.argv()
-  System.argv([])
+  [response, milliseconds | task_args] = System.argv()
+  System.argv(task_args)
+  # The parent also has a monotonic deadline. This local watchdog prevents
+  # normal BEAM code from continuing indefinitely if the parent closes its
+  # port or dies. It is not containment of arbitrary native code or children.
+  milliseconds = String.to_integer(milliseconds)
+  spawn(fn ->
+    receive do
+    after
+      milliseconds -> System.halt(124)
+    end
+  end)
   Mix.start()
   Mix.env(String.to_atom(System.get_env("MIX_ENV") || "dev"))
   Mix.target(String.to_atom(System.get_env("MIX_TARGET") || "host"))
@@ -290,7 +371,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end)
   """
 
-  defp inspect_project(root, command) do
+  defp inspect_project(root, command, deadline) do
     executable = ProcessExecution.resolve_executable("elixir", %{command | cd: root})
 
     tmp =
@@ -304,36 +385,107 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     try do
       with path when is_binary(path) <- executable,
-           {_, 0} <-
-             System.cmd(path, ["-e", @inspect_project, "--", response],
-               cd: root,
-               env: command.env,
-               stderr_to_stdout: true,
-               into: File.stream!(Path.join(tmp, "inspection.log"))
-             ),
-           {:ok, %{size: size}} when size <= 8 * 1024 * 1024 <- File.stat(response),
-           {:ok, bytes} <- File.read(response),
-           {:ok, data} <- JSON.decode(bytes) do
+           :ok <- run_inspection(path, root, command, response, deadline),
+           {:ok, %{type: :regular, size: size}} when size <= @max_response_bytes <-
+             File.stat(response),
+           {:ok, bytes} when byte_size(bytes) <= @max_response_bytes <- File.read(response),
+           {:ok,
+            %{
+              "deps" => deps,
+              "deps_path" => deps_path,
+              "lockfile" => lockfile,
+              "aliases" => aliases
+            }}
+           when is_list(deps) and is_binary(deps_path) and
+                  is_binary(lockfile) and is_list(aliases) <- JSON.decode(bytes) do
         {:ok,
          %{
            deps:
-             Enum.map(data["deps"], fn dep ->
-               %{
-                 app: dep["app"],
-                 path: dep["path"],
-                 env: dep["env"],
-                 declaration: dep["declaration"]
-               }
+             Enum.map(deps, fn %{
+                                 "app" => app,
+                                 "path" => path,
+                                 "env" => env,
+                                 "declaration" => declaration
+                               }
+                               when is_binary(app) and (is_nil(path) or is_binary(path)) and
+                                      is_binary(env) and is_binary(declaration) ->
+               %{app: app, path: path, env: env, declaration: declaration}
              end),
-           deps_path: data["deps_path"],
-           lockfile: data["lockfile"],
-           aliases: data["aliases"]
+           deps_path: deps_path,
+           lockfile: lockfile,
+           aliases: Enum.map(aliases, fn name when is_binary(name) -> name end)
          }}
       else
         _ -> :unknown
       end
     after
       File.rm_rf!(tmp)
+    end
+  end
+
+  defp run_inspection(executable, root, command, response, deadline) do
+    env =
+      Enum.map(command.env, fn {key, value} ->
+        {to_charlist(key), if(is_nil(value), do: false, else: to_charlist(value))}
+      end)
+
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0 do
+      port =
+        Port.open({:spawn_executable, executable}, [
+          :binary,
+          :exit_status,
+          :use_stdio,
+          :in,
+          :stderr_to_stdout,
+          {:args,
+           ["-e", @inspect_project, "--", response, Integer.to_string(remaining) | command.args]},
+          {:cd, root},
+          {:env, env}
+        ])
+
+      try do
+        await_inspection(port, deadline, 0)
+      after
+        close_inspection(port)
+      end
+    else
+      :unknown
+    end
+  end
+
+  defp await_inspection(port, deadline, bytes) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 or bytes > @max_inspection_output do
+      :unknown
+    else
+      receive do
+        {^port, {:data, data}} -> await_inspection(port, deadline, bytes + byte_size(data))
+        {^port, {:exit_status, 0}} -> :ok
+        {^port, {:exit_status, _}} -> :unknown
+      after
+        remaining -> :unknown
+      end
+    end
+  end
+
+  defp close_inspection(port) do
+    if Port.info(port), do: Port.close(port)
+    # Discard only messages belonging to this port. Do not consume caller,
+    # scheduler or unrelated task messages.
+    drain_inspection(port)
+  rescue
+    ArgumentError -> drain_inspection(port)
+  end
+
+  defp drain_inspection(port) do
+    receive do
+      {^port, {:data, _}} -> drain_inspection(port)
+      {^port, {:exit_status, _}} -> drain_inspection(port)
+    after
+      0 -> :ok
     end
   end
 end

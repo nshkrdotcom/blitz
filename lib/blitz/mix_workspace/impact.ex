@@ -38,7 +38,7 @@ defmodule Blitz.MixWorkspace.Impact do
       Store.with_lock(store, fn ->
         Store.compact_audit!(store)
         plans = blueprints(workspace, specs, store, git, opts)
-        digest = pipeline_hash(workspace, specs, opts, git)
+        digest = pipeline_hash(plans, specs, opts, git)
 
         case fast_pipeline(plans, store, digest, opts, git) do
           {:ok, summaries} -> summaries
@@ -58,6 +58,8 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp blueprints(workspace, specs, store, git, opts) do
+    paths = MixWorkspace.project_paths(workspace)
+
     Enum.map(specs, fn {task, args, task_opts} ->
       if Keyword.has_key?(task_opts, :runner),
         do:
@@ -65,7 +67,6 @@ defmodule Blitz.MixWorkspace.Impact do
 
       options = Keyword.merge(opts, task_opts)
       policy = Keyword.get(options, :impact_policy, [])
-      paths = MixWorkspace.project_paths(workspace)
       {workspace_hash, _} = workspace_state(workspace, policy, paths)
 
       baseline =
@@ -262,15 +263,7 @@ defmodule Blitz.MixWorkspace.Impact do
     # Actual writers can change other projects' observed inputs. Isolate only
     # those stage boundaries, not every task family, and never clear unrelated
     # historical evidence merely because acquisition was attempted.
-    batches = batches(indexed)
-
-    {outcomes, run_error} =
-      Enum.reduce_while(batches, {[], nil}, fn batch, {acc, _} ->
-        {error, entries} = run_batch(batch, opts, Store.empty?(store))
-        if error, do: {:halt, {acc ++ entries, error}}, else: {:cont, {acc ++ entries, nil}}
-      end)
-
-    if run_error, do: raise(run_error)
+    outcomes = execute_batches!(indexed, store, opts, [])
 
     summaries =
       plans
@@ -294,33 +287,79 @@ defmodule Blitz.MixWorkspace.Impact do
     summaries
   end
 
-  defp batches(stages) do
-    {batches, pending} =
-      Enum.reduce(stages, {[], []}, fn {_, plan, stage} = entry, {done, pending} ->
-        if writer_stage?(plan, stage) do
-          done = if pending == [], do: done, else: [Enum.reverse(pending) | done]
-          {[[entry] | done], []}
-        else
-          {done, [entry | pending]}
+  defp execute_batches!([], _store, _opts, outcomes), do: Enum.reverse(outcomes)
+
+  defp execute_batches!(stages, store, opts, outcomes) do
+    # Reclassify after writer boundaries; do not trust a pipeline-wide
+    # classification made before a writer changed project configuration.
+    {batch, remaining} = Enum.split_while(stages, &(stage_kind(&1) == :validation))
+
+    case {batch, remaining} do
+      {[], [{index, plan, stage} = entry | rest]} ->
+        kind = stage_kind(entry)
+
+        groups =
+          if kind == :acquisition do
+            [[entry]]
+          else
+            # An opaque writer may affect any project. Do not overlap it even
+            # with another command in its own stage. Preserve command order.
+            Enum.map(stage.commands, &[{index, plan, %{stage | commands: [&1]}}])
+          end
+
+        outcomes =
+          Enum.reduce(groups, outcomes, fn group, acc ->
+            append_batch!(group, store, opts, acc, kind)
+          end)
+
+        execute_batches!(rest, store, opts, outcomes)
+
+      {[_ | _], _} ->
+        outcomes = append_batch!(batch, store, opts, outcomes, :validation)
+        execute_batches!(remaining, store, opts, outcomes)
+    end
+  end
+
+  defp append_batch!(batch, store, opts, outcomes, batch_kind) do
+    {error, entries} = run_batch(batch, opts, Store.empty?(store), batch_kind)
+    if error, do: raise(error)
+    Enum.reverse(entries, outcomes)
+  end
+
+  defp stage_kind({_, plan, stage}) do
+    config = MixWorkspace.task_config(plan.workspace, stage.task)
+
+    kinds =
+      Enum.map(stage.commands, fn command ->
+        aliases =
+          if Path.basename(command.command) == "mix" and config.read_only? != true do
+            DependencyState.literal_aliases(command.cd || plan.workspace.root)
+          else
+            :unknown
+          end
+
+        case ProjectState.semantics(command, config, stage.task, aliases) do
+          {kind, _} -> kind
+          :writer -> :writer
         end
       end)
 
-    batches = if pending == [], do: batches, else: [Enum.reverse(pending) | batches]
-    Enum.reverse(batches)
+    cond do
+      stage.preflight? ->
+        if Enum.all?(kinds, &(&1 == :acquisition)), do: :acquisition, else: :writer
+
+      Enum.all?(kinds, &(&1 == :validation)) ->
+        :validation
+
+      Enum.all?(kinds, &(&1 == :acquisition)) ->
+        :acquisition
+
+      true ->
+        :writer
+    end
   end
 
-  defp writer_stage?(plan, stage) do
-    config = MixWorkspace.task_config(plan.workspace, stage.task)
-
-    stage.task == :deps_get or config.read_only? == false or
-      Enum.any?(stage.commands, fn command ->
-        Path.basename(command.command) == "mix" and
-          match?(["format" | _], command.args) and
-          not ProjectState.check_formatted?(Enum.drop(command.args, 1))
-      end)
-  end
-
-  defp run_batch(batch, opts, cold?) do
+  defp run_batch(batch, opts, cold?, batch_kind) do
     refs = List.to_tuple(batch)
     stages = Enum.map(batch, fn {_, _, stage} -> Map.take(stage, [:commands, :task]) end)
 
@@ -356,13 +395,13 @@ defmodule Blitz.MixWorkspace.Impact do
               explain(plan, decision)
               {:skip, decision.reason, decision}
             else
-              :run
+              {:run, decision}
             end
         end
       end,
-      run: fn number, command, execute ->
+      run: fn number, command, prepared, execute ->
         {_, plan, stage} = elem(refs, number)
-        run_command(plan, stage, command, execute)
+        run_command(plan, stage, command, prepared, execute, batch_kind)
       end
     }
 
@@ -383,19 +422,36 @@ defmodule Blitz.MixWorkspace.Impact do
     {error, entries}
   end
 
-  defp run_command(plan, stage, command, execute) do
-    before = observe(plan, stage, command)
-    decision = decide(plan, stage, command, before)
+  defp run_command(plan, stage, command, prepared, execute, batch_kind) do
+    decision = prepared || decision(plan, stage, command)
     explain(plan, decision)
 
-    if decision.decision == :skip do
-      {:skip, decision.reason, decision}
-    else
-      execute_observed(plan, stage, command, execute, before, decision)
+    cond do
+      # Alias semantics can change after planning (or after a custom project
+      # expression is evaluated). Never execute a newly recognized writer
+      # inside a batch already admitting validations.
+      batch_kind != :writer and not match?({^batch_kind, _}, decision.semantics) ->
+        Store.revoke_task!(plan.store, command.id, stage.task)
+
+        result =
+          Result.startup_error(
+            command,
+            0,
+            [],
+            "task semantics changed or could not be established for a shared batch"
+          )
+
+        {:executed, result, persist_result!(plan, stage, result, decision, "failed")}
+
+      decision.decision == :skip ->
+        {:skip, decision.reason, decision}
+
+      true ->
+        execute_observed(plan, stage, command, execute, decision)
     end
   end
 
-  defp execute_observed(plan, stage, command, execute, before, decision) do
+  defp execute_observed(plan, stage, command, execute, before) do
     if before.known? and before.reusable? do
       Store.revoke!(plan.store, before.task_state_hash)
     else
@@ -421,7 +477,7 @@ defmodule Blitz.MixWorkspace.Impact do
         true -> "unverified"
       end
 
-    record = persist_result!(plan, stage, result, decision, status)
+    record = persist_result!(plan, stage, result, before, status)
     {:executed, result, record}
   end
 
@@ -482,19 +538,13 @@ defmodule Blitz.MixWorkspace.Impact do
     )
   end
 
-  defp pipeline_hash(workspace, specs, opts, git) do
-    {workspace_hash, _} =
-      workspace_state(
-        workspace,
-        opts[:impact_policy] || [],
-        MixWorkspace.project_paths(workspace)
-      )
-
+  defp pipeline_hash(plans, specs, opts, git) do
+    workspace_hashes = Enum.map(plans, & &1.workspace_state_hash)
     # A lookup hint only. Actual commands and all current pass identities must
     # be checked before the manifest can avoid scheduling work.
     Hash.hash(
       "pipeline",
-      {git.commit, git.tree, workspace_hash, specs,
+      {git.commit, git.tree, workspace_hashes, specs,
        Keyword.drop(opts, [:dry_run, :force, :store_dir, :runner, :command_mapper])}
     )
   end
@@ -507,7 +557,7 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp fast_pipeline(plans, store, digest, opts, git) do
     if clean_pipeline?(opts, git) do
-      case Store.passed_pipeline_manifest(store, digest) do
+      case Store.pipeline_manifest(store, digest) do
         {:ok, manifest} -> verify_manifest(plans, manifest)
         :error -> :miss
       end
@@ -517,23 +567,50 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp verify_manifest(plans, manifest) do
-    plans = Enum.map(plans, &observe_plan/1)
-    decisions = Enum.flat_map(plans, fn plan -> Enum.flat_map(plan.stages, & &1.decisions) end)
-    hashes = Enum.map(decisions, & &1.task_state_hash) |> Enum.uniq() |> Enum.sort()
+    expected = MapSet.new(manifest.task_state_hashes)
 
-    if length(decisions) == manifest.total_commands and
-         Enum.all?(decisions, &(&1.decision == :skip and &1.covered?)) and
-         hashes == Enum.sort(manifest.task_state_hashes) do
-      summaries =
-        Enum.map(plans, fn plan ->
-          plan
-          |> summary()
-          |> Map.put(:fast_skipped?, true)
-          |> Map.put(:executed_results, [])
-          |> print_summary!()
+    total =
+      Enum.sum(
+        Enum.map(plans, fn plan -> Enum.sum(Enum.map(plan.stages, &length(&1.commands))) end)
+      )
+
+    if total == manifest.total_commands do
+      verified =
+        Enum.reduce_while(plans, {[], MapSet.new()}, fn plan, {summaries, hashes} ->
+          commands = for stage <- plan.stages, command <- stage.commands, do: {stage, command}
+
+          found =
+            Enum.reduce_while(commands, hashes, fn {stage, command}, seen ->
+              decision = decision(plan, stage, command)
+
+              if decision.decision == :skip and decision.covered? and
+                   MapSet.member?(expected, decision.task_state_hash),
+                 do: {:cont, MapSet.put(seen, decision.task_state_hash)},
+                 else: {:halt, :miss}
+            end)
+
+          if found == :miss do
+            {:halt, :miss}
+          else
+            summary = %{
+              selected: 0,
+              skipped: length(commands),
+              total: length(commands),
+              fast_skipped?: true,
+              executed_results: []
+            }
+
+            {:cont, {[summary | summaries], found}}
+          end
         end)
 
-      {:ok, summaries}
+      case verified do
+        {summaries, ^expected} ->
+          {:ok, summaries |> Enum.reverse() |> Enum.map(&print_summary!/1)}
+
+        _ ->
+          :miss
+      end
     else
       :miss
     end

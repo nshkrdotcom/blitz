@@ -923,13 +923,15 @@ defmodule Blitz.TestStateTest do
       root: root,
       projects: [".", "apps/*"],
       tasks: [
-        deps_get: [args: ["deps.get"]],
-        format: [args: ["format"]],
-        compile: [args: ["compile"]],
-        test: [args: ["test"]],
-        credo: [args: ["credo"]],
-        dialyzer: [args: ["dialyzer"]],
-        docs: [args: ["docs"]]
+        # The shell mappers in these fixtures model each named task's input
+        # profile and only write excluded test logs, not validation inputs.
+        deps_get: [args: ["deps.get"], read_only?: true],
+        format: [args: ["format", "--check-formatted"], read_only?: true],
+        compile: [args: ["compile"], read_only?: true],
+        test: [args: ["test"], read_only?: true],
+        credo: [args: ["credo"], read_only?: true],
+        dialyzer: [args: ["dialyzer"], read_only?: true],
+        docs: [args: ["docs"], read_only?: true]
       ]
     ]
   end

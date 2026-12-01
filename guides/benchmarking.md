@@ -23,3 +23,14 @@ measurements, commands, proof and host conditions. Compare against the released
 implementation, not only the immediately previous development revision. See
 `bench/README.md` for a neutral external measurement harness. Run correctness
 qualification first; no performance claim is established by static source review.
+In Impact comparisons include a real dynamic Mix workspace as well as literal
+project definitions. For one unchanged, evidence-enabled command, expect one
+observation for a normal warm skip, two for a cold execution or immediately
+admitted dirty execution, and a fresh pre-execution observation if admission
+was delayed. A rejected clean manifest may add an earlier partial verification.
+Count actual discovery launches and materialization reads on shared dependency
+graphs. Test history pruning separately from execution; it is explicit
+maintenance. Compare identical workload semantics when exercising the optional
+inherited-environment scope. Keep memory admission conservative when telemetry
+is uncertain; measure idle waits and utilization rather than relaxing safety
+simply to obtain a better benchmark.

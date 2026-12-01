@@ -200,53 +200,47 @@ defmodule Blitz.Runner do
         do: [],
         else: Enum.reject(state.pending, &MapSet.member?(state.blocked, &1.command.id))
 
-    state = settle_skips(%{state | pending: pending})
+    state = %{state | pending: pending}
 
-    if state.pending == [] or state.free_cpu == 0 or
-         not Enum.any?(state.pending, &ready?(&1, state)) do
-      state
-    else
-      headroom = Resources.headroom(state.budget)
-      state = %{state | observed?: state.observed? or not is_nil(headroom)}
-      # Deliberately conservative: live headroom and full outstanding peaks
-      # both constrain admission; no optimistic credit for measured child RSS.
-      available =
-        Resources.admission_headroom(
-          state.budget,
-          state.reserved,
-          map_size(state.running),
-          state.observed?,
-          headroom
-        )
-
-      {state, kept, _} = Enum.reduce(state.pending, {state, [], available}, &admit_item/2)
-      %{state | pending: Enum.reverse(kept)}
-    end
+    if pending == [] or not Enum.any?(pending, &ready?(&1, state)),
+      do: state,
+      else: admit_ready(state, :unobserved)
   end
 
-  defp settle_skips(%{policy: nil} = state), do: state
-
-  defp settle_skips(state) do
-    {state, kept, skipped?} =
-      Enum.reduce(state.pending, {state, [], false}, &settle_skip/2)
+  defp admit_ready(state, memory) do
+    {state, kept, memory, skipped?} =
+      Enum.reduce(state.pending, {state, [], memory, false}, &admit_item/2)
 
     state = %{state | pending: Enum.reverse(kept)}
-    # A skipped predecessor may unlock an earlier entry in priority order.
-    if skipped?, do: settle_skips(state), else: state
+    # A skip can unlock a predecessor that sorted later by priority.
+    if skipped?, do: admit_ready(state, memory), else: state
   end
 
-  defp settle_skip(item, {state, kept, skipped?}) do
-    if not Map.get(item, :checked?, false) and ready?(item, state) do
-      case state.policy.skip.(item.stage, item.command) do
-        :run -> {state, [Map.put(item, :checked?, true) | kept], skipped?}
-        {:skip, _, _} = skip -> {complete(state, item, skip), kept, true}
+  defp admit_item(item, {state, kept, memory, skipped?} = acc) do
+    if ready?(item, state) and Process.alive?(state.owner) do
+      case prepare_ready(item, state) do
+        {:skip, _, _} = skip -> {complete(state, item, skip), kept, memory, true}
+        {:run, prepared} -> admit_command(item, prepared, acc)
       end
     else
-      {state, [item | kept], skipped?}
+      {state, [item | kept], memory, skipped?}
     end
   end
 
-  defp admit_item(item, {state, kept, memory}) do
+  defp prepare_ready(item, %{policy: policy}) do
+    if policy && not Map.get(item, :checked?, false) do
+      case policy.skip.(item.stage, item.command) do
+        :run -> {:run, nil}
+        other -> other
+      end
+    else
+      {:run, nil}
+    end
+  end
+
+  defp admit_command(item, prepared, {state, kept, memory, skipped?}) do
+    # Skips are decided without sampling headroom or reserving resources.
+    {state, memory} = admission_memory(state, memory)
     cpu = min(max(1, ceil(item.demand.cpu * 1000)), state.budget.cpu_millis)
     demand = item.demand.memory_mib
     ceiling = state.budget.memory_ceiling
@@ -255,14 +249,37 @@ defmodule Blitz.Runner do
       (is_nil(ceiling) or demand <= ceiling) and
         (memory == :single or (is_integer(memory) and demand <= memory))
 
-    if fits and cpu <= state.free_cpu and ready?(item, state) do
-      {launch(state, item, cpu), kept, if(memory == :single, do: 0, else: memory - demand)}
+    if fits and cpu <= state.free_cpu and Process.alive?(state.owner) do
+      {launch(state, item, cpu, prepared), kept,
+       if(memory == :single, do: 0, else: memory - demand), skipped?}
     else
-      {state, [item | kept], memory}
+      # The observation is deliberately not retained across admission waits.
+      # A delayed worker observes again immediately before real work.
+      {state, [Map.put(item, :checked?, true) | kept], memory, skipped?}
     end
   end
 
-  defp launch(state, item, cpu) do
+  defp admission_memory(%{free_cpu: 0} = state, memory), do: {state, memory}
+
+  defp admission_memory(state, :unobserved) do
+    headroom = Resources.headroom(state.budget)
+    state = %{state | observed?: state.observed? or not is_nil(headroom)}
+
+    available =
+      Resources.admission_headroom(
+        state.budget,
+        state.reserved,
+        map_size(state.running),
+        state.observed?,
+        headroom
+      )
+
+    {state, available}
+  end
+
+  defp admission_memory(state, memory), do: {state, memory}
+
+  defp launch(state, item, cpu, prepared) do
     table = state.table
 
     options =
@@ -278,7 +295,7 @@ defmodule Blitz.Runner do
           ProcessExecution.execute(item.command, options, table, item.index)
         end
 
-        if policy, do: policy.run.(item.stage, item.command, execute), else: execute.()
+        if policy, do: policy.run.(item.stage, item.command, prepared, execute), else: execute.()
       end)
 
     job = %{item: item, pid: task.pid, cpu: cpu, started: now()}

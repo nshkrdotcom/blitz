@@ -4,15 +4,20 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
   alias Blitz.TestState.Store
 
   @moduledoc """
-  Prune compact Blitz test-state artifacts.
+  Prune historical task passes and pipeline hints in an owned Blitz store.
 
   Usage:
 
       mix blitz.test_state.prune
-      mix blitz.test_state.prune --store-dir /tmp/blitz-test-state
+      mix blitz.test_state.prune --keep-per-task 16 --keep-manifests 32
+      mix blitz.test_state.prune --store-dir /tmp/blitz-state --retention audit
+
+  Keep 32 recent passing states per project/task and 64 valid manifests by
+  default. Zero discards the corresponding retained index. Audit retention
+  preserves audit streams; compact retention removes them.
   """
 
-  @shortdoc "Prune compact Blitz test-state artifacts"
+  @shortdoc "Prune historical Blitz test state"
 
   @impl Mix.Task
   def run(args) do
@@ -20,7 +25,10 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
       OptionParser.parse(args,
         strict: [
           store_dir: :string,
-          root: :string
+          root: :string,
+          retention: :string,
+          keep_per_task: :integer,
+          keep_manifests: :integer
         ]
       )
 
@@ -29,7 +37,7 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
 
     root = opts[:root] || File.cwd!()
     store = Store.new(root, opts)
-    Store.with_lock(store, fn -> Store.prune!(store) end)
+    Store.with_lock(store, fn -> Store.prune!(store, opts) end)
 
     Mix.shell().info("Pruned Blitz test state at #{store.root}")
   after
