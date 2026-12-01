@@ -113,6 +113,140 @@ defmodule Blitz.ImpactSafetyTest do
   end
 
   @tag :tmp_dir
+  test "ordinary data-only Mix helpers need no inspector even with an expired budget", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo")
+
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Demo.MixProject do
+      use Mix.Project
+      @version "0.1.0"
+      def project do
+        [app: :demo, version: @version, start_permanent: Mix.env() == :prod,
+         deps: deps(), aliases: aliases(), package: package()]
+      end
+      def application, do: [extra_applications: [:logger]]
+      defp deps, do: [{:dependency, "~> 1.0", only: :test}]
+      defp aliases, do: [check: ["test"]]
+      defp package, do: %{links: %{}}
+    end
+    """)
+
+    command =
+      Blitz.command(id: ".", command: "mix", args: ["test"], cd: root, env: [{"MIX_ENV", "test"}])
+
+    expired = System.monotonic_time(:millisecond) - 1
+    assert {:ok, observation} = DependencyState.observe_until(root, command, expired)
+    assert observation.aliases == ["check"]
+    assert [%{app: "dependency"}] = observation.declarations
+  end
+
+  @tag :tmp_dir
+  test "dynamic preflight uses actual custom paths and active transitive locked dependencies", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo")
+
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Demo.MixProject do
+      use Mix.Project
+      def project do
+        [app: :demo, version: "0.1.0", deps_path: System.fetch_env!("FIXTURE_DEPS_PATH"),
+         lockfile: "custom.lock", deps: deps()]
+      end
+      defp deps do
+        if Mix.env() == :test, do: [{:direct, "~> 1.0"}], else: []
+      end
+    end
+    """)
+
+    File.write!(
+      Path.join(root, "custom.lock"),
+      ~S|%{direct: {:hex, :direct, "1.0.0", "a", [], [{:child, "~> 1.0", [optional: false]}], "hexpm", "b"}, child: {:hex, :child, "1.0.0", "c", [], [], "hexpm", "d"}}|
+    )
+
+    File.mkdir_p!(Path.join(root, "vendor/direct"))
+
+    config = [
+      root: root,
+      projects: ["."],
+      isolation: [deps_path: false],
+      tasks: [
+        test: [
+          args: ["test"],
+          mix_env: :test,
+          env: fn _ -> [{"FIXTURE_DEPS_PATH", "vendor"}, {"MIX_DEPS_PATH", nil}] end
+        ]
+      ]
+    ]
+
+    assert [%{task: :deps_get, commands: [acquire]}, %{task: :test}] =
+             MixWorkspace.plan(config, :test)
+
+    assert Map.new(acquire.env)["FIXTURE_DEPS_PATH"] == "vendor"
+    assert Map.new(acquire.env)["MIX_ENV"] == "test"
+    File.mkdir_p!(Path.join(root, "vendor/child"))
+    assert [%{task: :test}] = MixWorkspace.plan(config, :test)
+  end
+
+  @tag :tmp_dir
+  test "all selected projects share one initial discovery budget", %{tmp_dir: root} do
+    for app <- ["first", "second", "third"] do
+      project_root = Path.join(root, app)
+      project!(project_root, app)
+      marker = Path.join(project_root, "inspected")
+
+      File.write!(
+        Path.join(project_root, "mix.exs"),
+        """
+        File.touch!(#{inspect(marker)})
+        Process.sleep(:infinity)
+        """,
+        [:append]
+      )
+    end
+
+    config =
+      MixWorkspace.load!(
+        root: root,
+        projects: ["first", "second", "third"],
+        tasks: [compile: [args: ["compile"]]]
+      )
+
+    deadline = DependencyState.deadline(5_000)
+
+    assert [%{task: :deps_get, commands: acquisitions}, %{task: :compile}] =
+             MixWorkspace.plan_until(
+               config,
+               :compile,
+               [],
+               deadline,
+               MixWorkspace.project_paths(config)
+             )
+
+    assert Enum.map(acquisitions, & &1.id) == ["first", "second", "third"]
+    assert File.exists?(Path.join(root, "first/inspected"))
+    refute File.exists?(Path.join(root, "second/inspected"))
+    refute File.exists?(Path.join(root, "third/inspected"))
+  end
+
+  @tag :tmp_dir
+  test "unselected dynamic projects are not inspected during planning", %{tmp_dir: root} do
+    project!(root, "demo")
+    child = Path.join(root, "apps/child")
+    project!(child, "child")
+    marker = Path.join(child, "inspected")
+    File.write!(Path.join(child, "mix.exs"), "\nFile.touch!(#{inspect(marker)})\n", [:append])
+    config = [root: root, projects: [".", "apps/*"], tasks: [compile: [args: ["compile"]]]]
+
+    assert [%{decisions: [%{command: %{id: "."}}]}] =
+             Impact.plan(config, :compile, [], only_projects: ["."], runner: @runner).stages
+
+    refute File.exists?(marker)
+  end
+
+  @tag :tmp_dir
   test "dynamic project discovery does not evaluate project code in the coordinator", %{
     tmp_dir: root
   } do
@@ -170,14 +304,16 @@ defmodule Blitz.ImpactSafetyTest do
       [:append]
     )
 
-    [%{commands: [command]}] = MixWorkspace.plan(workspace(root), :compile)
+    [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
 
     started = System.monotonic_time(:millisecond)
     assert :unknown = DependencyState.observe(root, command, 5_000)
     assert File.exists?(marker)
     assert System.monotonic_time(:millisecond) - started < 10_000
 
-    ordinary = Keyword.put(workspace(root), :tasks, compile: [args: ["compile"]])
+    ordinary =
+      Keyword.put(workspace(root), :tasks, compile: [args: ["compile"], preflight?: false])
+
     plan = Impact.plan(ordinary, :compile, [], runner: [timeout: 250, emit_output?: false])
     [%{decisions: [decision]}] = plan.stages
     assert decision.decision == :run
@@ -199,7 +335,7 @@ defmodule Blitz.ImpactSafetyTest do
       [:append]
     )
 
-    [%{commands: [command]}] = MixWorkspace.plan(workspace(root), :compile)
+    [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
     started = System.monotonic_time(:millisecond)
     assert :unknown = DependencyState.observe(root, command, 15_000)
     assert File.exists?(marker)
@@ -381,6 +517,39 @@ defmodule Blitz.ImpactSafetyTest do
   end
 
   @tag :tmp_dir
+  test "a dynamically discovered writer is retried exclusively rather than failed", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo")
+
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Demo.MixProject do
+      use Mix.Project
+      def project do
+        [app: :demo, version: "0.1.0", deps: [], aliases: dynamic_aliases()]
+      end
+      defp dynamic_aliases do
+        if Mix.env() == :dev, do: [compile: &write/1], else: []
+      end
+      defp write(_) do
+        File.write!(".blitz/writer-count", "run\\n", [:append])
+      end
+    end
+    """)
+
+    config = [
+      root: root,
+      projects: ["."],
+      tasks: [compile: [args: ["compile"], mix_env: :dev, preflight?: false]]
+    ]
+
+    assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], runner: @runner)
+    assert File.read!(Path.join(root, ".blitz/writer-count")) == "run\n"
+    assert %{selected: 1, skipped: 0} = Impact.run!(config, :compile, [], runner: @runner)
+    assert File.read!(Path.join(root, ".blitz/writer-count")) == "run\nrun\n"
+  end
+
+  @tag :tmp_dir
   test "cold, warm and immediate dirty observations do not repeat inspection unnecessarily", %{
     tmp_dir: root
   } do
@@ -394,7 +563,7 @@ defmodule Blitz.ImpactSafetyTest do
       [:append]
     )
 
-    config = workspace(root)
+    config = without_preflight(workspace(root))
     opts = options("true")
 
     assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
@@ -451,6 +620,80 @@ defmodule Blitz.ImpactSafetyTest do
     end
 
     refute digest.(override.("one")) == digest.(override.("two"))
+  end
+
+  @tag :tmp_dir
+  test "workspace environment exclusions retain protected and explicit child inputs", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo")
+    names = ["CI_FIXTURE_NONCE", "CI_FIXTURE_MODE", "MIX_FIXTURE_MODE"]
+    saved = Map.new(names, &{&1, System.get_env(&1)})
+
+    on_exit(fn ->
+      Enum.each(saved, fn
+        {name, nil} -> System.delete_env(name)
+        {name, value} -> System.put_env(name, value)
+      end)
+    end)
+
+    Enum.each(names, &System.put_env(&1, "one"))
+
+    config =
+      Keyword.put(
+        workspace(root),
+        :env_inputs,
+        {:except, ["CI_FIXTURE_NONCE", "MIX_FIXTURE_MODE"]}
+      )
+
+    digest = fn config ->
+      [%{decisions: [decision]}] = Impact.plan(config, :compile, [], runner: @runner).stages
+      decision.task_state_hash
+    end
+
+    initial = digest.(config)
+    System.put_env("CI_FIXTURE_NONCE", "two")
+    assert digest.(config) == initial
+    System.put_env("CI_FIXTURE_MODE", "two")
+    refute digest.(config) == initial
+    System.put_env("CI_FIXTURE_MODE", "one")
+    System.put_env("MIX_FIXTURE_MODE", "two")
+    refute digest.(config) == initial
+
+    overrides = fn value ->
+      Keyword.put(config, :tasks,
+        compile: [args: ["compile"], env: fn _ -> [{"CI_FIXTURE_NONCE", value}] end]
+      )
+    end
+
+    refute digest.(overrides.("a")) == digest.(overrides.("b"))
+  end
+
+  @tag :tmp_dir
+  test "mutating Impact invocations automatically bound historical passes", %{tmp_dir: root} do
+    project!(root, "demo")
+    source = Path.join(root, "lib/demo.ex")
+    config = workspace(root)
+    opts = Keyword.put(options("true"), :keep_per_task, 2)
+
+    for state <- ["# A", "# B", "# C"] do
+      File.write!(source, state)
+      assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
+    end
+
+    store = Store.new(root)
+    assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 2
+    File.write!(source, "# B")
+    assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
+    File.write!(source, "# A")
+    assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
+    assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 2
+
+    assert_raise Blitz.Error, fn ->
+      Impact.run!(config, :compile, [], Keyword.merge(opts, options("exit 7")))
+    end
+
+    assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) <= 2
   end
 
   @tag :tmp_dir
@@ -585,6 +828,12 @@ defmodule Blitz.ImpactSafetyTest do
         compile: [args: ["compile"], read_only?: true]
       ]
     ]
+  end
+
+  defp without_preflight(config) do
+    Keyword.update!(config, :tasks, fn tasks ->
+      Enum.map(tasks, fn {name, task} -> {name, Keyword.put(task, :preflight?, false)} end)
+    end)
   end
 
   defp options(script) do

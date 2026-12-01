@@ -6,9 +6,19 @@ defmodule Blitz.TestState.Store do
   @marker "blitz task evidence\n"
   @keep_per_task 32
   @keep_manifests 64
-  defstruct [:root, retention: :compact]
+  defstruct [
+    :root,
+    retention: :compact,
+    keep_per_task: @keep_per_task,
+    keep_manifests: @keep_manifests
+  ]
 
-  @type t :: %__MODULE__{root: String.t(), retention: :compact | :audit}
+  @type t :: %__MODULE__{
+          root: String.t(),
+          retention: :compact | :audit,
+          keep_per_task: non_neg_integer(),
+          keep_manifests: non_neg_integer()
+        }
 
   def new(workspace_root, opts \\ []) do
     root = Keyword.get(opts, :store_dir) || Path.join(workspace_root, ".blitz/state")
@@ -20,7 +30,12 @@ defmodule Blitz.TestState.Store do
         value -> raise ArgumentError, "invalid retention: #{inspect(value)}"
       end
 
-    %__MODULE__{root: Path.expand(root, workspace_root), retention: retention}
+    %__MODULE__{
+      root: Path.expand(root, workspace_root),
+      retention: retention,
+      keep_per_task: retention_limit!(opts, :keep_per_task, @keep_per_task),
+      keep_manifests: retention_limit!(opts, :keep_manifests, @keep_manifests)
+    }
   end
 
   # One exact result index is authoritative. Neither a baseline nor a manifest
@@ -199,12 +214,13 @@ defmodule Blitz.TestState.Store do
     end
   end
 
-  # Pruning is explicit, not a tax on every Impact run. Keep recent exact
-  # successful states per project/task, so A -> B -> A remains useful.
+  # Prune after mutations (including manifest publication), not on exact
+  # read-only warm skips. Keep recent successful states per project/task,
+  # so A -> B -> A remains useful within the configured history.
   # Nonpassing records are not reusable; their history belongs in audit mode.
   def prune!(store, opts \\ []) do
-    per_task = retention_limit!(opts, :keep_per_task, @keep_per_task)
-    manifests = retention_limit!(opts, :keep_manifests, @keep_manifests)
+    per_task = retention_limit!(opts, :keep_per_task, store.keep_per_task)
+    manifests = retention_limit!(opts, :keep_manifests, store.keep_manifests)
     keep_states = if opts[:keep_task_state_hashes], do: MapSet.new(opts[:keep_task_state_hashes])
     keep_pipelines = if opts[:keep_pipeline_hashes], do: MapSet.new(opts[:keep_pipeline_hashes])
     ensure_store!(store)
@@ -282,9 +298,16 @@ defmodule Blitz.TestState.Store do
             _ -> false
           end)
 
-        if entries == [],
-          do: remove!(path),
-          else: write_json!(path, Map.put(baseline, "entries", entries))
+        cond do
+          entries == [] ->
+            remove!(path)
+
+          entries != baseline["entries"] ->
+            write_json!(path, Map.put(baseline, "entries", entries))
+
+          true ->
+            :ok
+        end
 
       _ ->
         remove!(path)

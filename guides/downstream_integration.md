@@ -43,9 +43,12 @@ actual workload. Opaque mapped commands are fenced writers unless the task
 explicitly establishes `read_only?: true`; an evidence key alone is not such
 an assertion. Conventional Mix commands retain automatic classification.
 For exact validation, use `force: true` or non-impact execution.
-Blitz performs automatic acquisition for conventional missing materialization
-and checks dependency presence before reusing acquisition evidence. Preserve
-the configured `deps_get` task and `preflight?` control. Additional custom
+Blitz performs automatic acquisition using conventional or dynamically resolved
+lockfile and dependency paths and active declarations. Preserve the optional
+configured `deps_get` task and `preflight?` control. A default acquisition
+command is available when none is configured. Set an inherited environment
+input scope once for the workspace if appropriate; task-specific overrides
+remain optional. Do not exclude variables that affect configuration or work. Additional custom
 outputs or inputs can be declared where a task needs them; do not duplicate
 the Mix dependency graph. Use `--` before child-only flags in Impact CLI calls.
 Ordinary workspace runs remain non-authoritative for Impact evidence; use

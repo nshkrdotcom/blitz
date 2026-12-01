@@ -4,7 +4,7 @@ defmodule Blitz.MixWorkspace do
   resource demand; Blitz owns admission and hardware discovery.
   """
 
-  alias Blitz.Command
+  alias Blitz.{Command, ProcessExecution}
   alias Blitz.MixWorkspace.DependencyState
 
   @default_isolation %{
@@ -29,16 +29,23 @@ defmodule Blitz.MixWorkspace do
         _ -> Mix.raise("missing :blitz_workspace configuration in mix.exs")
       end
 
-    validate_keys!(workspace, [:root, :projects, :tasks, :isolation, :inputs], "workspace")
+    validate_keys!(
+      workspace,
+      [:root, :projects, :tasks, :isolation, :inputs, :env_inputs],
+      "workspace"
+    )
+
+    env_inputs = environment_inputs!(Map.get(workspace, :env_inputs, :all))
 
     %{
       root: workspace |> Map.get(:root, File.cwd!()) |> to_string() |> Path.expand(),
       projects: Enum.map(Map.get(workspace, :projects, ["."]), &to_string/1),
       inputs: path_list!(Map.get(workspace, :inputs, [])),
+      env_inputs: env_inputs,
       tasks:
         Map.new(Map.fetch!(workspace, :tasks), fn {name, task} ->
           unless is_atom(name), do: Mix.raise("workspace task names must be atoms")
-          {name, normalize_task!(name, task)}
+          {name, normalize_task!(name, task, env_inputs)}
         end),
       isolation: normalize_isolation!(Map.get(workspace, :isolation, []))
     }
@@ -68,10 +75,16 @@ defmodule Blitz.MixWorkspace do
   @spec plan(workspace_config(), task_name(), [String.t()]) :: [stage()]
   def plan(config, task, args \\ []) do
     workspace = load!(config)
+    plan_until(workspace, task, args, DependencyState.deadline(:infinity), paths(workspace))
+  end
+
+  @doc false
+  def plan_until(workspace, task, args, deadline, projects, runner \\ []) do
     task_config = task!(workspace, task)
-    projects = paths(workspace)
     commands = Enum.map(projects, &build_command(workspace, &1, task, task_config, args))
-    preflight = if task_config.preflight?, do: preflight(workspace, commands), else: []
+
+    preflight =
+      if task_config.preflight?, do: preflight(workspace, commands, deadline, runner), else: []
 
     [%{task: :deps_get, commands: preflight}, %{task: task, commands: commands}]
     |> Enum.reject(&(&1.commands == []))
@@ -82,7 +95,13 @@ defmodule Blitz.MixWorkspace do
 
   @doc "Run a configured task through the common scheduler."
   def run!(config, task, args, opts \\ []) do
-    config |> plan(task, args) |> Blitz.run!(Keyword.put_new(opts, :fail_fast?, true))
+    workspace = load!(config)
+    deadline = DependencyState.deadline(Keyword.get(opts, :timeout, :infinity))
+
+    workspace
+    |> plan_until(task, args, deadline, paths(workspace), opts)
+    |> Blitz.run!(Keyword.put_new(opts, :fail_fast?, true))
+
     :ok
   end
 
@@ -158,7 +177,7 @@ defmodule Blitz.MixWorkspace do
     paths
   end
 
-  defp normalize_task!(name, config) do
+  defp normalize_task!(name, config, default_env_inputs) do
     config = Map.new(config)
 
     validate_keys!(
@@ -202,7 +221,7 @@ defmodule Blitz.MixWorkspace do
       required_outputs: path_list!(Map.get(config, :required_outputs, [])),
       read_only?: read_only,
       evidence: evidence,
-      env_inputs: environment_inputs!(Map.get(config, :env_inputs, :all))
+      env_inputs: environment_inputs!(Map.get(config, :env_inputs, default_env_inputs))
     }
   end
 
@@ -275,15 +294,25 @@ defmodule Blitz.MixWorkspace do
         {to_string(key), if(is_nil(value), do: nil, else: to_string(value))}
       end)
 
-  defp preflight(workspace, commands) do
+  defp preflight(workspace, commands, deadline, runner) do
     commands
-    |> Enum.filter(&DependencyState.needs_acquisition?/1)
+    |> Enum.filter(&needs_acquisition?(&1, deadline, runner))
     |> Enum.map(fn target ->
-      acquire = build_command(workspace, target.id, :deps_get, task!(workspace, :deps_get), [])
-      context_keys = ["MIX_ENV", "MIX_TARGET", "MIX_DEPS_PATH", "MIX_BUILD_PATH"]
-      env = Map.merge(Map.new(acquire.env), Map.take(Map.new(target.env), context_keys))
+      acquire =
+        build_command(workspace, target.id, :deps_get, task_config(workspace, :deps_get), [])
+
+      # Dynamic dependency configuration may read any explicit target override,
+      # not just MIX_ENV. Keep acquisition-only keys, with target values winning.
+      env = Map.merge(Map.new(acquire.env), Map.new(target.env))
       %{acquire | env: Command.normalize_env(env)}
     end)
+  end
+
+  @doc false
+  def needs_acquisition?(command, deadline, runner) do
+    options = Map.new(runner) |> Map.put_new(:emit_output?, true)
+    actual = %{command | env: ProcessExecution.child_env(command, options)}
+    DependencyState.needs_acquisition?(actual, deadline)
   end
 
   defp build_command(workspace, project, task, config, args) do
@@ -299,6 +328,12 @@ defmodule Blitz.MixWorkspace do
   end
 
   @doc false
+  def task_config(workspace, :deps_get) do
+    Map.get_lazy(workspace.tasks, :deps_get, fn ->
+      normalize_task!(:deps_get, [args: ["deps.get"], preflight?: false], workspace.env_inputs)
+    end)
+  end
+
   def task_config(workspace, task), do: task!(workspace, task)
 
   defp path_list!(paths) when is_list(paths) do
@@ -312,7 +347,14 @@ defmodule Blitz.MixWorkspace do
 
   defp environment_inputs!(:all), do: :all
 
-  defp environment_inputs!(names) when is_list(names) do
+  defp environment_inputs!({:except, names}), do: {:except, environment_names!(names)}
+
+  defp environment_inputs!(names) when is_list(names), do: environment_names!(names)
+
+  defp environment_inputs!(_),
+    do: Mix.raise("env_inputs must be :all, a list of names, or {:except, names}")
+
+  defp environment_names!(names) when is_list(names) do
     unless Enum.all?(
              names,
              &(is_binary(&1) and &1 != "" and
@@ -323,7 +365,7 @@ defmodule Blitz.MixWorkspace do
     names |> Enum.uniq() |> Enum.sort()
   end
 
-  defp environment_inputs!(_), do: Mix.raise("env_inputs must be :all or a list of names")
+  defp environment_names!(_), do: Mix.raise("env_inputs must contain a list of names")
 
   @doc false
   def canonical_path(path), do: resolve_path(Path.split(Path.expand(path)), nil, 40)

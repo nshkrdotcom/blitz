@@ -38,8 +38,12 @@ failure tails and optional per-commit logs. Compact invocation removes audit
 artifacts in the owned store. Pruning keeps the 32 most recently published
 passing exact states per project/task and 64 valid pipeline manifests by
 default, removes nonpassing/malformed records and trims invalid baseline
-references. This is explicit maintenance, not a full-store scan on every run.
-Set the limits as needed; zero discards the corresponding retained index.
+references. Automatic pruning runs once after an invocation records work
+(including recorded failures) or publishes a manifest. Exact warm reads do
+not scan the full store by default. Explicit limits apply even to a warm
+invocation. Set `keep_per_task` and `keep_manifests` as Impact API options,
+or `--keep-per-task` and `--keep-manifests` on the Impact CLI. Zero discards
+the corresponding retained index. Manual pruning is also available:
 
 ```sh
 mix blitz.test_state.prune
@@ -62,8 +66,9 @@ transitive dependencies, lock/materialization state and declared inputs.
 Implementation identity invalidates evidence when relevant observation code
 changes. Standard asdf selection files are included; arbitrary custom wrappers
 or tool installations may need explicit input declarations. The default
-`env_inputs: :all` is conservative. An optional list of inherited variable
-names narrows that part of identity under a caller-owned contract; explicit
+`env_inputs: :all` is conservative. Set an optional list of inherited variable
+names or `{:except, names}` at workspace level or for a task to narrow that
+part of identity under a caller-owned contract; explicit
 child environment values/removals and conventional toolchain, loader and locale
 variables remain included. This never changes the actual child environment.
 

@@ -114,7 +114,8 @@ blitz_workspace: [
 
 Run `mix blitz.workspace test`. Project specs can include sibling checkouts.
 Workspace planning automatically schedules dependency acquisition for missing
-materialization, isolates deps and build paths, and sets `MIX_ENV`
+materialization (including dynamically configured projects), isolates deps
+and build paths, and sets `MIX_ENV`
 explicitly, and clears `HEX_API_KEY` by default (`isolation.hex_home` is opt-in). Task `env` accepts a function of the project/task
 context or an MFA for explicit additional environment values. Task names are
 atoms in configuration. The scheduler never chooses dependency sources.
@@ -124,9 +125,11 @@ have passing coverage. `Blitz.MixWorkspace.Impact.run_many!/3` plans multiple
 families and checks reusable evidence at command readiness. Blitz automatically
 discovers local dependencies and applies task-specific input profiles; no
 duplicate dependency graph or mandatory semantic key is needed for conventional
-Mix tasks. Dynamic discovery is isolated and bounded; unknown or aliased
-commands are conservatively fenced unless their validation semantics are
-established. Exact historical passes, clean baselines and verified pipeline
+Mix tasks. Literal data-only helpers need no inspector. Dynamic discovery
+is isolated and shares a bounded planning budget; readiness observations
+have their own bound. Unknown writers are fenced. If actual discovery changes
+a command's scheduling classification, the scheduler drains active work and
+retries it exclusively before launch. Exact historical passes, clean baselines and verified pipeline
 manifests remain available. A failed or interrupted attempt cannot resurrect a
 revoked pass through a baseline or manifest. Ordinary workspace execution does
 not enter the evidence path. See the
@@ -135,10 +138,13 @@ not enter the evidence path. See the
 
 Use `mix blitz.workspace test --blitz-cpu 1.5 -- --seed 0` to set a runner
 ceiling without rewriting child arguments. The new evidence store starts at
-`.blitz/state`; older evidence data is not read or migrated. Use
-`mix blitz.test_state.prune` to bound retained historical passes and manifests.
-For custom tasks, optional `env_inputs` scopes inherited environment identity
-without changing the environment delivered to the command.
+`.blitz/state`; older evidence data is not read or migrated. Compact history
+is pruned after recorded work or manifest publication, with configurable
+limits (32 passes per project/task and 64 manifests by default). Manual
+`mix blitz.test_state.prune` remains available. Workspace or task `env_inputs`
+can explicitly scope inherited environment identity (for example
+`{:except, ["CI_JOB_ID"]}`) without changing the child environment. The default
+hashes the complete effective environment.
 
 ## Breaking changes from 0.4.x
 

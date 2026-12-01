@@ -53,6 +53,18 @@ defmodule Blitz.CLITest do
     assert runner[:memory_wait_timeout] == 250
   end
 
+  test "Impact accepts nonnegative automatic retention limits" do
+    assert {"test", [], impact, []} =
+             CLI.parse(
+               ["test", "--keep-per-task", "2", "--keep-manifests=0"],
+               :impact
+             )
+
+    assert impact[:keep_per_task] == 2
+    assert impact[:keep_manifests] == 0
+    assert_raise Mix.Error, fn -> CLI.parse(["test", "--keep-per-task=-1"], :impact) end
+  end
+
   test "unknown Blitz switches, missing values and invalid budgets are rejected" do
     for args <- [
           ["test", "--blitz-workers", "2"],

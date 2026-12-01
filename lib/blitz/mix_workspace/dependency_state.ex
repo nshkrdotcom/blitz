@@ -32,77 +32,62 @@ defmodule Blitz.MixWorkspace.DependencyState do
     _ -> :unknown
   end
 
-  # The ordinary workspace path retains cheap, automatic acquisition. This
-  # check is intentionally not a full Mix configuration inspection.
-  def needs_acquisition?(%Command{} = command) do
+  # Inspect actual configuration when literal discovery cannot establish it.
+  # A caller can share a deadline across an entire planning pass. Unknown
+  # configuration never proves that dependency acquisition is unnecessary.
+  def needs_acquisition?(%Command{} = command, deadline \\ deadline(:infinity)) do
     root = command.cd || File.cwd!()
-    config = literal_configuration(root, command)
 
-    {lockfile, deps_path, required} =
-      case config do
-        {:ok, data} ->
-          {data.lockfile, data.deps_path,
-           literal_requirements(
-             data.deps,
+    with {:ok, config} <- configuration(root, command, deadline),
+         {:ok, lock} <- read_lock(config.lockfile),
+         {:ok, names, _visited} <-
+           requirements(
+             config.deps,
              command,
-             MapSet.new([Blitz.MixWorkspace.canonical_path(root)])
-           )}
+             deadline,
+             MapSet.new([
+               {Blitz.MixWorkspace.canonical_path(root), effective(command, "MIX_ENV") || "dev"}
+             ]),
+             []
+           ) do
+      required = required_packages(names, lock)
 
-        :unknown ->
-          {Path.join(root, "mix.lock"), deps_path(root, command, "deps"), :locked}
-      end
-
-    if File.exists?(lockfile) do
-      case read_lock(lockfile) do
-        {:ok, lock} ->
-          names =
-            if required == :locked, do: Map.keys(lock), else: required_packages(required, lock)
-
-          not File.dir?(deps_path) or
-            Enum.any?(
-              names,
-              &(not Map.has_key?(lock, &1) or not File.dir?(Path.join(deps_path, &1)))
-            )
-
-        :unknown ->
-          true
-      end
+      (File.exists?(config.lockfile) and not File.dir?(config.deps_path)) or
+        Enum.any?(required, fn name ->
+          not Map.has_key?(lock, name) or not File.dir?(Path.join(config.deps_path, name))
+        end)
     else
-      is_list(required) and required != []
+      _ -> true
     end
   rescue
-    _error in [ArgumentError, File.Error, FunctionClauseError] -> true
+    _ -> true
   end
 
-  defp literal_requirements(deps, command, visited) do
-    Enum.reduce_while(deps, [], fn dep, names ->
-      cond do
-        is_nil(dep.path) ->
-          {:cont, [dep.app | names]}
+  defp requirements(deps, command, deadline, visited, names) do
+    Enum.reduce_while(deps, {:ok, names, visited}, fn dep, {:ok, names, seen} ->
+      if is_nil(dep.path) do
+        {:cont, {:ok, [dep.app | names], seen}}
+      else
+        key = {Blitz.MixWorkspace.canonical_path(dep.path), dep.env}
 
-        MapSet.member?(visited, Blitz.MixWorkspace.canonical_path(dep.path)) ->
-          {:cont, names}
-
-        true ->
+        if MapSet.member?(seen, key) do
+          {:cont, {:ok, names, seen}}
+        else
           env =
             Command.normalize_env([
               {"MIX_ENV", dep.env} | List.keydelete(command.env, "MIX_ENV", 0)
             ])
 
-          case literal_configuration(dep.path, %{command | env: env, cd: dep.path}) do
-            {:ok, config} ->
-              case literal_requirements(
-                     config.deps,
-                     %{command | env: env, cd: dep.path},
-                     MapSet.put(visited, Blitz.MixWorkspace.canonical_path(dep.path))
-                   ) do
-                :locked -> {:halt, :locked}
-                children -> {:cont, children ++ names}
-              end
+          child = %{command | env: env, cd: dep.path}
 
-            :unknown ->
-              {:halt, :locked}
+          with {:ok, config} <- configuration(dep.path, child, deadline),
+               {:ok, children, seen} <-
+                 requirements(config.deps, child, deadline, MapSet.put(seen, key), names) do
+            {:cont, {:ok, children, seen}}
+          else
+            _ -> {:halt, :unknown}
           end
+        end
       end
     end)
   end
@@ -154,9 +139,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # unknown and receive a stage fence.
   defp declared_aliases(root) do
     with {:ok, source} <- File.read(Path.join(root, "mix.exs")),
-         {:ok, {:defmodule, _, [_, [do: {:__block__, _, [use_mix | forms]}]]}} <-
+         {:ok,
+          {:defmodule, _, [{:__aliases__, _, name}, [do: {:__block__, _, [use_mix | forms]}]]}}
+         when is_list(name) <-
            Code.string_to_quoted(source, emit_warnings: false),
          {:use, _, [{:__aliases__, _, [:Mix, :Project]}]} <- use_mix,
+         true <- Enum.all?(name, &is_atom/1),
          true <- Enum.all?(forms, &declaration_form?/1),
          {:ok, fields} <- fixed_definition(forms, :project, [:def]),
          true <- Keyword.keyword?(fields),
@@ -202,11 +190,14 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   def deadline(_), do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
 
+  def expired?(deadline), do: System.monotonic_time(:millisecond) >= deadline
+
   defp literal_configuration(root, command) do
     with {:ok, source} <- File.read(Path.join(root, "mix.exs")),
-         {:ok, {:defmodule, _, [_, [do: body]]}} <-
+         {:ok, {:defmodule, _, [{:__aliases__, _, name}, [do: body]]}} when is_list(name) <-
            Code.string_to_quoted(source, emit_warnings: false),
-         {:ok, config} <- literal_project(body) do
+         true <- Enum.all?(name, &is_atom/1),
+         {:ok, config} <- literal_project(body, command) do
       {:ok, normalize_config(config, root, command)}
     else
       _ -> :unknown
@@ -215,34 +206,91 @@ defmodule Blitz.MixWorkspace.DependencyState do
     _ -> :unknown
   end
 
-  defp literal_project({:__block__, _, [use_mix, project | rest]}) do
+  # Accept common data-only helpers and module attributes without evaluating
+  # code. Anything outside this small grammar still uses isolated discovery.
+  defp literal_project({:__block__, _, [use_mix | forms]}, command) do
     with {:use, _, [{:__aliases__, _, [:Mix, :Project]}]} <- use_mix,
-         {:def, _, [{:project, _, args}, [do: fields]]} when args in [nil, []] <- project,
-         true <- Keyword.keyword?(fields),
-         true <- Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)),
-         {:ok, fields} <- substitute_deps(fields, rest) do
-      {:ok, literal(fields)}
+         {:ok, functions, _attrs} <- literal_forms(forms, %{}, %{}),
+         %{project: {:def, body, attrs}} <- functions do
+      # Validate every definition, not only project/0: compile-time hooks and
+      # nonliteral bodies cannot silently be ignored by this fast path.
+      context = %{
+        env: effective(command, "MIX_ENV") || "dev",
+        target: effective(command, "MIX_TARGET") || "host"
+      }
+
+      Enum.each(functions, fn {name, {_, value, bindings}} ->
+        project_value(value, {bindings, context}, functions, MapSet.new([name]))
+      end)
+
+      fields = project_value(body, {attrs, context}, functions, MapSet.new([:project]))
+
+      if Keyword.keyword?(fields) and Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)),
+        do: {:ok, fields},
+        else: :unknown
     else
       _ -> :unknown
     end
   end
 
-  defp literal_project(_), do: :unknown
+  defp literal_project(_, _), do: :unknown
 
-  defp substitute_deps(fields, []), do: {:ok, fields}
+  defp literal_forms([], functions, attrs), do: {:ok, functions, attrs}
 
-  defp substitute_deps(fields, [{kind, _, [{:deps, _, args}, [do: deps]]}])
-       when kind in [:def, :defp] and args in [nil, []] do
-    case Keyword.fetch(fields, :deps) do
-      {:ok, {:deps, _, call_args}} when call_args in [nil, []] ->
-        {:ok, Keyword.put(fields, :deps, deps)}
-
-      _ ->
-        :unknown
-    end
+  defp literal_forms([{:@, _, [{name, _, [value]}]} | rest], functions, attrs)
+       when name in [:version, :app, :moduledoc, :doc, :shortdoc] do
+    literal_forms(rest, functions, Map.put(attrs, name, literal(value)))
   end
 
-  defp substitute_deps(_, _), do: :unknown
+  defp literal_forms([{kind, _, [{name, _, args}, [do: value]]} | rest], functions, attrs)
+       when kind in [:def, :defp] and is_atom(name) and args in [nil, []] do
+    if Map.has_key?(functions, name) or
+         name in [:__info__, :__before_compile__, :__after_compile__],
+       do: :unknown,
+       else: literal_forms(rest, Map.put(functions, name, {kind, value, attrs}), attrs)
+  end
+
+  defp literal_forms(_, _, _), do: :unknown
+
+  defp project_value({:@, _, [{name, _, args}]}, {attrs, _context}, _functions, _seen)
+       when args in [nil, []], do: Map.fetch!(attrs, name)
+
+  # The generated Mix project uses this pure environment comparison for
+  # start_permanent. Compare against the child's environment without running
+  # Mix code or creating atoms from arbitrary environment strings.
+  defp project_value(
+         {:==, _, [{{:., _, [{:__aliases__, _, [:Mix]}, key]}, _, []}, expected]},
+         {_attrs, context},
+         _functions,
+         _seen
+       )
+       when key in [:env, :target] and is_atom(expected),
+       do: context[key] == Atom.to_string(expected)
+
+  defp project_value({:%{}, _, entries}, bindings, functions, seen) do
+    Map.new(entries, fn {key, value} ->
+      {project_value(key, bindings, functions, seen),
+       project_value(value, bindings, functions, seen)}
+    end)
+  end
+
+  defp project_value({:{}, _, entries}, bindings, functions, seen),
+    do: entries |> Enum.map(&project_value(&1, bindings, functions, seen)) |> List.to_tuple()
+
+  defp project_value({name, _, args}, {_attrs, context}, functions, seen)
+       when is_atom(name) and args in [nil, []] do
+    if MapSet.member?(seen, name), do: raise(ArgumentError, "recursive project helper")
+    {_, body, attrs} = Map.fetch!(functions, name)
+    project_value(body, {attrs, context}, functions, MapSet.put(seen, name))
+  end
+
+  defp project_value({a, b}, bindings, functions, seen),
+    do: {project_value(a, bindings, functions, seen), project_value(b, bindings, functions, seen)}
+
+  defp project_value(values, bindings, functions, seen) when is_list(values),
+    do: Enum.map(values, &project_value(&1, bindings, functions, seen))
+
+  defp project_value(value, _bindings, _functions, _seen), do: literal(value)
 
   defp normalize_config(config, root, command) do
     env = effective(command, "MIX_ENV") || "dev"
@@ -324,7 +372,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # inspector cache. Arbitrary Mix configuration is trusted project code, but
   # its Mix stack, modules, application env and persistent terms stay isolated.
   @inspect_project ~S"""
-  [response, milliseconds | task_args] = System.argv()
+  [response, milliseconds, response_limit | task_args] = System.argv()
   System.argv(task_args)
   # The parent also has a monotonic deadline. This local watchdog prevents
   # normal BEAM code from continuing indefinitely if the parent closes its
@@ -367,7 +415,9 @@ defmodule Blitz.MixWorkspace.DependencyState do
       lockfile: Path.expand(Keyword.get(config, :lockfile, "mix.lock"), root),
       aliases: config |> Keyword.get(:aliases, []) |> Keyword.keys() |> Enum.map(&to_string/1)
     }
-    File.write!(response, JSON.encode!(data), [:exclusive])
+    encoded = JSON.encode!(data)
+    if byte_size(encoded) > String.to_integer(response_limit), do: System.halt(2)
+    File.write!(response, encoded, [:exclusive])
   end)
   """
 
@@ -440,7 +490,14 @@ defmodule Blitz.MixWorkspace.DependencyState do
           :in,
           :stderr_to_stdout,
           {:args,
-           ["-e", @inspect_project, "--", response, Integer.to_string(remaining) | command.args]},
+           [
+             "-e",
+             @inspect_project,
+             "--",
+             response,
+             Integer.to_string(remaining),
+             Integer.to_string(@max_response_bytes) | command.args
+           ]},
           {:cd, root},
           {:env, env}
         ])

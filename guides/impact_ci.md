@@ -16,17 +16,27 @@ Conventional tasks need only their existing Mix args and optional environment
 settings. Blitz discovers dependencies from Mix configuration, observes the
 local path closure and the lock/materialization state, and applies built-in
 input profiles. It does not require a second dependency graph. Literal Mix
-project definitions are read without evaluating them. Dynamic configuration is
-inspected in a fresh Elixir process with the command's effective environment
-and task arguments; ordinary workspace runs do not launch that inspector.
-Each dependency observation shares a monotonic discovery budget of up to 15
-seconds across its dynamic child inspections, or the shorter finite runner
-`timeout`. Child output consumption and the JSON response size are limited
+project definitions, including supported data-only helpers and attributes,
+are read without evaluating them. Dynamic configuration is inspected in a
+fresh Elixir process with the command's effective environment and task
+arguments. Ordinary workspace runs may inspect dynamic configuration for
+automatic dependency acquisition, but never use Impact evidence. Initial
+planning shares one monotonic discovery budget across selected projects and
+tasks, including dry-run or clean-manifest verification. Each readiness
+observation has its own budget across the dependency closure. Each budget
+is up to 15 seconds, or the shorter finite runner `timeout`. Child output consumption and the JSON response size are limited
 (1 MiB and 8 MiB respectively). On failure, excess output or timeout, discovery
 is unknown, never an empty dependency list. The parent closes the port and
 its child-local watchdog halts normal BEAM code; this is not containment of
 arbitrary native code or detached children. The inspection budget is not an
-end-to-end pipeline or filesystem-I/O deadline.
+end-to-end pipeline or filesystem-I/O deadline. Dynamic acquisition uses
+the actual lockfile, dependency directory, active declarations and path closure.
+Unknown discovery schedules acquisition when preflight is enabled; an
+unconfigured acquisition task defaults to `mix deps.get`. The target
+command's explicit environment takes precedence over acquisition defaults.
+Preflight is planned before execution; an existing planned acquisition is
+rechecked at readiness. If a previous task introduces wholly new dependencies,
+plan acquisition explicitly in that pipeline.
 
 ## Decisions and pipelines
 
@@ -38,12 +48,15 @@ command semantics. Conventional acquisition forms its own batch, with distinct
 projects eligible to overlap. Unknown tasks, overridden aliases, mutating
 formatting and other opaque writers are fenced and serialized rather than
 allowed to overlap unrelated validations or each other. Project alias keys
-are checked without launching an extra inspection VM; if their shape cannot
-be established statically, that stage receives a conservative fence. Following
-a writer, later stages are classified again. If actual discovery reveals a
-writer in a batch already admitting validations, Blitz fails that command
-closed rather than executing it unsafely. Writers do not indiscriminately clear
-every project's historical passes.
+are checked without launching an extra inspection VM. A stage with uncertain
+semantics is a boundary between pipelined stages; compatible candidates
+within it can still overlap. Following a writer, later groups are classified
+again. If actual discovery reveals a different scheduling classification,
+Blitz releases the unused reservation, drains active workers, observes again
+and retries the command exclusively. The command has not executed and its
+evidence has not been changed by the deferred attempt. Genuine opaque writers
+remain exclusive. Writers do not indiscriminately clear every project's
+historical passes.
 
 ```elixir
 Blitz.MixWorkspace.Impact.run_many!(workspace, [
@@ -124,7 +137,9 @@ or forced execution.
 
 By default the entire effective child environment is hashed. If a consumer
 can establish which inherited variables affect its validation, it may narrow
-that identity explicitly, for example `env_inputs: ["DATABASE_URL"]`. Explicit
+that identity explicitly, for example `env_inputs: ["DATABASE_URL"]` or
+`env_inputs: {:except, ["CI_JOB_ID"]}`. Configure a scope once at workspace
+level or override it for individual tasks. Explicit
 child overrides/removals and conventional toolchain, loader and locale
 variables remain included. The actual child environment is unchanged. Do not
 omit inherited variables that dynamic configuration or commands may read.

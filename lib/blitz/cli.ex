@@ -23,7 +23,9 @@ defmodule Blitz.CLI do
     "--store-dir" => {:impact, :store_dir, :string},
     "--base" => {:impact, :base, :string},
     "--head" => {:impact, :head, :string},
-    "--retention" => {:impact, :retention, :retention}
+    "--retention" => {:impact, :retention, :retention},
+    "--keep-per-task" => {:impact, :keep_per_task, :nonnegative},
+    "--keep-manifests" => {:impact, :keep_manifests, :nonnegative}
   }
   @impact_booleans %{
     "--dry-run" => {:dry_run, true},

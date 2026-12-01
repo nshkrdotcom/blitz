@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep a single static stage scheduler; skip verified commands before resource
   admission. Hand immediate dirty observations to the admitted worker, discard
   observations across admission waits, and stop manifest verification at the
-  first mismatch. Ordinary workspace
-  execution does not use Impact evidence or isolated project inspection.
+  first mismatch. Safely drain active work and retry newly discovered writers
+  exclusively before launch, keeping predecessor ordering and grouped results.
+  Ordinary workspace execution does not use Impact evidence.
 - Separate subprocess execution from scheduling. Resolve the executable against
   the child's working directory and effective PATH, preserve exact argv and
   environment removals, retain bounded output tails and complete optional logs,
@@ -39,11 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cancellation on supported hosts; ordinary execution works with native ports
   when those tools are absent. No third-party runtime dependency is introduced.
 - Discover conventional literal Mix dependencies without evaluating project code
-  in the coordinator. Evaluate dynamic project configuration in a fresh child
-  only when Impact needs it. Bound dynamic inspection time, output consumption
-  and response size; propagate unknown discovery without granting reuse.
-  Check locked dependency presence and observe transitive path inputs and
-  materialized dependency contents.
+  in the coordinator, including data-only helpers and common literal attributes.
+  Evaluate dynamic configuration in a fresh child when acquisition or evidence
+  needs it. Share one initial discovery deadline across selected projects and
+  tasks; separately bound readiness observations, output and response size.
+  Use actual active declarations, lockfile and dependency paths for conditional
+  acquisition, including transitive path inputs and locked packages. Unknown
+  discovery cannot authorize reuse or prove materialization complete.
 - Read project source bytes once per observation and share content digests
   across task profiles. Use deterministic term hashing and OTP crypto.
 - Revoke exact passing evidence before execution and publish only after a
@@ -52,12 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Keep historical exact passes across source changes; verify current command
   identity before using a clean-pipeline manifest. Use actual task semantics
   for both reuse and writer fencing; reclassify following writer boundaries,
-  serialize opaque writers, and reject unexpected writers in shared batches.
+  serialize genuinely opaque writers, and allow compatible candidates within
+  a mixed stage to overlap subject to actual classification.
   Do not clear unrelated historical passes indiscriminately.
 - Use an exclusively owned, atomically written JSON state store with exact
-  digest records, optional audit streams and explicit pruning. Keep configurable
-  recent passing states per project/task and valid manifests during pruning;
-  remove invalid references without resurrecting revoked evidence. **Breaking:**
+  digest records, optional audit streams and automatic post-write pruning. Keep
+  configurable recent passing states per project/task and valid manifests;
+  retain explicit pruning without scanning unchanged warm reads by default.
+  Remove invalid references without resurrecting revoked evidence. Support
+  workspace-wide and per-task inherited-environment exclusion scopes. **Breaking:**
   the fresh store at `.blitz/state` does not read or migrate older evidence.
 
 ### Removed

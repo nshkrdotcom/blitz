@@ -202,9 +202,37 @@ defmodule Blitz.Runner do
 
     state = %{state | pending: pending}
 
-    if pending == [] or not Enum.any?(pending, &ready?(&1, state)),
-      do: state,
-      else: admit_ready(state, :unobserved)
+    exclusive = state.policy && Enum.find(pending, &Map.get(&1, :exclusive?, false))
+
+    cond do
+      pending == [] ->
+        state
+
+      state.policy &&
+          Enum.any?(state.running, fn {_, job} -> Map.get(job.item, :exclusive?, false) end) ->
+        state
+
+      exclusive && map_size(state.running) > 0 ->
+        state
+
+      exclusive ->
+        admit_exclusive(state, exclusive)
+
+      Enum.any?(pending, &ready?(&1, state)) ->
+        admit_ready(state, :unobserved)
+
+      true ->
+        state
+    end
+  end
+
+  defp admit_exclusive(state, item) do
+    # A deferred item was already ready. No other admission is allowed
+    # until it finishes, including while it waits for memory.
+    {state, kept, _, skipped?} = admit_item(item, {state, [], :unobserved, false})
+    pending = Enum.reject(state.pending, &(&1.index == item.index))
+    state = %{state | pending: kept ++ pending}
+    if skipped?, do: admit_pending(state), else: state
   end
 
   defp admit_ready(state, memory) do
@@ -295,7 +323,16 @@ defmodule Blitz.Runner do
           ProcessExecution.execute(item.command, options, table, item.index)
         end
 
-        if policy, do: policy.run.(item.stage, item.command, prepared, execute), else: execute.()
+        if policy,
+          do:
+            policy.run.(
+              item.stage,
+              item.command,
+              prepared,
+              execute,
+              Map.get(item, :exclusive?, false)
+            ),
+          else: execute.()
       end)
 
     job = %{item: item, pid: task.pid, cpu: cpu, started: now()}
@@ -370,7 +407,25 @@ defmodule Blitz.Runner do
         reserved: state.reserved - job.item.demand.memory_mib
     }
 
-    complete(state, job.item, result)
+    if result == :exclusive do
+      # The policy declined to launch the external command. Release the
+      # reservation, keep its predecessor relation unresolved, and retry
+      # with a fresh observation after all active workers have drained.
+      item = Map.merge(job.item, %{exclusive?: true, checked?: true})
+
+      pending =
+        Enum.sort_by([item | state.pending], fn pending ->
+          {if(Map.get(pending, :exclusive?, false), do: 0, else: 1),
+           if(Map.get(pending, :exclusive?, false),
+             do: pending.index,
+             else: -pending.demand.priority
+           ), pending.index}
+        end)
+
+      %{state | pending: pending}
+    else
+      complete(state, job.item, result)
+    end
   end
 
   defp complete(state, item, result) do

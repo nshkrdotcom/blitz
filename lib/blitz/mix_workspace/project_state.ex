@@ -7,22 +7,106 @@ defmodule Blitz.MixWorkspace.ProjectState do
 
   # Observe the actual ready command, not a stale pipeline-wide snapshot.
   # Discovery is automatic; explicit inputs extend rather than replace it.
-  def snapshot(workspace, command, task, store, opts, project_paths) do
+  def snapshot(
+        workspace,
+        command,
+        task,
+        store,
+        opts,
+        project_paths,
+        deadline \\ nil,
+        diagnostics? \\ false
+      ) do
     root = Path.expand(command.cd || workspace.root)
     config = MixWorkspace.task_config(workspace, task)
     runner = Map.new(Keyword.get(opts, :runner, [])) |> Map.put_new(:emit_output?, true)
     env = effective_env(command, runner)
     command = %{command | env: ProcessExecution.child_env(command, runner), cd: root}
-    deadline = DependencyState.deadline(Map.get(runner, :timeout, :infinity))
-    discovery = DependencyState.observe_until(root, command, deadline)
+    deadline = deadline || DependencyState.deadline(Map.get(runner, :timeout, :infinity))
+    # A command that is a writer even with an empty alias set cannot reuse
+    # evidence. Avoid discovery and input hashing on its actual run; an
+    # explicit diagnostic plan can still show the full dependency graph.
+    if not diagnostics? and semantics(command, config, task, []) == :writer do
+      writer_snapshot(command, task, config, env)
+    else
+      discovery = DependencyState.observe_until(root, command, deadline)
 
-    aliases =
-      case discovery do
-        {:ok, observation} -> observation.aliases
-        :unknown -> DependencyState.literal_aliases(root)
+      aliases =
+        case discovery do
+          {:ok, observation} -> observation.aliases
+          :unknown -> :unknown
+        end
+
+      semantics = semantics(command, config, task, aliases)
+
+      if semantics == :writer and not diagnostics? do
+        writer_snapshot(command, task, config, env)
+      else
+        observed_snapshot(
+          workspace,
+          command,
+          task,
+          store,
+          opts,
+          project_paths,
+          config,
+          env,
+          discovery,
+          deadline,
+          semantics
+        )
       end
+    end
+  rescue
+    _error in [ArgumentError, File.Error, ErlangError, FunctionClauseError, KeyError] ->
+      %{
+        hash: Hash.hash("unknown inputs", {command.id, task}),
+        project_task_hash: nil,
+        env_hash: nil,
+        graph: %{},
+        known?: false,
+        materialized?: false,
+        outputs?: false,
+        reusable?: false,
+        semantics: :writer
+      }
+  end
 
-    semantics = semantics(command, config, task, aliases)
+  defp writer_snapshot(command, task, config, env) do
+    env_hash = Hash.hash("environment", environment_identity(command, config, env))
+
+    %{
+      hash:
+        Hash.hash(
+          "unverified writer",
+          {command.id, task, command.command, command.args, command.cd, command.requires,
+           env_hash}
+        ),
+      project_task_hash: nil,
+      env_hash: env_hash,
+      graph: %{},
+      known?: false,
+      materialized?: false,
+      outputs?: outputs_present?(command, config),
+      reusable?: false,
+      semantics: :writer
+    }
+  end
+
+  defp observed_snapshot(
+         workspace,
+         command,
+         task,
+         store,
+         opts,
+         project_paths,
+         config,
+         env,
+         discovery,
+         deadline,
+         semantics
+       ) do
+    root = command.cd
 
     profile =
       case semantics do
@@ -81,19 +165,6 @@ defmodule Blitz.MixWorkspace.ProjectState do
       reusable?: semantics != :writer and dependency != :unknown,
       semantics: semantics
     }
-  rescue
-    _error in [ArgumentError, File.Error, ErlangError, FunctionClauseError, KeyError] ->
-      %{
-        hash: Hash.hash("unknown inputs", {command.id, task}),
-        project_task_hash: nil,
-        env_hash: nil,
-        graph: %{},
-        known?: false,
-        materialized?: false,
-        outputs?: false,
-        reusable?: false,
-        semantics: :writer
-      }
   end
 
   defp effective_env(command, options) do
@@ -108,7 +179,17 @@ defmodule Blitz.MixWorkspace.ProjectState do
   # remain in identity, regardless of the optional inherited allowlist.
   defp environment_identity(_command, %{env_inputs: :all}, env), do: env
 
-  defp environment_identity(command, %{env_inputs: names}, env) do
+  defp environment_identity(command, %{env_inputs: {:except, names}}, env) do
+    # An exclusion contract is easier to maintain than a complete allowlist.
+    # Never allow it to remove explicit overrides or standard runtime inputs.
+    selected = Map.keys(env) -- names
+    scoped_environment(command, selected, env)
+  end
+
+  defp environment_identity(command, %{env_inputs: names}, env),
+    do: scoped_environment(command, names, env)
+
+  defp scoped_environment(command, names, env) do
     required =
       names ++
         Enum.map(command.env, &elem(&1, 0)) ++

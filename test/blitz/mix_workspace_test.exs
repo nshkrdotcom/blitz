@@ -195,7 +195,7 @@ defmodule Blitz.MixWorkspaceTest do
       end
 
     assert error.message =~ "unknown tasks.test config key :argz"
-    assert error.message =~ "args, color, env, evidence"
+    assert error.message =~ "args, color, env, env_inputs, evidence"
     assert error.message =~ "preflight?"
   end
 

@@ -121,7 +121,7 @@ defmodule Blitz.ResourceRunnerTest do
         send(parent, {:observed, command.id})
         {:run, {:observation, command.id}}
       end,
-      run: fn _, command, prepared, execute ->
+      run: fn _, command, prepared, execute, _exclusive? ->
         send(parent, {:prepared, command.id, prepared, self()})
 
         if command.id == "first" do
@@ -153,12 +153,98 @@ defmodule Blitz.ResourceRunnerTest do
     assert {:ok, [[%{id: "first"}, %{id: "second"}]]} = Task.await(invocation, 10_000)
   end
 
+  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 384
+  test "a deferred writer drains active work and retries without completing its predecessor" do
+    parent = self()
+    active = :ets.new(:exclusive_retry_test, [:set, :public])
+
+    commands = [
+      Gate.command("reader", "reader"),
+      Gate.command("writer", "writer"),
+      Gate.command("later", "later")
+    ]
+
+    policy = %{
+      skip: fn _, _ -> :run end,
+      run: fn
+        0, %{id: "reader"}, _, execute, false ->
+          :ets.insert(active, {:reader, true})
+          send(parent, {:reader_ready, self()})
+
+          receive do
+            :release -> :ok
+          after
+            10_000 -> raise "reader synchronization expired"
+          end
+
+          result = execute.()
+          :ets.delete(active, :reader)
+          result
+
+        0, %{id: "writer"}, _, _execute, false ->
+          send(parent, {:first_writer, self()})
+
+          receive do
+            :defer -> :exclusive
+          after
+            10_000 -> raise "writer synchronization expired"
+          end
+
+        0, %{id: "writer"}, nil, execute, true ->
+          assert :ets.lookup(active, :reader) == []
+          assert :ets.lookup(active, :later) == []
+          :ets.insert(active, {:exclusive_writer, true})
+          send(parent, :exclusive_writer)
+          result = execute.()
+          :ets.delete(active, :exclusive_writer)
+          :ets.insert(active, {:writer_finished, true})
+          result
+
+        0, %{id: "later"}, _, execute, false ->
+          :ets.insert(active, {:later, true})
+          assert :ets.lookup(active, :exclusive_writer) == []
+          result = execute.()
+          :ets.delete(active, :later)
+          result
+
+        1, %{id: "writer"}, _, execute, false ->
+          assert :ets.lookup(active, :writer_finished) == [{:writer_finished, true}]
+          execute.()
+      end
+    }
+
+    invocation =
+      Task.async(fn ->
+        Blitz.Runner.run(
+          [
+            %{commands: commands},
+            %{commands: [Gate.command("writer", "successor")]}
+          ],
+          [budget: [cpu: 2, memory_mib: 384], announce?: false, emit_output?: false],
+          policy
+        )
+      end)
+
+    assert_receive {:reader_ready, reader}, 5_000
+    assert_receive {:first_writer, writer}, 5_000
+    send(writer, :defer)
+    refute_receive :exclusive_writer, 100
+    send(reader, :release)
+    assert_receive :exclusive_writer, 5_000
+
+    assert {:ok,
+            [
+              [%{id: "reader"}, %{id: "writer"}, %{id: "later"}],
+              [%{id: "writer", output_tail: ["successor"]}]
+            ]} = Task.await(invocation, 15_000)
+  end
+
   test "a verified skip does not require a viable command resource reservation" do
     command = Blitz.command(id: "skip", command: "not-needed", resources: [memory_mib: 512])
 
     policy = %{
       skip: fn _, _ -> {:skip, "already passed", %{covered?: true}} end,
-      run: fn _, _, _, _ -> flunk("a proven skip must not launch") end
+      run: fn _, _, _, _, _ -> flunk("a proven skip must not launch") end
     }
 
     assert {:ok, [[{:skip, "already passed", %{covered?: true}}]]} =

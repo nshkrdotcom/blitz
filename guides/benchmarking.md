@@ -29,8 +29,11 @@ observation for a normal warm skip, two for a cold execution or immediately
 admitted dirty execution, and a fresh pre-execution observation if admission
 was delayed. A rejected clean manifest may add an earlier partial verification.
 Count actual discovery launches and materialization reads on shared dependency
-graphs. Test history pruning separately from execution; it is explicit
-maintenance. Compare identical workload semantics when exercising the optional
+graphs, and check the shared initial planning budget with multiple dynamic
+projects. Measure automatic pruning in dirty/mutating runs and verify it is
+not added to ordinary exact warm reads. Include mixed reader/writer stages
+and exclusive retries in correctness checks. Compare identical workload
+semantics when exercising the optional
 inherited-environment scope. Keep memory admission conservative when telemetry
 is uncertain; measure idle waits and utilization rather than relaxing safety
 simply to obtain a better benchmark.
