@@ -1,6 +1,9 @@
 defmodule Blitz.ImpactTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.Fixture
+  alias Blitz.TestSupport.CommandGate, as: Gate
+
   alias Blitz.{Error, MixWorkspace}
   alias Blitz.MixWorkspace.Impact
   alias Blitz.TestState.Store
@@ -8,7 +11,7 @@ defmodule Blitz.ImpactTest do
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
   setup do
-    base = Blitz.TestSupport.Fixture.create_dir!()
+    base = Fixture.create_dir!()
 
     root = Path.join(base, "workspace")
     for path <- ["a", "b", "../external", "../leaf"], do: project(root, path)
@@ -427,7 +430,6 @@ defmodule Blitz.ImpactTest do
   @capacity Blitz.Resources.detect()
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 128
   test "read-only stages overlap projects but finalize same-id predecessors first", %{root: root} do
-    alias Blitz.TestSupport.CommandGate, as: Gate
     workspace = config(root)
 
     mapped = fn command ->

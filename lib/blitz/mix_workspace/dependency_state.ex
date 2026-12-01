@@ -145,7 +145,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # path, never launch an extra VM for each checkout. Unsupported closure
   # is unknown, not an empty successful dependency graph.
   def package_status(deps, lock, deps_path, command, deadline) do
-    packages(deps, lock, deps_path, command, deadline, MapSet.new(), :ready)
+    packages(deps, lock, deps_path, command, deadline, %{}, :ready)
   end
 
   defp packages([], _, _, _, _, _, status), do: status
@@ -154,13 +154,13 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp packages([dep | rest], lock, deps_path, command, deadline, seen, status) do
     key = {dep.app, dep.env}
 
-    if MapSet.member?(seen, key) do
+    if Map.has_key?(seen, key) do
       packages(rest, lock, deps_path, command, deadline, seen, status)
     else
       path = Path.join(deps_path, dep.app)
       {next, found} = package_children(lock[dep.app], path, dep, lock, command, deadline)
       status = if found == :ready, do: status, else: found
-      packages(next ++ rest, lock, deps_path, command, deadline, MapSet.put(seen, key), status)
+      packages(next ++ rest, lock, deps_path, command, deadline, Map.put(seen, key, true), status)
     end
   end
 

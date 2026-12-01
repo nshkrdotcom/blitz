@@ -1,8 +1,10 @@
 defmodule Blitz.ProcessExecutionTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.{Fixture, IsolatedVM}
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
   alias Blitz.TestSupport.CommandGate, as: Gate
@@ -23,7 +25,7 @@ defmodule Blitz.ProcessExecutionTest do
   end
 
   test "commands receive EOF on stdin" do
-    Blitz.TestSupport.IsolatedVM.run!(~S"""
+    IsolatedVM.run!(~S"""
     command = Blitz.command(id: "stdin", command: "sh", args: ["-c", "read line; exit $?"])
 
     assert {:error, %Blitz.Error{}, [[%{exit_code: 1}]]} =
@@ -132,14 +134,17 @@ defmodule Blitz.ProcessExecutionTest do
   test "invocation death closes the worker port and leaves pending work unadmitted" do
     with_active_command(fn gate, caller, worker ->
       {port, scheduler} = worker_links(worker)
-      port_ref = :erlang.monitor(:port, port)
-      worker_ref = Process.monitor(worker)
-      scheduler_ref = Process.monitor(scheduler)
+      port_ref = monitor_live!(port)
+      worker_ref = monitor_live!(worker)
+      scheduler_ref = monitor_live!(scheduler)
 
       assert Task.shutdown(caller, :brutal_kill) == nil
-      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 30_000
-      assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 30_000
-      assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 30_000
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, worker_reason}, 30_000
+      assert worker_reason == :killed
+      assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, scheduler_reason}, 30_000
+      assert scheduler_reason == :normal
+      assert_receive {:DOWN, ^port_ref, :port, ^port, port_reason}, 30_000
+      refute port_reason == :noproc
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
@@ -148,13 +153,14 @@ defmodule Blitz.ProcessExecutionTest do
   test "unexpected worker death closes its port and stops admission even without fail-fast" do
     with_active_command(fn gate, caller, worker ->
       {port, _scheduler} = worker_links(worker)
-      port_ref = :erlang.monitor(:port, port)
+      port_ref = monitor_live!(port)
       Process.exit(worker, :kill)
 
       assert {:error, %Blitz.Error{}, [[%{failure_kind: :worker_crash, output_tail: ["ready"]}]]} =
                Gate.await(caller)
 
-      assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 30_000
+      assert_receive {:DOWN, ^port_ref, :port, ^port, port_reason}, 30_000
+      refute port_reason == :noproc
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
@@ -164,12 +170,14 @@ defmodule Blitz.ProcessExecutionTest do
     with_active_command(fn gate, caller, worker ->
       Process.unlink(caller.pid)
       {port, scheduler} = worker_links(worker)
-      port_ref = :erlang.monitor(:port, port)
-      worker_ref = Process.monitor(worker)
+      port_ref = monitor_live!(port)
+      worker_ref = monitor_live!(worker)
       Process.exit(scheduler, :kill)
       assert {:exit, _} = Task.yield(caller, 30_000)
-      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 30_000
-      assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 30_000
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, worker_reason}, 30_000
+      assert worker_reason == :killed
+      assert_receive {:DOWN, ^port_ref, :port, ^port, port_reason}, 30_000
+      refute port_reason == :noproc
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
@@ -209,7 +217,7 @@ defmodule Blitz.ProcessExecutionTest do
     File.chmod!(timeout, 0o700)
     File.ln_s!(System.find_executable("kill"), Path.join(root, "kill"))
 
-    Blitz.TestSupport.IsolatedVM.run!(
+    IsolatedVM.run!(
       ~S"""
       command = Blitz.command(id: "ordinary", command: "/bin/sh", args: ["-c", "true"])
       for path <- [Path.join(root, "absent"), root] do
@@ -234,6 +242,22 @@ defmodule Blitz.ProcessExecutionTest do
     caller = Gate.run(gate, fn -> Blitz.run(stages, budget: [cpu: 1]) end)
     %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
     Gate.with_connection(listener, fn _socket -> fun.(gate, caller, worker) end)
+  end
+
+  # Monitoring is asynchronous. A synchronous information request
+  # confirms registration before another entity can terminate the target.
+  defp monitor_live!(pid) when is_pid(pid) do
+    ref = Process.monitor(pid)
+    assert {:monitored_by, observers} = Process.info(pid, :monitored_by)
+    assert self() in observers
+    ref
+  end
+
+  defp monitor_live!(port) when is_port(port) do
+    ref = :erlang.monitor(:port, port)
+    assert {:monitored_by, observers} = Port.info(port, :monitored_by)
+    assert self() in observers
+    ref
   end
 
   defp worker_links(worker) do

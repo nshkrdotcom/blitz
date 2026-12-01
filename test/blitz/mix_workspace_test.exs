@@ -1,6 +1,8 @@
 defmodule Blitz.MixWorkspaceTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.Fixture
+
   import ExUnit.CaptureIO
 
   alias Blitz.MixWorkspace
@@ -350,6 +352,7 @@ defmodule Blitz.MixWorkspaceTest do
   end
 
   @tag :ansi_regression
+  @tag :slow
   test "does not force ANSI for non-ANSI parents, no-color flags or quiet runs" do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
@@ -376,6 +379,7 @@ defmodule Blitz.MixWorkspaceTest do
     end)
   end
 
+  @tag :slow
   test "generic mix task can run multiple workspace stages in one process" do
     with_tmp_workspace(fn root ->
       File.mkdir_p!(Path.join(root, "lib"))
@@ -421,7 +425,7 @@ defmodule Blitz.MixWorkspaceTest do
       )
 
       {output, 0} =
-        Blitz.TestSupport.IsolatedVM.command(
+        IsolatedVM.command(
           "mix",
           [
             "run",
@@ -477,7 +481,7 @@ defmodule Blitz.MixWorkspaceTest do
     ]
   end
 
-  defp with_tmp_workspace(fun), do: Blitz.TestSupport.Fixture.with_dir(fun)
+  defp with_tmp_workspace(fun), do: Fixture.with_dir(fun)
 
   defp create_mix_project!(workspace_root, relative_path, opts \\ []) do
     project_root =

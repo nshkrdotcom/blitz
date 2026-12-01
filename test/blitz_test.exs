@@ -1,8 +1,10 @@
 defmodule BlitzTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.Fixture
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
   import ExUnit.CaptureIO
@@ -31,6 +33,20 @@ defmodule BlitzTest do
       assert fast_result.exit_code == 0
       assert Gate.output(gate) =~ "slow | slow"
       assert Gate.output(gate) =~ "fast | fast"
+    end)
+  end
+
+  test "command gate reports completion instead of waiting for absent output" do
+    Gate.with_gate(fn gate ->
+      task = Gate.run(gate, fn -> :done end)
+
+      assert_raise ExUnit.AssertionError,
+                   ~r/invocation finished before expected command event/,
+                   fn ->
+                     Gate.starts(gate, ["missing"])
+                   end
+
+      assert Gate.await(task) == :done
     end)
   end
 

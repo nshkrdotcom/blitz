@@ -229,7 +229,8 @@ defmodule Blitz.ResourceRunnerTest do
     assert_receive {:first_writer, writer}, 30_000
     writer_ref = Process.monitor(writer)
     send(writer, :defer)
-    assert_receive {:DOWN, ^writer_ref, :process, ^writer, :normal}, 30_000
+    assert_receive {:DOWN, ^writer_ref, :process, ^writer, writer_reason}, 30_000
+    assert writer_reason == :normal
     assert :ets.lookup(active, :reader) == [{:reader, true}]
     send(reader, :release)
     assert_receive :exclusive_writer, 30_000
@@ -299,6 +300,7 @@ defmodule Blitz.ResourceRunnerTest do
   end
 
   @tag skip: not @group_tools
+  @tag :slow
   test "deadline terminates a command group including descendants and retains streamed output" do
     Gate.with_blocked_command(fn child, listener ->
       command =

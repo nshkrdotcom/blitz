@@ -166,12 +166,16 @@ defmodule Blitz.TestState.FileFingerprint do
     end
   end
 
+  defp walk_entry(name, acc, _root, "", _store) when name in @generated, do: acc
+
+  defp walk_entry(name, acc, _root, _relative, _store) when name in [".git", ".blitz"],
+    do: acc
+
   defp walk_entry(name, {files, known?}, root, relative, store) do
     child = if relative == "", do: name, else: Path.join(relative, name)
     path = Path.join(root, child)
 
-    if (relative == "" and name in @generated) or name in [".git", ".blitz"] or
-         inside?(path, store) do
+    if inside?(path, store) do
       {files, known?}
     else
       case File.lstat(path) do

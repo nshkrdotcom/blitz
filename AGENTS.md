@@ -35,7 +35,10 @@
   message/monitor/socket synchronization and isolated child BEAMs only for
   genuinely VM-global test settings. No sleeps or elapsed-time assertions for
   ordering; real deadline tests must exercise actual deadlines. Preserve
-  behavioral tests and keep README, guides and changelog accurate. Keep
+  behavioral tests and keep README, guides and changelog accurate.
+  Tag inherently expensive native integration and deadline tests as `:slow`
+  only after eliminating avoidable work. Default tests exclude this tag;
+  qualification and CI must include it. Keep
   historical release links.
 - Use native existing asdf installations (one Elixir 1.18 and one 1.20).
   Ordinary project dependency downloads/updates, lockfile resolution, PLTs and

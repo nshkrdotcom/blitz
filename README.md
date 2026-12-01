@@ -170,10 +170,14 @@ hashes the complete effective environment.
 ```bash
 mix format
 mix compile --warnings-as-errors
-mix test --warnings-as-errors
+mix test --warnings-as-errors --include slow
 mix credo --strict
 mix dialyzer
 mix docs --warnings-as-errors
 ```
+
+The default `mix test` runs the fast suite. Use `mix test --include slow`
+to run the complete suite or `mix test --only slow` for the slower native
+integration and deadline tests. CI always includes slow tests.
 
 MIT licensed. See [CHANGELOG.md](CHANGELOG.md).

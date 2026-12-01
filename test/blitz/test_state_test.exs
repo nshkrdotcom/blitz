@@ -1,11 +1,13 @@
 defmodule Blitz.TestStateTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.Fixture
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
-  import ExUnit.CaptureIO
+  import Blitz.TestSupport.ImpactFixture
 
   alias Blitz.Command
   alias Blitz.MixWorkspace.Impact
@@ -547,7 +549,9 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
+  @capacity Blitz.Resources.detect()
   @tag :scheduler_regression
+  @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "run_many overlaps task families across projects while keeping per-project order" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".")
@@ -568,7 +572,12 @@ defmodule Blitz.TestStateTest do
           Gate.run(gate, fn ->
             Impact.run_many!(workspace, [{:compile, []}, {:test, []}],
               command_mapper: mapper,
-              runner: [announce?: false, emit_output?: false]
+              runner: [
+                budget: [cpu: 2],
+                announce?: true,
+                emit_output?: true,
+                prefix_output?: true
+              ]
             )
           end)
 
@@ -608,29 +617,6 @@ defmodule Blitz.TestStateTest do
       assert baseline =~ ~s("project_path":"apps/demo")
       assert baseline =~ ~s("task":"compile")
       assert baseline =~ ~s("task_state_hash":)
-    end)
-  end
-
-  test "dirty README with verified baseline coverage skips non-doc tasks" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer] do
-        task_decision = baseline_decision(workspace, task, "apps/demo")
-        assert task_decision.decision == :skip
-        assert task_decision.reason =~ "baseline"
-      end
-
-      docs_decision = baseline_decision(workspace, :docs, "apps/demo")
-      assert docs_decision.decision == :run
-      assert docs_decision.reason =~ "README.md"
     end)
   end
 
@@ -703,75 +689,6 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
-  test "decisions expose exact, clean baseline, impacted, and missing baseline sources" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      compile_decision = baseline_decision(workspace, :compile, "apps/demo")
-      assert compile_decision.decision == :skip
-      assert compile_decision.coverage_source == :clean_baseline
-      assert compile_decision.reason == "clean baseline passed; not impacted"
-
-      docs_decision = baseline_decision(workspace, :docs, "apps/demo")
-      assert docs_decision.decision == :run
-      assert docs_decision.coverage_source == :impacted
-      assert docs_decision.reason =~ "apps/demo/README.md"
-    end)
-
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nChanged\n")
-
-      compile_decision = baseline_decision(workspace, :compile, "apps/demo")
-      assert compile_decision.decision == :run
-      assert compile_decision.coverage_source == :missing_clean_baseline
-      assert compile_decision.reason == "missing clean baseline coverage"
-    end)
-  end
-
-  test "dirty source file selects owner and reverse dependents but skips unrelated baseline projects" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      create_mix_project!(root, "apps/charlie")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "apps/alpha/lib/apps_alpha.ex"), """
-      defmodule AppsAlpha do
-        def ok?, do: :changed
-      end
-      """)
-
-      assert baseline_decision(workspace, :compile, "apps/alpha").decision == :run
-      assert baseline_decision(workspace, :compile, "apps/bravo").decision == :run
-
-      for project <- ["apps/alpha", "apps/bravo", "apps/charlie"] do
-        deps_get_decision = baseline_decision(workspace, :deps_get, project)
-        assert deps_get_decision.decision == :skip
-        assert deps_get_decision.reason =~ "baseline"
-      end
-
-      charlie_decision = baseline_decision(workspace, :compile, "apps/charlie")
-      assert charlie_decision.decision == :skip
-      assert charlie_decision.reason =~ "baseline"
-    end)
-  end
-
   test "first dirty source execution cascades dependency-sensitive tasks only" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".")
@@ -817,59 +734,11 @@ defmodule Blitz.TestStateTest do
       refute Enum.any?(executions, &(&1.project == "."))
 
       for task <- [:compile, :test, :dialyzer, :docs],
+          plan = Impact.plan(workspace, task, [], command_mapper: &noop_command/1),
           project <- ["apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
+        decision = decision_for(plan, task, project)
         assert decision.reason =~ "apps/alpha/lib/apps_alpha.ex"
       end
-    end)
-  end
-
-  test "dirty test file selects only owner test surface with baseline coverage" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      create_test_file!(root, "apps/demo", "assert true\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      create_test_file!(root, "apps/demo", "assert 1 == 1\n")
-
-      assert baseline_decision(workspace, :format, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :test, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :credo, "apps/demo").decision == :run
-
-      for task <- [:deps_get, :compile, :dialyzer, :docs] do
-        task_decision = baseline_decision(workspace, task, "apps/demo")
-        assert task_decision.decision == :skip
-        assert task_decision.reason =~ "baseline"
-      end
-    end)
-  end
-
-  test "dirty mix.exs recomputes graph and selects owner plus reverse dependents" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo", deps: ~s([{:apps_alpha, path: "../alpha"}]))
-      create_mix_project!(root, "apps/charlie")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(
-        Path.join(root, "apps/alpha/mix.exs"),
-        mix_project_source("apps/alpha", "[]", "0.1.1")
-      )
-
-      assert baseline_decision(workspace, :compile, "apps/alpha").decision == :run
-      assert baseline_decision(workspace, :compile, "apps/bravo").decision == :run
-
-      charlie_decision = baseline_decision(workspace, :compile, "apps/charlie")
-      assert charlie_decision.decision == :skip
-      assert charlie_decision.reason =~ "baseline"
     end)
   end
 
@@ -915,28 +784,6 @@ defmodule Blitz.TestStateTest do
 
       refute Enum.any?(executions, &(&1.project == "apps/charlie"))
       refute Enum.any?(executions, &(&1.project == "."))
-    end)
-  end
-
-  test "dirty mix.lock selects dependency-sensitive tasks but not deps_get lock output churn" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "apps/demo/mix.lock"), "%{\"jason\": {:hex, :jason}}\n")
-
-      deps_get_decision = baseline_decision(workspace, :deps_get, "apps/demo")
-      assert deps_get_decision.decision == :skip
-      assert deps_get_decision.reason =~ "baseline"
-
-      assert baseline_decision(workspace, :compile, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :test, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :dialyzer, "apps/demo").decision == :run
-      assert baseline_decision(workspace, :docs, "apps/demo").decision == :run
     end)
   end
 
@@ -1004,133 +851,6 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
-  test "workspace invalidator selects every project with explicit reason" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo")
-      File.mkdir_p!(Path.join(root, "build_support"))
-      File.write!(Path.join(root, "build_support/dependency_resolver.exs"), "# resolver\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "build_support/dependency_resolver.exs"), "# changed\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- [".", "apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.decision == :run
-        assert decision.reason == "workspace configuration changed"
-      end
-    end)
-  end
-
-  test "workspace contract invalidator selects every project with exact entries present" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo")
-      File.mkdir_p!(Path.join(root, "build_support"))
-      File.write!(Path.join(root, "build_support/workspace_contract.exs"), "# contract\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "build_support/workspace_contract.exs"), "# changed\n")
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- [".", "apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.decision == :run
-        assert decision.coverage_source == :impacted
-        assert decision.reason == "workspace configuration changed"
-      end
-    end)
-  end
-
-  test "root mix.exs invalidator selects every project with explicit reason" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/alpha")
-      create_mix_project!(root, "apps/bravo")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(
-        Path.join(root, "mix.exs"),
-        mix_project_source(".", "[]", "0.1.1")
-      )
-
-      for task <- [:deps_get, :format, :compile, :test, :credo, :dialyzer, :docs],
-          project <- [".", "apps/alpha", "apps/bravo"] do
-        decision = baseline_decision(workspace, task, project)
-        assert decision.decision == :run
-        assert decision.reason == "workspace configuration changed"
-      end
-    end)
-  end
-
-  test "dry-run output exposes coverage source and missing baseline diagnostics" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n\nBefore\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      seed_clean_baseline!(workspace)
-
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
-
-      output =
-        capture_io(fn ->
-          Impact.run!(workspace, :compile, [], dry_run: true, command_mapper: &noop_command/1)
-        end)
-
-      assert output =~ "source=clean_baseline"
-      assert output =~ "baseline=true"
-      assert output =~ "clean baseline passed; not impacted"
-    end)
-
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nChanged\n")
-
-      output =
-        capture_io(fn ->
-          Impact.run!(workspace, :compile, [], dry_run: true, command_mapper: &noop_command/1)
-        end)
-
-      assert output =~ "source=missing_clean_baseline"
-      assert output =~ "baseline=false"
-      assert output =~ "missing clean baseline coverage"
-    end)
-  end
-
-  test "dirty workspace without baseline runs with missing clean baseline coverage reason" do
-    with_tmp_workspace(fn root ->
-      create_mix_project!(root, ".")
-      create_mix_project!(root, "apps/demo", readme: "# Demo\n")
-      init_git!(root)
-
-      workspace = workspace_config(root)
-      File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nChanged\n")
-
-      compile_decision = baseline_decision(workspace, :compile, "apps/demo")
-      assert compile_decision.decision == :run
-      assert compile_decision.reason == "missing clean baseline coverage"
-      assert compile_decision.coverage_source == :missing_clean_baseline
-    end)
-  end
-
   test "compact pruning keeps current baseline and removes stale audit artifacts" do
     with_tmp_workspace(fn root ->
       create_mix_project!(root, ".")
@@ -1162,28 +882,6 @@ defmodule Blitz.TestStateTest do
     |> Map.fetch!(:task_state_hash)
   end
 
-  defp decision(workspace, task, project_path, opts) do
-    workspace
-    |> Impact.plan(task, [], opts)
-    |> decision_for(task, project_path)
-  end
-
-  defp baseline_decision(workspace, task, project_path, opts \\ []) do
-    decision(
-      workspace,
-      task,
-      project_path,
-      Keyword.put_new(opts, :command_mapper, &noop_command/1)
-    )
-  end
-
-  defp decision_for(plan, task, project_path) do
-    plan.stages
-    |> Enum.find(&(&1.task == task))
-    |> Map.fetch!(:decisions)
-    |> Enum.find(&(&1.command.id == project_path))
-  end
-
   defp passed_record(task_state_hash, project_path, task) do
     %{
       task_state_hash: task_state_hash,
@@ -1203,27 +901,8 @@ defmodule Blitz.TestStateTest do
     File.write!(path, JSON.encode!(record))
   end
 
-  defp workspace_config(root) do
-    [
-      root: root,
-      projects: [".", "apps/*"],
-      tasks: [
-        # The shell mappers in these fixtures model each named task's input
-        # profile and only write excluded test logs, not validation inputs.
-        deps_get: [args: ["deps.get"], read_only?: true],
-        format: [args: ["format", "--check-formatted"], read_only?: true],
-        compile: [args: ["compile"], read_only?: true],
-        test: [args: ["test"], read_only?: true],
-        credo: [args: ["credo"], read_only?: true],
-        dialyzer: [args: ["dialyzer"], read_only?: true],
-        docs: [args: ["docs"], read_only?: true]
-      ]
-    ]
-  end
-
   @tag :private_dir
   test "Git hints and changed paths respect tracked and ignored nested scopes", %{tmp_dir: root} do
-    alias Blitz.TestState.Git
     tracked = Path.join(root, "tracked")
     ignored = Path.join(root, "ignored")
     File.mkdir_p!(tracked)
@@ -1269,89 +948,6 @@ defmodule Blitz.TestStateTest do
     assert %{repo?: true} = Git.metadata(ignored)
   end
 
-  defp with_tmp_workspace(fun), do: Blitz.TestSupport.Fixture.with_dir(fun)
-
-  defp create_mix_project!(workspace_root, relative_path, opts \\ []) do
-    project_root =
-      case relative_path do
-        "." -> workspace_root
-        path -> Path.join(workspace_root, path)
-      end
-
-    File.mkdir_p!(Path.join(project_root, "lib"))
-
-    deps = Keyword.get(opts, :deps, "[]")
-    version = Keyword.get(opts, :version, "0.1.0")
-
-    File.write!(
-      Path.join(project_root, "mix.exs"),
-      mix_project_source(relative_path, deps, version)
-    )
-
-    if readme = Keyword.get(opts, :readme) do
-      File.write!(Path.join(project_root, "README.md"), readme)
-    end
-
-    File.write!(Path.join(project_root, "lib/#{app_slug(relative_path)}.ex"), """
-    defmodule #{module_name(relative_path)} do
-      def ok?, do: true
-    end
-    """)
-  end
-
-  defp mix_project_source(relative_path, deps, version) do
-    """
-    defmodule #{module_name(relative_path)}.MixProject do
-      use Mix.Project
-
-      def project do
-        [
-          app: :#{app_slug(relative_path)},
-          version: "#{version}",
-          elixir: "~> 1.18",
-          deps: #{deps}
-        ]
-      end
-    end
-    """
-  end
-
-  defp create_test_file!(workspace_root, relative_path, assertion) do
-    project_root = Path.join(workspace_root, relative_path)
-    File.mkdir_p!(Path.join(project_root, "test"))
-
-    File.write!(Path.join(project_root, "test/#{app_slug(relative_path)}_test.exs"), """
-    defmodule #{module_name(relative_path)}Test do
-      use ExUnit.Case, async: true
-
-      test "sample" do
-        #{assertion}
-      end
-    end
-    """)
-  end
-
-  defp seed_clean_baseline!(workspace, task_specs \\ ci_task_specs(), opts \\ []) do
-    opts =
-      opts
-      |> Keyword.put_new(:command_mapper, &noop_command/1)
-      |> Keyword.put_new(:runner, announce?: false, emit_output?: false)
-
-    Impact.run_many!(workspace, task_specs, opts)
-  end
-
-  defp ci_task_specs do
-    [
-      {:deps_get, []},
-      {:format, []},
-      {:compile, []},
-      {:test, []},
-      {:credo, []},
-      {:dialyzer, []},
-      {:docs, []}
-    ]
-  end
-
   defp ci_task_specs_with_root_test_split do
     [
       {:deps_get, []},
@@ -1365,9 +961,6 @@ defmodule Blitz.TestStateTest do
       {:docs, []}
     ]
   end
-
-  defp noop_command(%Command{} = command),
-    do: %Command{command | command: "sh", args: ["-c", "true"]}
 
   defp recording_command_mapper(log_path) do
     fn %Command{} = command ->
@@ -1412,30 +1005,5 @@ defmodule Blitz.TestStateTest do
     |> Enum.filter(&(&1.task == task))
     |> Enum.map(& &1.project)
     |> Enum.sort()
-  end
-
-  defp init_git!(root) do
-    git!(root, ["init"])
-    git!(root, ["config", "user.email", "test@example.com"])
-    git!(root, ["config", "user.name", "Test User"])
-    git!(root, ["add", "."])
-    git!(root, ["commit", "-m", "initial"])
-  end
-
-  defp git!(root, args), do: Blitz.TestSupport.Fixture.git!(root, args)
-
-  defp module_name(relative_path) do
-    relative_path
-    |> String.replace(".", "root")
-    |> String.split(~r/[^a-zA-Z0-9]+/u, trim: true)
-    |> Enum.map_join(&String.capitalize/1)
-  end
-
-  defp app_slug(relative_path) do
-    relative_path
-    |> String.replace(".", "root")
-    |> String.replace(~r/[^a-zA-Z0-9]+/u, "_")
-    |> String.trim("_")
-    |> String.downcase()
   end
 end

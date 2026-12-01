@@ -6,7 +6,7 @@ elixir --version
 mix format --check-formatted
 mix compile --warnings-as-errors
 MIX_ENV=test mix compile --warnings-as-errors
-mix test --warnings-as-errors
+mix test --warnings-as-errors --include slow
 mix credo --strict
 mix dialyzer
 mix docs --warnings-as-errors

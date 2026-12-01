@@ -16,7 +16,8 @@ defmodule Blitz.TestSupport.CommandGate do
     after
       monitor = Process.monitor(gate)
       send(gate, :stop)
-      assert_receive {:DOWN, ^monitor, :process, ^gate, :normal}, @watchdog
+      assert_receive {:DOWN, ^monitor, :process, ^gate, gate_reason}, @watchdog
+      assert gate_reason == :normal
       StringIO.close(device)
     end
   end
@@ -69,7 +70,12 @@ defmodule Blitz.TestSupport.CommandGate do
     task =
       Task.async(fn ->
         Process.group_leader(self(), gate)
-        fun.()
+
+        try do
+          fun.()
+        after
+          send(gate, :invocation_finished)
+        end
       end)
 
     ExUnit.Callbacks.on_exit(fn ->
@@ -101,15 +107,22 @@ defmodule Blitz.TestSupport.CommandGate do
     events
   end
 
-  defp event({gate, _device}, kind) do
-    assert_receive {:command_gate, ^gate, event}, @watchdog
-    assert {^kind, label, token} = event
+  defp event(gate, kind) do
+    assert {^kind, label, token} = next_event(gate)
     {label, token}
   end
 
-  def completion({gate, _device}, id) do
+  def completion(gate, id) do
+    assert next_event(gate) == {:complete, id}
+  end
+
+  defp next_event({gate, _device}) do
     assert_receive {:command_gate, ^gate, event}, @watchdog
-    assert event == {:complete, id}
+
+    if event == :invocation_finished,
+      do: flunk("invocation finished before expected command event")
+
+    event
   end
 
   def release({from, reply_as, reply}) do
@@ -140,6 +153,10 @@ defmodule Blitz.TestSupport.CommandGate do
           binary_part(after_write, byte_size(before), byte_size(after_write) - byte_size(before))
 
         report(owner, chunk, {from, reply_as, reply})
+        relay(owner, device)
+
+      :invocation_finished ->
+        send(owner, {:command_gate, self(), :invocation_finished})
         relay(owner, device)
 
       :stop ->

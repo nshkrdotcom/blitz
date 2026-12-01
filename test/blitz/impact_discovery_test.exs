@@ -1,8 +1,10 @@
 defmodule Blitz.ImpactDiscoveryTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.Fixture
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
   import Blitz.TestSupport.ImpactFixture
@@ -65,6 +67,7 @@ defmodule Blitz.ImpactDiscoveryTest do
     File.write!(Path.join(root, "deps/direct/package.ex"), "# materialized\n")
     assert [%{task: :deps_get}, %{task: :compile}] = MixWorkspace.plan(workspace(root), :compile)
     File.mkdir_p!(Path.join(root, "deps/child"))
+    assert [%{task: :deps_get}, %{task: :compile}] = MixWorkspace.plan(workspace(root), :compile)
     File.write!(Path.join(root, "deps/child/package.ex"), "# materialized\n")
     assert [%{task: :compile}] = MixWorkspace.plan(workspace(root), :compile)
   end
@@ -100,6 +103,7 @@ defmodule Blitz.ImpactDiscoveryTest do
   end
 
   @tag :private_dir
+  @tag :slow
   test "dynamic preflight uses actual custom paths and active transitive locked dependencies", %{
     tmp_dir: root
   } do
@@ -163,50 +167,6 @@ defmodule Blitz.ImpactDiscoveryTest do
     File.mkdir_p!(Path.join(root, "vendor/child"))
     File.write!(Path.join(root, "vendor/child/package.ex"), "# materialized\n")
     assert [%{task: :test}] = MixWorkspace.plan(inspected, :test)
-  end
-
-  @tag :private_dir
-  test "all selected projects share one initial discovery budget", %{tmp_dir: root} do
-    for app <- ["first", "second", "third"] do
-      project_root = Path.join(root, app)
-      project!(project_root, app)
-      marker = Path.join(project_root, "inspected")
-
-      File.write!(
-        Path.join(project_root, "mix.exs"),
-        """
-        File.touch!(#{inspect(marker)})
-        receive do
-          :continue -> :ok
-        end
-        """,
-        [:append]
-      )
-    end
-
-    config =
-      MixWorkspace.load!(
-        root: root,
-        projects: ["first", "second", "third"],
-        tasks: [compile: [args: ["compile"]]]
-      )
-
-    deadline = DependencyState.deadline(5_000)
-
-    assert [%{task: :compile, commands: commands}] =
-             MixWorkspace.plan_until(
-               config,
-               :compile,
-               [],
-               deadline,
-               MixWorkspace.project_paths(config),
-               inspect?: true
-             )
-
-    assert Enum.map(commands, & &1.id) == ["first", "second", "third"]
-    assert File.exists?(Path.join(root, "first/inspected"))
-    refute File.exists?(Path.join(root, "second/inspected"))
-    refute File.exists?(Path.join(root, "third/inspected"))
   end
 
   @tag :private_dir
@@ -302,10 +262,10 @@ defmodule Blitz.ImpactDiscoveryTest do
       script =
         case task do
           "deps.get" ->
-            "test \"$ACQUIRE_ONLY\" = yes && test \"$MAPPED\" = once && mkdir -p deps/missing"
+            "test \"$ACQUIRE_ONLY\" = yes && test \"$MAPPED\" = once && mkdir -p deps/missing && printf materialized > deps/missing/package.ex"
 
           "compile" ->
-            "test \"$MAPPED\" = once && test -d deps/missing && mkdir -p .blitz && echo run >> .blitz/compiled"
+            "test \"$MAPPED\" = once && test -s deps/missing/package.ex && mkdir -p .blitz && echo run >> .blitz/compiled"
         end
 
       %{
@@ -574,6 +534,7 @@ defmodule Blitz.ImpactDiscoveryTest do
   end
 
   @tag :private_dir
+  @tag :slow
   test "custom source and test directories affect actual native validation", %{tmp_dir: root} do
     project!(root, "demo")
     File.mkdir_p!(Path.join(root, "custom_src"))

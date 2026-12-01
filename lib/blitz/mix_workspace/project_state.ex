@@ -143,22 +143,24 @@ defmodule Blitz.MixWorkspace.ProjectState do
       tools: tools
     }
 
-    known? =
-      state.known? and dependency_known? and known_inputs?(inputs) and
-        known_inputs?(aggregate) and material_known?(profile_inputs) and tools != :unknown
-
     %{
       hash: Hash.hash("task inputs", identity),
       project_task_hash:
         Hash.hash("project task", {project_inputs, dependency, inputs, profile_inputs, aggregate}),
       env_hash: identity.env,
       graph: graph,
-      known?: known?,
+      known?: known_snapshot?(state, dependency_known?, identity),
       materialized?: materialized?,
       outputs?: outputs_present?(command, config),
       reusable?: semantics != :writer and dependency != :unknown,
       semantics: semantics
     }
+  end
+
+  defp known_snapshot?(state, dependency_known?, identity) do
+    state.known? and dependency_known? and known_inputs?(identity.additional_inputs) and
+      known_inputs?(identity.aggregate_docs) and material_known?(identity.tooling_inputs) and
+      identity.tools != :unknown
   end
 
   defp effective_env(command) do
@@ -439,7 +441,9 @@ defmodule Blitz.MixWorkspace.ProjectState do
   defp unknown_tooling(path), do: {[{path, {:unknown, :tooling_inputs}}], true}
 
   defp formatter_inputs(command, state, store, source) do
-    with {:ok, config} when is_list(config) <- Code.string_to_quoted(source, emit_warnings: false),
+    parsed = Code.string_to_quoted(source, emit_warnings: false)
+
+    with {:ok, config} when is_list(config) <- parsed,
          true <- Keyword.keyword?(config),
          [] <- Keyword.get(config, :subdirectories, []),
          patterns when is_list(patterns) <- Keyword.get(config, :inputs, []),

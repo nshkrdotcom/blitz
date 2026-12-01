@@ -1,8 +1,10 @@
 defmodule Blitz.ImpactLifecycleTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.{Fixture, IsolatedVM}
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
   import Blitz.TestSupport.ImpactFixture
@@ -15,6 +17,7 @@ defmodule Blitz.ImpactLifecycleTest do
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
   @tag :private_dir
+  @tag :slow
   test "planned acquisition is omitted if preceding work makes discovery unknown", %{
     tmp_dir: root
   } do
@@ -56,31 +59,6 @@ defmodule Blitz.ImpactLifecycleTest do
       assert File.exists?(Path.join(root, ".blitz/compiled"))
       assert Path.wildcard(Path.join(root, ".blitz/state/states/*.json")) == []
     end
-  end
-
-  @tag :private_dir
-  test "dynamic discovery is bounded even when project evaluation never returns", %{tmp_dir: root} do
-    project!(root, "demo")
-    marker = Path.join(root, "inspection-started")
-
-    File.write!(
-      Path.join(root, "mix.exs"),
-      """
-      File.touch!(#{inspect(marker)})
-      receive do
-          :continue -> :ok
-        end
-      """,
-      [:append]
-    )
-
-    ordinary = without_preflight(workspace(root))
-    plan = Impact.plan(ordinary, :compile, [], runner: [timeout: 5_000, emit_output?: false])
-    assert File.exists?(marker)
-    [%{decisions: [decision]}] = plan.stages
-    assert decision.decision == :run
-    refute decision.known?
-    refute decision.reusable?
   end
 
   @tag :private_dir
@@ -162,6 +140,7 @@ defmodule Blitz.ImpactLifecycleTest do
   end
 
   @tag :private_dir
+  @tag :slow
   test "a previous writer can introduce an alias without stale pipeline classification", %{
     tmp_dir: root
   } do
@@ -209,6 +188,7 @@ defmodule Blitz.ImpactLifecycleTest do
   end
 
   @tag :private_dir
+  @tag :slow
   test "a dynamically discovered writer is retried exclusively rather than failed", %{
     tmp_dir: root
   } do
@@ -251,7 +231,7 @@ defmodule Blitz.ImpactLifecycleTest do
       [:append]
     )
 
-    Blitz.TestSupport.IsolatedVM.run!(
+    IsolatedVM.run!(
       ~S"""
       command = Blitz.command(id: "inspect", command: "mix", cd: root, env: [{"MIX_ENV", "dev"}])
       assert {:ok, _} = Blitz.MixWorkspace.DependencyState.observe(root, command, 5_000)

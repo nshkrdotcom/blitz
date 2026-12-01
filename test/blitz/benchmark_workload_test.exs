@@ -3,8 +3,10 @@ Code.require_file("../../bench/workload_runner.exs", __DIR__)
 defmodule Blitz.BenchmarkWorkloadTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.{Fixture, IsolatedVM}
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
   import ExUnit.CaptureIO
@@ -138,9 +140,8 @@ defmodule Blitz.BenchmarkWorkloadTest do
     }
 
     File.write!(fixture, inspect(config, limit: :infinity, printable_limit: :infinity))
-    vm = Blitz.TestSupport.IsolatedVM
     original = System.argv()
-    {output, 0} = vm.command(vm.executable(), vm.args([@driver, fixture]))
+    {output, 0} = IsolatedVM.command(IsolatedVM.executable(), IsolatedVM.args([@driver, fixture]))
     assert output =~ "WORKLOAD_US="
     assert File.read!(marker) == "ok"
     assert System.argv() == original

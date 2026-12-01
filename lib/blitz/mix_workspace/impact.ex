@@ -445,10 +445,7 @@ defmodule Blitz.MixWorkspace.Impact do
       # Admission-only failures never enter execute_observed/5. A worker
       # crash may have revoked evidence before reporting its result.
       if executed?(outcomes) or prune_requested?(opts) or
-           Enum.any?(outcomes, fn
-             {_, %Result{failure_kind: :worker_crash}} -> true
-             _ -> false
-           end),
+           Enum.any?(outcomes, &match?({_, %Result{failure_kind: :worker_crash}}, &1)),
          do: Store.prune!(store)
 
       raise error

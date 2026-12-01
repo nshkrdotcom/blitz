@@ -1,8 +1,10 @@
 defmodule Blitz.ImpactSafetyTest do
   use ExUnit.Case, async: true
 
+  alias Blitz.TestSupport.Fixture
+
   setup context do
-    Blitz.TestSupport.Fixture.setup_dir(context)
+    Fixture.setup_dir(context)
   end
 
   import Blitz.TestSupport.ImpactFixture
@@ -11,8 +13,7 @@ defmodule Blitz.ImpactSafetyTest do
   alias Blitz.MixWorkspace.DependencyState
   alias Blitz.MixWorkspace.Impact
   alias Blitz.MixWorkspace.ProjectState
-  alias Blitz.TestState.Hash
-  alias Blitz.TestState.Store
+  alias Blitz.TestState.{Git, Hash, Store}
   alias Blitz.TestSupport.IsolatedVM
 
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
@@ -236,6 +237,7 @@ defmodule Blitz.ImpactSafetyTest do
   end
 
   @tag :private_dir
+  @tag :slow
   test "cold, warm and immediate dirty observations do not repeat inspection unnecessarily", %{
     tmp_dir: root
   } do
@@ -251,7 +253,7 @@ defmodule Blitz.ImpactSafetyTest do
 
     config = without_preflight(workspace(root))
     opts = options("true")
-    refute Blitz.TestState.Git.metadata(root).repo?
+    refute Git.metadata(root).repo?
 
     assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
     assert File.read!(log) == "observed\nobserved\n"
