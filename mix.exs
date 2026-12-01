@@ -57,8 +57,7 @@ defmodule Blitz.MixProject do
         "guides/impact_ci.md": [title: "Impact CI"],
         "guides/test_state.md": [title: "Test State"],
         "guides/downstream_integration.md": [title: "Downstream Integration"],
-        "guides/migration_0_6.md": [title: "Migrating to 0.6.0"],
-        "guides/benchmarking.md": [title: "Measuring Blitz"],
+        "guides/benchmarking.md": [title: "Benchmarking"],
         "CHANGELOG.md": [title: "Changelog"],
         LICENSE: [title: "License"]
       ],

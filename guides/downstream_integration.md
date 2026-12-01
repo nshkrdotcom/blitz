@@ -1,140 +1,57 @@
 # Downstream integration
 
-Use a sibling path while developing a consumer with Blitz:
+Declare Blitz as a tooling dependency. Use one stage plan, not per-project
+nested runner invocations. `Blitz.command/1` accepts an explicit executable and
+argv, resources, id, cwd, environment overrides, required paths and optional
+output path. `Blitz.run!/2` raises on failure; `Blitz.run/2` returns grouped actual
+results and a structured error. Commands of one id are ordered; for a global
+barrier, use separate completed invocations. Avoid write conflicts on shared
+build/dependency directories.
 
-```elixir
-{:blitz, path: "../blitz", runtime: false}
-```
+A controlling Mix project supplies `:blitz_workspace` in `project/0`, or callers
+pass the equivalent keyword/map to `Blitz.MixWorkspace.plan/3`, `run!/4`, or
+`Impact.run!/4`. Workspace keys: `root`, `projects`, `tasks`, `isolation`,
+`dependencies`, `inputs`. Projects can be paths or globs; only directories
+containing `mix.exs` are selected. Physical aliases within the selection are
+rejected. `projects` defaults to `["."]`; `root` defaults to cwd.
 
-For a released dependency use `{:blitz, "~> 0.6.0", runtime: false}` when that
-version is available. Consumers with narrow Dialyzer PLTs may require `:blitz` in
-`plt_add_apps`. Blitz does not select dependency sources or publish releases.
+Task keys: `args` (required), `mix_env`, `color`, `env`, `resources`, `acquire`,
+`requires`, `read_only?`, `evidence`, `inputs`, `required_outputs`. Unknown keys
+are rejected. `mix_env: :inherit` uses the controlling `Mix.env()`. Explicit
+`color: true` appends `--color` unless a color flag is already present. No
+implicit color rewrite. `env` may be a map/list, a unary callback, or an MFA
+whose first argument is a context with `project_path`, `project_root`, `root`,
+`task`, and `task_config`. Explicit `nil` removes an inherited variable.
 
-## Configuration and isolation
+Isolation keys: `deps_path` and `build_path` (default true), `hex_home` (default
+nil, share normal Hex cache), `unset_env` (default `["HEX_API_KEY"]`). They use
+only standard Mix/Hex process environment semantics: `MIX_ENV`, `MIX_DEPS_PATH`,
+`MIX_BUILD_PATH`, optional `HEX_HOME`, and explicit unsets. Callback overrides are
+applied last. No global environment mutation or Blitz-specific variable is
+needed. The caller is responsible for environments with external mutable inputs,
+including database names, credentials and cache paths. `hashed_project_name/3`
+can derive a byte-bounded project-local name. Do not pass secrets as command
+arguments when announcements/logs may be visible.
 
-```elixir
-blitz_workspace: [root: __DIR__, projects: [".", "apps/*"], tasks: [
-  deps_get: [args: ["deps.get"], preflight?: false],
-  format: [args: ["format", "--check-formatted"]],
-  compile: [args: ["compile", "--warnings-as-errors"]],
-  test: [args: ["test"], mix_env: "test"],
-  docs: [args: ["docs", "--warnings-as-errors"], cache?: false]
-]]
-```
+`acquire: :task` names one configured acquisition task; it cannot recursively
+acquire. It runs for each selected project, followed by the actual requested
+command of that id. `requires` checks the declared materialization paths, not
+provenance; configure acquisition to verify lock/checkouts as necessary. For
+Impact, declare the complete dependency graph and input contract or do not opt
+into evidence. Ordinary execution never opens evidence stores.
 
-No routine machine-specific resource overrides are needed. `resources` describes
-workload demand, `budget` imposes an intentional advisory ceiling. Preserve
-per-project mutable artifact/database/port isolation. Independent IDs must be
-safe to overlap; normal read-only chains do not have a global stage barrier.
-Raw callers use stages even for one batch, and repeated IDs form ordered chains.
+## CLI
 
-Default isolation is `deps_path: true`, `build_path: true`, `hex_home: nil`,
-`unset_env: ["HEX_API_KEY"]`. Child `MIX_ENV` comes from configured `mix_env` or
-current Mix project state, with final explicit callback overrides honored.
-Environment pairs normalize last-wins; nil unsets. No library defaults read or
-mutate global OS environment. Shared Hex home is normal; per-project Hex home is
-an explicit choice. Physical dependency scope is rechecked at readiness.
+Both Mix tasks accept `--blitz-cpu`, `--blitz-memory-mib`, `--blitz-timeout`
+(milliseconds or `infinity`), `--blitz-memory-wait-timeout` (milliseconds), and
+boolean pairs `--blitz-fail-fast` / `--no-blitz-fail-fast`, `--blitz-announce` /
+`--no-blitz-announce`, `--blitz-emit-output` / `--no-blitz-emit-output`, and
+`--blitz-prefix-output` / `--no-blitz-prefix-output`. Unknown reserved flags are
+errors. Impact accepts `--force` (`-f`), `--dry-run`, `--explain`, `--store-dir`.
+Use `--` before child arguments to prevent interception. Options take explicit
+values; no environment defaults. A direct `run!` workspace invocation defaults
+to fail-fast; raw runs default to continuing independent work.
 
-```elixir
-test: [args: ["test"], mix_env: "test", env: &MyCI.project_env/1,
-       cache_key: "database-name-and-test-input-contract-v2"]
-```
-
-Callbacks receive `project_path`, `project_root`, workspace `root`, `task`, and
-`task_config`. MFA forms `{module,function}` and `{module,function,args}` are
-supported. Stable consumer keys must cover callback implementation/captures and
-external inputs. Dynamic/ignored/external data that cannot be modeled requires
-force or `cache?: false`. A key does not make a mutating formatter reusable.
-
-`command_mapper` must preserve project ID and cwd and requires its own nonempty
-`command_mapper_cache_key` to reuse evidence. The effective executable/argv/env
-are fingerprinted; explicit resource overrides survive normalization while
-inferred priors recalculate. A keyed custom mapper asserts stable validation
-semantics over its declared input scope. Custom toolchains are not substituted
-with an unrelated PATH Elixir to inspect them. Unsupported pairing runs without
-reusable evidence. Display flags never rewrite child invocation or BEAM settings.
-Use `color: true`, an explicit supported `--color`, or explicit child environment
-when color is desired.
-
-## Consumer pipelines and option propagation
-
-Keep the consumer's familiar CI entry point, replacing local worker heuristics
-with the shared scheduler:
-
-```elixir
-Blitz.MixWorkspace.run!(workspace, :test, [], timeout: 120_000)
-Blitz.MixWorkspace.Impact.run!(workspace, :test, [],
-  runner_opts: [timeout: 120_000, fail_fast?: false, diagnostics: :summary])
-```
-
-Raw runs default to collect-all; workspace/impact default to fail-fast. Active
-children finish after failure, while failed same-ID successors remain blocked.
-Impact persists actual outcomes before raising. Every requested spec gets its
-own success summary, including warm skips; no fake Result represents a skip.
-
-```sh
-mix blitz.workspace test --seed 0 --blitz-cpu=2
-mix blitz.workspace test --blitz-timeout 120000 -- --seed 0
-mix blitz.workspace.impact --dry-run test --explain -- --seed 0
-```
-
-Plain workspace retains remaining child tokens in order. Impact strictly accepts
-only recognized prefix options and one task; child args must follow `--`.
-Reserved switches after the first `--` are child tokens too. Available runner
-switches cover CPU, memory, timeout, memory wait timeout, fail-fast, announcement,
-output, prefixes, diagnostics and opt-in elastic CPU. Unknown reserved switches
-are errors, and duplicate recognized options use the last occurrence.
-
-## Explicit operator policy
-
-Operator overlays remain owned by their tools. 0.6.0 removes implicit
-repository-specific invalidator paths; configure them if relevant:
-
-```elixir
-opts = [
-  impact_policy: [workspace_invalidators: [
-    ".mix_workspace_ops/sources.tsv",
-    "build_support/dependency_resolver.exs",
-    "build_support/workspace_contract.exs"
-  ]],
-  runner_opts: [diagnostics: :summary]
-]
-Blitz.MixWorkspace.Impact.run_many!(workspace, [:compile, :test], opts)
-```
-
-Root `mix.exs` remains a generic invalidator. `only_projects` restricts execution
-without removing transitive/external dependencies from identity. Unknown or
-failed inspections cannot skip. Keep external inputs stable during validation;
-pre/post checks are best-effort observations, not filesystem snapshots.
-
-## Bootstrap and qualification
-
-Exact validation evidence does not restore deleted `_build`, docs or PLTs.
-Declare `required_outputs` for specific generated regular files to require their
-current contents before reuse. Use `cache?: false` for undeclared required
-artifact producers or run explicit bootstrap/force.
-Acquisition has its own actual lock/deps/env/target/`--only` scope and verifies
-applicable materialization. A successful prod-only fetch cannot certify test
-dependencies. `preflight?: false` assigns bootstrap to the consumer.
-
-Store ownership coordinates evidence only; independent runs have independent resource
-budgets. Use separate explicit store directories for independent concurrent runs.
-Do not remove `.owner` until verifying no process uses that store. V1 and v2 state stay
-untouched for rollback, and explicit roots now contain a `v3` child directory.
-
-Conventional configuration inputs are the default for every root. For
-configuration that reads other files, declare the additional inputs, for example
-`impact_policy: [extra_config_inputs: %{"apps/api" => ["VERSION"]}]`.
-Use the canonical absolute root for an external path project. Include ignored
-inputs and additional helper/configuration selections. Configuration must be
-deterministic and request-local; task argv is not available to project code.
-This does not narrow actual validation inputs. An unkeyed read-only
-callback may use `read_only?: true` to avoid a global mutation fence without
-allowing result reuse.
-
-Validate an actual consumer workload: cold and warm runs, dirty docs/test/source,
-a transitive/sibling change, required checkout deletion, callback keys, forced
-failure and subsequent rerun, output bytes and argv passthrough. Run full normal
-consumer release gates too. Measure equivalent executed work, wall time and
-available pressure/memory observations before claiming a speedup. See
-[Migrating to 0.6.0](migration_0_6.md) and [Measuring Blitz](benchmarking.md).
+There are no adapters, legacy flags, historical manifest authorities, or
+retention/prune tasks. Replace obsolete configuration rather than translating it
+inside Blitz.

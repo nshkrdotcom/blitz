@@ -37,8 +37,6 @@ defmodule Blitz.Error do
       render_cwd(result),
       "    cmd: #{Result.command_line(result)}",
       "    duration: #{result.duration_ms}ms",
-      render_queue(result),
-      render_admission(result),
       render_reason(result),
       "    output tail:",
       render_output_tail(result)
@@ -61,12 +59,6 @@ defmodule Blitz.Error do
 
   defp render_reason(%Result{failure_reason: nil}), do: nil
   defp render_reason(%Result{failure_reason: reason}), do: "    reason: #{reason}"
-
-  defp render_queue(%Result{queue_wait_ms: nil}), do: nil
-  defp render_queue(%Result{queue_wait_ms: value}), do: "    queue wait: #{value}ms"
-
-  defp render_admission(%Result{admission_reason: nil}), do: nil
-  defp render_admission(%Result{admission_reason: value}), do: "    admission: #{value}"
 
   defp render_output_tail(%Result{output_tail: []}), do: "      <no output captured>"
 

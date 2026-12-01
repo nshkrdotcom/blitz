@@ -14,10 +14,6 @@ defmodule Blitz.TestSupport.CommandGate do
     try do
       fun.({gate, device})
     after
-      if task = Process.delete({__MODULE__, gate}) do
-        if Process.alive?(task.pid), do: Task.shutdown(task, :brutal_kill)
-      end
-
       monitor = Process.monitor(gate)
       send(gate, :stop)
       assert_receive {:DOWN, ^monitor, :process, ^gate, :normal}, @watchdog
@@ -34,14 +30,10 @@ defmodule Blitz.TestSupport.CommandGate do
   end
 
   def run({gate, _device}, fun) do
-    task =
-      Task.async(fn ->
-        Process.group_leader(self(), gate)
-        fun.()
-      end)
-
-    Process.put({__MODULE__, gate}, task)
-    task
+    Task.async(fn ->
+      Process.group_leader(self(), gate)
+      fun.()
+    end)
   end
 
   def starts(gate, labels) do

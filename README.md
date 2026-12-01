@@ -1,208 +1,129 @@
 # Blitz
 
 <p align="center"><img src="assets/blitz.svg" alt="Blitz logo" width="200" /></p>
-<p align="center">
-  <a href="https://hex.pm/packages/blitz"><img src="https://img.shields.io/hexpm/v/blitz.svg" alt="Hex version" /></a>
-  <a href="https://hexdocs.pm/blitz/"><img src="https://img.shields.io/badge/hex-docs-blue.svg" alt="HexDocs" /></a>
-</p>
 
-Blitz 0.6.0 runs local commands and isolated Mix workspace pipelines under one
-resource-aware scheduler. It can reuse passing evidence for the exact current
-semantic inputs of a task. It is not an artifact cache, sandbox, distributed
-scheduler or release qualification engine.
+Resource-aware local command execution for Elixir tooling. One static stage
+scheduler handles raw commands and Mix workspaces. Impact optionally reuses a
+successful validation when its explicitly declared input contract still matches.
 
-> **Breaking changes in 0.6.0 for Impact users.** The v3 evidence store starts
-> cold. Baseline and manifest skips are removed, some plan and summary fields
-> have changed, and environment callbacks and command mappers need explicit
-> keys for evidence reuse. See [Migrating to 0.6.0](guides/migration_0_6.md)
-> before upgrading.
+Blitz does not evaluate child Mix configuration in its own VM, discover arbitrary
+Mix dependency graphs, or launch inspectors. It is not a build cache, distributed
+scheduler, sandbox or package manager.
 
-## Install
+## Requirements
 
-```elixir
-{:blitz, "~> 0.6.0", runtime: false}
-```
-
-Use `runtime: false` for tooling. Restrict dependency environments only when every
-caller uses those environments. Consumers with narrow Dialyzer PLTs may need
-`:blitz` in `plt_add_apps`. Blitz has no third-party runtime dependencies.
+Elixir 1.18 or later, compatible Erlang/OTP, and a Unix host with GNU `timeout`
+(`gtimeout` on macOS) and `kill`. Use the native toolchain selected by asdf.
+Blitz has no runtime Hex dependencies. For tooling-only usage declare Blitz with
+`runtime: false`. For the current development source, use a local path dependency.
 
 ## Run commands
 
 ```elixir
-commands = for project <- ["apps/core", "apps/web"] do
-  Blitz.command(id: project, command: "mix", args: ["test"], cd: project)
-end
-Blitz.run!([%{commands: commands}])
+stages = [
+  %{commands: [
+    Blitz.command(id: "core", command: "mix", args: ["compile"], cd: "apps/core"),
+    Blitz.command(id: "web", command: "mix", args: ["compile"], cd: "apps/web")
+  ]},
+  %{commands: [
+    Blitz.command(id: "core", command: "mix", args: ["test"], cd: "apps/core"),
+    Blitz.command(id: "web", command: "mix", args: ["test"], cd: "apps/web")
+  ]}
+]
+
+Blitz.run!(stages, budget: [cpu: 4, memory_mib: 4096])
 ```
 
-Every run accepts a stage plan. An ID must be unique within a stage. Repeating
-an ID across stages forms a chain; its next command waits for its immediate
-predecessor to succeed. Independent IDs can overlap across stages.
+IDs are unique within a stage; successive commands of one ID are ordered, and
+unrelated IDs can overlap. Results are grouped in input-stage order. A failed
+command blocks its ID's successors. `fail_fast?: true` stops new work and drains
+already admitted commands. `Blitz.run/2` returns `{:ok, groups}` or
+`{:error, error, groups}`; `run!/2` raises on failure.
 
-```elixir
-projects = ["apps/core", "apps/web"]
-stages = for task <- ["compile", "test"] do
-  %{commands: Enum.map(projects, fn project ->
-    Blitz.command(id: project, command: "mix", args: [task], cd: project)
-  end)}
-end
-Blitz.run!(stages)
-```
+Commands accept explicit `resources: [cpu: 1.5, memory_mib: 512, priority: 0]`,
+`env` overrides (`nil` unsets), `requires` paths and `output_path`. Resource
+estimates are advisory, not kernel isolation. Budgets only lower detected
+capacity. Output tails retain at most 50 bounded lines; optional output files
+retain combined stdout/stderr bytes. See [resource scheduling](guides/resource_scheduling.md).
 
-`Blitz.run/2` returns `{:ok, grouped_results}` or
-`{:error, %Blitz.Error{}, grouped_results}`. Results preserve stage and input
-order, including empty groups. Only actual executions and admission failures
-appear. Failure blocks successors with the same ID. Raw runs continue unrelated
-work by default; `fail_fast?: true` stops new launches while active children
-finish. `run!/2` raises the aggregate error.
+## Ordinary workspace
 
-Commands accept an executable, argv, cwd, explicit environment overrides and an
-optional `output_path`. The original combined stdout/stderr bytes go to that
-file. The result retains at most 50 completed lines, each bounded to 16 KiB plus
-a truncation marker. `duration_ms` measures execution; `queue_wait_ms` is separate.
-Use `announce?: false, emit_output?: false` for quiet runs. Display settings never
-change the child executable, argv, environment or BEAM flags.
-
-## Resource admission
-
-Normal usage requires no worker counts or machine-specific task settings.
-Blitz detects OS CPU capacity, Linux affinity and visible fractional cgroup
-quotas independently of the parent BEAM scheduler count. It retains full peak
-memory estimates until completion, checks fresh headroom, and can recover when
-headroom increases. Resource estimates describe work; they are not measured RSS.
-
-```elixir
-Blitz.command(id: "large-tests", command: "mix", args: ["test"],
-  resources: [cpu: 3, memory_mib: 1536, priority: 10])
-Blitz.run!(stages, diagnostics: :summary)
-# An intentional admission ceiling, when one is needed:
-Blitz.run!(stages, budget: [cpu: 2, memory_mib: 2048])
-```
-
-Admission is advisory, without CPU pinning or hard RSS enforcement. Known
-infeasible estimates fail promptly. Temporary memory shortage retries with one
-run-wide allowance of 15 seconds spent waiting with no active work. Unsupported
-memory telemetry uses serial admission or an explicit caller budget; losing
-previously valid or required telemetry holds new launches until recovery or the
-bounded wait expires. The available-memory reserve is 15%.
-
-`elastic_cpu?: true` enables the implemented experimental Linux CPU policy.
-It requires matching utilization and pressure observations, two healthy
-confirmation intervals, and an envelope of at most 1.5 times nominal CPU weight.
-It is **disabled by default**, never bypasses an explicit CPU ceiling or memory
-admission, and falls back to nominal admission when telemetry is unsuitable.
-See [Resource scheduling](guides/resource_scheduling.md) for all formulas,
-thresholds, retry behavior, process cleanup and limitations.
-
-## Mix workspaces
-
-Add to the root project's `project/0` configuration:
+In the controlling Mix project's `project/0` keyword list, configure e.g.:
 
 ```elixir
 blitz_workspace: [
-  root: __DIR__,
-  projects: [".", "apps/*"],
+  projects: ["apps/*"],
+  dependencies: %{"apps/core" => [], "apps/web" => ["apps/core"]},
   tasks: [
-    deps_get: [args: ["deps.get"], preflight?: false],
-    format: [args: ["format", "--check-formatted"]],
-    compile: [args: ["compile", "--warnings-as-errors"]],
-    test: [args: ["test"], mix_env: "test"],
-    dialyzer: [args: ["dialyzer"]],
-    docs: [args: ["docs", "--warnings-as-errors"]]
+    acquire: [args: ["deps.get"], mix_env: :test],
+    test: [args: ["test"], mix_env: :test, acquire: :acquire],
+    format: [args: ["format", "--check-formatted"], read_only?: true]
   ]
 ]
 ```
 
 ```sh
-mix blitz.workspace test
-mix blitz.workspace test --blitz-cpu 2 -- --seed 0
-mix blitz.workspace.impact test --dry-run --explain -- --seed 0
-mix blitz.workspace.impact test --force --blitz-timeout 120000 -- --seed 0
+mix blitz.workspace test -- --seed 0
+mix blitz.workspace format --blitz-cpu 2
 ```
 
-Project specs support sibling checkouts. Workspace commands isolate deps and
-build paths, set `MIX_ENV` explicitly and unset `HEX_API_KEY` by default. A custom
-`HEX_HOME` is opt-in. Duplicate directory aliases are rejected. Static `env`
-pairs, a unary callback or an MFA can provide explicit overrides; the last value
-wins, including `nil` to unset. Callback evidence requires a stable `cache_key`; `read_only?: true` can
-declare mutation scope without enabling reuse.
+`acquire` is optional and always runs as a real command for each selected
+project. A `requires` list can assert materialized paths at launch. For more
+specific prerequisite checks use a real acquisition/validation task. No
+implicit dependency fetching, guessing from `deps/`, or evidence processing
+occurs on the ordinary execution path.
 
-The `/4` API accepts all raw runner options:
+The `dependencies` map is used only for Impact observations; it does not impose
+cross-project execution ordering. Choose a task order consistent with project
+writes, or use separate invocations where a global barrier is required.
+
+## Impact: explicit exact-pass reuse
+
+Configure a read-only validation with a nonempty semantic key, and declare the
+complete reachable graph, including every leaf. For example, a dependency-free
+local project with an explicitly identified toolchain:
 
 ```elixir
-Blitz.MixWorkspace.run!(workspace, :test, [], timeout: 120_000)
-Blitz.MixWorkspace.Impact.run_many!(workspace, [:compile, :test],
-  runner_opts: [fail_fast?: true, diagnostics: :summary])
+blitz_workspace: [
+  projects: ["apps/core"],
+  dependencies: %{"apps/core" => []},
+  inputs: [".tool-versions"],
+  tasks: [
+    test: [args: ["test", "--seed", "0"], mix_env: :test,
+           evidence: "unit tests; pinned native toolchain and fixtures"]
+  ]
+]
 ```
 
-Workspace and impact runs default to fail-fast, with an explicit override
-available. Both CLI tasks recognize reserved `--blitz-*` options before the
-first literal `--`, before or after the task name. Plain workspace preserves
-remaining child tokens in order. Impact accepts only one task and recognized
-options before `--`; typos and extra positional arguments are errors. The
-suffix after `--` is forwarded verbatim.
-
-## Exact evidence and prerequisites
-
-An impact skip requires complete current inputs, an exact current passing v3
-record, the required materialized dependencies, and no force/opt-out. Root Git
-cleanliness alone cannot skip anything. Recursive local and external path
-inputs, lock/config changes, actual effective argv and selected environment and child toolchain
-identity participate. Unknown inspection runs without reusable evidence. Conventional configuration
-inputs are guarded by default; use per-project `extra_config_inputs` for
-additional configuration reads. Guarded metadata is reused; distinct cache misses use admitted fresh subprocesses.
-Task evidence always observes current validation inputs.
-
-Live runs schedule observations without a full preliminary impact plan.
-Independent preparation and verification share the normal resource budget.
-Current task inputs are still observed at readiness and after execution.
-Local configuration observations can be reused across invocations; they are
-not passing evidence. See the optional `extra_config_inputs` contract in
-[Test state](guides/test_state.md). Stable validation requires equal known
-before/after input identities. A formatter that writes
-files always runs and cannot certify the resulting tree as tested. Standard
-`deps.get` has a narrower post-acquisition contract: verified declarations,
-resolved lock and applicable physical checkouts may produce a post-state record.
-Only real missing prerequisites enter the common scheduler at task readiness;
-equivalent already-materialized scopes do not fetch repeatedly.
-
-Passing validation does **not** promise `_build`, a PLT or generated docs still
-exist. A producer may declare `required_outputs: ["_build/my-output"]` to bind
-reuse to the current content of specific generated files. Missing or changed
-outputs require execution; Blitz never restores artifacts. For undeclared
-outputs, use `cache?: false`, force, or bootstrap outside impact. Consumers must declare arbitrary
-external/ignored inputs, mutable services and callback semantics, or disable
-reuse. Keep inputs stable while validating; pre/post checks are not filesystem
-snapshot isolation and cannot detect arbitrary edit-and-revert races.
-
-Read [Impact CI](guides/impact_ci.md), [Test state](guides/test_state.md), and
-[Downstream integration](guides/downstream_integration.md) for practical contracts.
-
-## Migration and development
-
-Run the Linux qualification from a clean commit with
-`bash scripts/qualify-release.sh`. The benchmarking guide describes the
-native asdf toolchains, checkpoints, benchmark acceptance and failure logs.
-
-0.6.0 starts a cold v3 store, removes root-clean/baseline/manifest authorities,
-requires explicit consumer invalidators and callback keys, includes acquisition
-lock identity, and preserves the exact requested toolchain. Use explicit
-`color: true` or child color flags when wanted. See
-[Migrating to 0.6.0](guides/migration_0_6.md); older stage-API changes remain in the
-[changelog](CHANGELOG.md).
+The key is a consumer assertion that the declared task, graph and inputs cover
+all meaningfully mutable validation state. The toolchain must really be pinned;
+include actual resolved toolchain files or a trustworthy semantic identity when
+shim or installation state is not captured by the conventional selection files.
+For external path dependencies declare their roots and their own outgoing edges.
+For Hex/Git materialization, declare the actual required paths and materialized
+input trees or an independently verified immutable source identity. A lockfile
+by itself is not proof of the contents of a checkout.
 
 ```sh
-bash scripts/ci.sh
-bash scripts/smoke_examples.sh
-mix run examples/raw.exs
-mix run examples/workspace.exs
+mix blitz.workspace.impact test --explain
+mix blitz.workspace.impact test --dry-run
+mix blitz.workspace.impact test --force
 ```
 
-The canonical CI script runs formatting verification, warning-free compilation
-and tests, strict Credo, Dialyzer, documentation, real examples and package
-inspection. [Measuring Blitz](guides/benchmarking.md) documents reproducible
-measurements and the implemented harness. No performance improvement is claimed
-without equivalent-work measurements.
+The first successful, stable run can publish a current pass; subsequent exact
+matches skip. Unknown observations execute without publishing. Missing required
+outputs force execution. Impact writers revoke all passes before execution.
+Read-only tasks without a key execute without reusable evidence. If acquisition
+is configured for the validation, it is a writer fence and there is no warm-skip
+benefit across that acquisition. Run acquisition separately when a sound
+materialization contract can be established.
 
-MIT licensed. See [CHANGELOG.md](CHANGELOG.md).
+Only Impact attempts own and revoke evidence. An ordinary run is not an
+assertion of evidence freshness; clear evidence or use Impact for authoritative
+validation attempts. No baseline manifests, history, migration, or automatic
+stale-lock takeover. Do not share a writable workspace with other invocations
+or outside writers while relying on a pass.
+
+See [Impact CI](guides/impact_ci.md), [test state](guides/test_state.md),
+[downstream integration](guides/downstream_integration.md), and
+[benchmarking](guides/benchmarking.md) for the full contract and qualification.

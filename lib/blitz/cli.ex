@@ -4,11 +4,10 @@ defmodule Blitz.CLI do
   # This explicit table reserves only Blitz's own prefix. Child argv never
   # passes through OptionParser's positional/invalid buckets.
   @values %{
-    "--blitz-cpu" => {:budget, :cpu, :positive},
+    "--blitz-cpu" => {:budget, :cpu, :cpu},
     "--blitz-memory-mib" => {:budget, :memory_mib, :positive},
     "--blitz-timeout" => {:runner, :timeout, :timeout},
-    "--blitz-memory-wait-timeout" => {:runner, :memory_wait_timeout, :nonnegative},
-    "--blitz-diagnostics" => {:runner, :diagnostics, :diagnostics}
+    "--blitz-memory-wait-timeout" => {:runner, :memory_wait_timeout, :nonnegative}
   }
   @booleans %{
     "--blitz-fail-fast" => {:fail_fast?, true},
@@ -18,13 +17,9 @@ defmodule Blitz.CLI do
     "--blitz-emit-output" => {:emit_output?, true},
     "--no-blitz-emit-output" => {:emit_output?, false},
     "--blitz-prefix-output" => {:prefix_output?, true},
-    "--no-blitz-prefix-output" => {:prefix_output?, false},
-    "--blitz-elastic-cpu" => {:elastic_cpu?, true},
-    "--no-blitz-elastic-cpu" => {:elastic_cpu?, false}
+    "--no-blitz-prefix-output" => {:prefix_output?, false}
   }
   @impact_values %{
-    "--base" => {:impact, :base, :string},
-    "--head" => {:impact, :head, :string},
     "--store-dir" => {:impact, :store_dir, :string}
   }
   @impact_booleans %{
@@ -130,9 +125,13 @@ defmodule Blitz.CLI do
   defp value!(_flag, value, :string), do: value
   defp value!(_flag, "infinity", :timeout), do: :infinity
   defp value!(flag, value, :timeout), do: value!(flag, value, :positive)
-  defp value!(_flag, "off", :diagnostics), do: :off
-  defp value!(_flag, "summary", :diagnostics), do: :summary
-  defp value!(_flag, "trace", :diagnostics), do: :trace
+
+  defp value!(flag, value, :cpu) do
+    case Float.parse(value) do
+      {cpu, ""} when cpu >= 0.001 -> cpu
+      _ -> Mix.raise("Invalid value #{inspect(value)} for #{flag}")
+    end
+  end
 
   defp value!(flag, value, type) when type in [:positive, :nonnegative] do
     minimum = if type == :positive, do: 1, else: 0

@@ -14,8 +14,6 @@ defmodule Blitz.Result do
     :cd,
     :exit_code,
     :duration_ms,
-    :queue_wait_ms,
-    :admission_reason,
     :output_path,
     output_tail: [],
     failure_kind: nil,
@@ -29,8 +27,6 @@ defmodule Blitz.Result do
           cd: String.t() | nil,
           exit_code: non_neg_integer() | nil,
           duration_ms: non_neg_integer(),
-          queue_wait_ms: non_neg_integer() | nil,
-          admission_reason: atom() | nil,
           output_path: String.t() | nil,
           output_tail: [String.t()],
           failure_kind: failure_kind() | nil,
@@ -50,15 +46,6 @@ defmodule Blitz.Result do
     |> base_result(nil, duration_ms, output_tail)
     |> Map.put(:failure_kind, :startup_error)
     |> Map.put(:failure_reason, reason)
-  end
-
-  @doc false
-  def admission_error(command, reason, message, queue_wait_ms) do
-    %{
-      startup_error(command, 0, [], message)
-      | admission_reason: reason,
-        queue_wait_ms: max(0, queue_wait_ms)
-    }
   end
 
   @spec timeout(Command.t(), non_neg_integer(), [String.t()], timeout()) :: t()

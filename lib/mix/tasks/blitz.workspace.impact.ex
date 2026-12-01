@@ -1,41 +1,15 @@
 defmodule Mix.Tasks.Blitz.Workspace.Impact do
   use Mix.Task
 
-  alias Blitz.MixWorkspace
-
-  @moduledoc """
-  Run a configured workspace task using current exact v3 evidence.
-  Dry-run is provisional and never writes state. `--explain` shows decision
-  reasons and enables runner trace unless diagnostics are explicitly set.
-
-  Usage:
-
-      mix blitz.workspace.impact test --dry-run
-      mix blitz.workspace.impact compile --base main --head HEAD
-      mix blitz.workspace.impact test --store-dir /tmp/blitz-test-state
-      mix blitz.workspace.impact --dry-run test -- --seed 0
-      mix blitz.workspace.impact test --force --blitz-timeout 120000 -- --seed 0
-
-  Before `--`, accept one task and only `--dry-run`, `--force`/`-f`,
-  `--explain`, `--base`, `--head`, `--store-dir`, and the shared `mix blitz.workspace` reserved runner switches. Unknown
-  flags and extra positionals are errors. Child arguments must follow `--`.
-  Explicit store directories resolve to a `v3` subdirectory.
-  """
-
-  @shortdoc "Run a Blitz workspace task with impact-aware skipping"
+  @moduledoc "Run a workspace task with declared-input evidence: `mix blitz.workspace.impact TASK [--force|--dry-run|--explain] -- [child args]`."
+  @shortdoc "Run a Blitz workspace task with exact current-pass reuse"
 
   @impl Mix.Task
   def run(args) do
-    {task_name, task_args, opts, runner_opts} = Blitz.CLI.parse(args, :impact)
-    workspace = MixWorkspace.load!()
-    task = MixWorkspace.resolve_task_name!(workspace, task_name)
-
-    MixWorkspace.Impact.run!(
-      workspace,
-      task,
-      task_args,
-      Keyword.put(opts, :runner_opts, runner_opts)
-    )
+    {name, child, impact, runner} = Blitz.CLI.parse(args, :impact)
+    workspace = Blitz.MixWorkspace.load!()
+    task = Blitz.MixWorkspace.resolve_task_name!(workspace, name)
+    Blitz.MixWorkspace.Impact.run!(workspace, task, child, Keyword.put(impact, :runner, runner))
   after
     Mix.Task.reenable("blitz.workspace.impact")
   end

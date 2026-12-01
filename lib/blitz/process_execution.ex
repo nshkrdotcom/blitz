@@ -1,154 +1,86 @@
 defmodule Blitz.ProcessExecution do
   @moduledoc false
 
-  alias Blitz.{Cleanup, Command, OutputBuffer, Result}
+  alias Blitz.{Command, OutputBuffer, Result}
 
-  @cache_key {__MODULE__, :group_tools}
-
-  def supported?, do: not is_nil(group_tools())
-
-  # One bounded cache entry, invalidated by resolved path and executable identity.
-  # Resolution is repeated; replacing a PATH tool or changing PATH cannot reuse
-  # another toolchain's capability result.
+  # Resolve once per run. A native process-group wrapper is required rather
+  # than silently offering an unowned subprocess on unsupported platforms.
   def group_tools do
     timeout =
       System.find_executable(if(:os.type() == {:unix, :darwin}, do: "gtimeout", else: "timeout"))
 
     kill = System.find_executable("kill")
-    group_tools_for(timeout, kill, :os.type(), &gnu_timeout?/1)
+
+    if timeout && kill && match?({:unix, _}, :os.type()) do
+      case System.cmd(timeout, ["--kill-after=1s", "0", "true"], stderr_to_stdout: true) do
+        {_, 0} -> {timeout, kill}
+        _ -> nil
+      end
+    end
+  rescue
+    ErlangError -> nil
   end
 
-  @doc false
-  def group_tools_for(timeout, kill, platform, probe) do
-    identity = {platform, tool_identity(timeout), tool_identity(kill)}
+  def resolve_executable(executable, command) do
+    cwd = command.cd || File.cwd!()
 
-    case :persistent_term.get(@cache_key, nil) do
-      {^identity, result} ->
-        result
+    if String.contains?(executable, "/") do
+      executable_path(Path.expand(executable, cwd))
+    else
+      path =
+        case List.keyfind(command.env, "PATH", 0) do
+          {"PATH", value} -> value
+          nil -> System.get_env("PATH")
+        end
+
+      if path do
+        path
+        |> String.split(":")
+        |> Enum.find_value(fn dir ->
+          executable_path(
+            Path.expand(Path.join(if(dir == "", do: ".", else: dir), executable), cwd)
+          )
+        end)
+      end
+    end
+  end
+
+  defp executable_path(path) do
+    case File.stat(path) do
+      {:ok, %{type: :regular, mode: mode}} ->
+        if Bitwise.band(mode, 0o111) != 0, do: path
 
       _ ->
-        result =
-          if timeout && kill && match?({:unix, _}, platform) && probe.(timeout),
-            do: {timeout, kill}
-
-        :persistent_term.put(@cache_key, {identity, result})
-        result
+        nil
     end
   end
 
-  defp tool_identity(nil), do: nil
+  def execute(command, options, table, index, coordinator, invocation_owner) do
+    started = now()
 
-  defp tool_identity(path) do
-    case File.stat(path, time: :posix) do
-      {:ok, stat} -> {Path.expand(path), stat.size, stat.mtime, stat.ctime, stat.inode}
-      {:error, reason} -> {path, reason}
-    end
-  end
-
-  defp gnu_timeout?(executable) do
-    match?(
-      {_, 0},
-      System.cmd(executable, ["--kill-after=1s", "0", "true"], stderr_to_stdout: true)
-    )
-  rescue
-    ErlangError -> false
-  end
-
-  @doc false
-  def run(command, opts \\ []) do
-    command = Command.new(command)
-    opts = Map.new(opts)
-    timeout = Map.get(opts, :timeout, :infinity)
-    group = Map.get_lazy(opts, :group, &group_tools/0)
-
-    unless timeout == :infinity or (is_integer(timeout) and timeout > 0),
-      do: raise(ArgumentError, "timeout must be a positive integer or :infinity")
-
-    trusted_probe? =
-      Map.get(opts, :trusted_probe?, false) and match?({:unix, _}, :os.type()) and
-        not is_nil(System.find_executable("kill"))
-
-    if timeout != :infinity and is_nil(group) and not trusted_probe?,
-      do: raise(ArgumentError, "finite timeout requires GNU timeout and kill (gtimeout on macOS)")
-
-    options = Map.merge(%{announce?: false, emit_output?: false, prefix_output?: true}, opts)
-    options = Map.merge(options, %{timeout: timeout, group: group})
-    options = Map.put_new(options, :cleanup_context, Process.get({__MODULE__, :cleanup_context}))
-    store = Map.get(options, :tail_store)
-    index = Map.get(options, :tail_store_key)
-    execute(command, index, options, store)
-  end
-
-  # Protocol consumers need exact bytes, not line tails or an intermediate
-  # log file. Use the same registered guardian and deadline as normal commands.
-  @doc false
-  def capture(command, timeout, limit)
-      when is_integer(timeout) and timeout > 0 and is_integer(limit) and limit > 0 do
-    case group_tools() do
-      nil ->
-        {:unknown, :bounded_process_cleanup_unavailable}
-
-      group ->
-        options = %{
-          group: group,
-          timeout: timeout,
-          cleanup_context: Process.get({__MODULE__, :cleanup_context})
-        }
-
-        command
-        |> Command.new()
-        |> collect_command(options, {:capture, [], limit})
-        |> capture_result()
-    end
-  rescue
-    _error -> {:unknown, {:probe_exit, :startup_error, nil}}
-  catch
-    :exit, _reason -> {:unknown, :probe_worker_exit}
-  end
-
-  defp capture_result({0, {:capture, chunks, _remaining}}),
-    do: {:ok, chunks |> Enum.reverse() |> IO.iodata_to_binary()}
-
-  defp capture_result({:overflow, _buffer}), do: {:unknown, :probe_response_too_large}
-  defp capture_result({:timeout, _buffer}), do: {:unknown, {:probe_exit, :timeout, nil}}
-  defp capture_result({code, _buffer}), do: {:unknown, {:probe_exit, :exit, code}}
-
-  defp execute(command, index, options, store) do
     if options.announce?,
       do: IO.puts("==> #{command.id}: #{Enum.join([command.command | command.args], " ")}")
 
-    started = now()
-
     result =
       try do
-        buffer =
-          OutputBuffer.new(command.id,
-            emit_output?: options.emit_output?,
-            output_path: command.output_path,
-            prefix_output?: options.prefix_output?,
-            tail_store: store,
-            tail_store_key: index,
-            tail_limit: Map.get(options, :tail_limit, 50)
-          )
+        case Command.missing_requirements(command) do
+          [] ->
+            run_port(command, options, table, index, coordinator, invocation_owner, started)
 
-        try do
-          {outcome, buffer} = collect_command(command, options, buffer)
-          buffer = OutputBuffer.flush(buffer)
-          tail = OutputBuffer.tail(buffer)
-
-          case outcome do
-            :timeout -> Result.timeout(command, now() - started, tail, options.timeout)
-            code -> Result.from_command(command, code, now() - started, tail)
-          end
-        after
-          OutputBuffer.close(buffer)
+          missing ->
+            Result.startup_error(
+              command,
+              now() - started,
+              [],
+              "missing required paths: #{inspect(missing)}"
+            )
         end
       rescue
         error ->
           Result.startup_error(
             command,
             now() - started,
-            stored_tail(store, index),
+            OutputBuffer.tail_from_store(table, index),
             Exception.format_banner(:error, error)
           )
       end
@@ -157,148 +89,108 @@ defmodule Blitz.ProcessExecution do
     result
   end
 
-  defp collect_command(command, options, buffer) do
+  defp run_port(command, options, table, index, coordinator, invocation_owner, started) do
+    unless options.group,
+      do: raise(ArgumentError, "Blitz requires GNU timeout and kill (gtimeout on macOS)")
+
     executable =
       resolve_executable(command.command, command) ||
         raise(ArgumentError, "executable unavailable: #{command.command}")
 
-    {executable, args} = with_watchdog({executable, command.args}, options)
+    buffer =
+      OutputBuffer.new(command.id,
+        emit_output?: options.emit_output?,
+        prefix_output?: options.prefix_output?,
+        output_path: command.output_path,
+        tail_store: table,
+        tail_store_key: index
+      )
 
-    {guard, monitor} =
-      Cleanup.start(options.cleanup_context, fn owner, owner_ref, coordinator_ref ->
-        Process.flag(:trap_exit, true)
+    owner = self()
 
-        open_guarded_port(
-          owner,
-          owner_ref,
-          coordinator_ref,
-          executable,
-          args,
-          command,
-          options,
-          Map.get(options, :lifecycle_sink)
-        )
+    {guard, ref} =
+      spawn_monitor(fn ->
+        guard_start(owner, coordinator, invocation_owner, executable, command, options)
       end)
 
     try do
-      receive do
-        {^guard, {:port, port}} -> collect(port, buffer, guard, monitor)
-        {^guard, {:startup_error, kind, reason, stack}} -> :erlang.raise(kind, reason, stack)
-        {:DOWN, ^monitor, :process, ^guard, reason} -> exit({:process_guard_crash, reason})
+      # Register before the guard may open a port. A killed worker cannot
+      # leave an unregistered OS group behind; the guard monitors both owners.
+      true = :ets.insert(table, {{:guard, index}, guard})
+      send(guard, :start)
+      {outcome, buffer} = collect(guard, ref, buffer)
+      tail = buffer |> OutputBuffer.flush() |> OutputBuffer.tail()
+      duration = now() - started
+
+      case outcome do
+        {:exit, code} -> Result.from_command(command, code, duration, tail)
+        :timeout -> Result.timeout(command, duration, tail, options.timeout)
+        {:startup_error, reason} -> Result.startup_error(command, duration, tail, reason)
+        {:worker_crash, reason} -> Result.worker_crash(command, duration, tail, reason)
       end
     after
-      if Process.alive?(guard) do
-        send(guard, :finished)
+      send(guard, :cancel)
 
+      if Process.alive?(guard) do
         receive do
-          {:DOWN, ^monitor, :process, ^guard, _reason} -> :ok
+          {:DOWN, ^ref, :process, ^guard, _} -> :ok
         end
       else
-        Process.demonitor(monitor, [:flush])
+        Process.demonitor(ref, [:flush])
       end
+
+      OutputBuffer.close(buffer)
     end
   end
 
-  @doc false
-  def resolve_executable(executable, command) do
-    if String.contains?(executable, "/") or Path.type(executable) == :absolute do
-      executable_path(Path.expand(executable, command.cd || File.cwd!()))
-    else
-      find_executable(executable, List.keyfind(command.env, "PATH", 0), command.cd)
-    end
-  end
-
-  defp find_executable(executable, {"PATH", path}, cwd) when is_binary(path) do
-    separator = if match?({:win32, _}, :os.type()), do: ";", else: ":"
-    cwd = cwd || File.cwd!()
-
-    path
-    |> String.split(separator)
-    |> Enum.find_value(fn directory ->
-      executable_path(Path.expand(Path.join(directory, executable), cwd))
-    end)
-  end
-
-  defp find_executable(_executable, {"PATH", nil}, _cwd), do: nil
-  defp find_executable(executable, nil, _cwd), do: System.find_executable(executable)
-
-  defp executable_path(path) do
-    case File.stat(path) do
-      {:ok, %{type: :regular, mode: mode}} ->
-        if Bitwise.band(mode, 0o111) != 0 or match?({:win32, _}, :os.type()), do: path
-
-      _ ->
-        nil
-    end
-  end
-
-  defp with_watchdog(invocation, %{group: nil}), do: invocation
-
-  defp with_watchdog({executable, args}, %{group: {timeout, _kill}, timeout: duration}),
-    do: {timeout, ["--kill-after=1s", watchdog_seconds(duration), executable | args]}
-
-  defp port_options(command, args) do
-    env =
-      Enum.map(command.env, fn {key, value} ->
-        {to_charlist(key), if(value, do: to_charlist(value), else: false)}
-      end)
-
-    options = [:binary, :exit_status, :stderr_to_stdout, :use_stdio, {:args, args}, {:env, env}]
-    if command.cd, do: [{:cd, command.cd} | options], else: options
-  end
-
-  defp collect(port, buffer, guard, monitor) do
+  defp collect(guard, ref, buffer) do
     receive do
-      {^port, {:data, data}, ^guard, acknowledgement} ->
-        case consume_chunk(buffer, data) do
-          {:ok, next} ->
-            send(guard, {:output_consumed, acknowledgement})
-            collect(port, next, guard, monitor)
+      {^guard, {:data, bytes}} ->
+        buffer = OutputBuffer.emit(buffer, bytes)
+        send(guard, :ack)
+        collect(guard, ref, buffer)
 
-          :overflow ->
-            {:overflow, buffer}
+      {^guard, {:terminal, outcome}} ->
+        {outcome, buffer}
+
+      {:DOWN, ^ref, :process, ^guard, reason} ->
+        {{:worker_crash, "command guardian exited: #{inspect(reason)}"}, buffer}
+    end
+  end
+
+  defp guard_start(owner, coordinator, invocation_owner, executable, command, options) do
+    owner_ref = Process.monitor(owner)
+    coordinator_ref = Process.monitor(coordinator)
+    invocation_ref = Process.monitor(invocation_owner)
+    Process.flag(:trap_exit, true)
+
+    receive do
+      :start ->
+        if Process.alive?(owner) and Process.alive?(coordinator) and
+             Process.alive?(invocation_owner) do
+          guarded_port(
+            owner,
+            [owner_ref, coordinator_ref, invocation_ref],
+            executable,
+            command,
+            options
+          )
         end
 
-      {^port, {:exit_status, code}} ->
-        {code, buffer}
+      :cancel ->
+        :ok
 
-      {^port, :blitz_timeout} ->
-        {:timeout, buffer}
-
-      {:blitz_guard_failed, ^guard, reason} ->
-        exit({:process_guard_crash, reason})
-
-      {:DOWN, ^monitor, :process, ^guard, reason} ->
-        exit({:process_guard_crash, reason})
+      {:DOWN, ref, :process, _, _} when ref in [owner_ref, coordinator_ref, invocation_ref] ->
+        :ok
     end
   end
 
-  defp consume_chunk({:capture, chunks, remaining}, data) do
-    size = byte_size(data)
+  defp guarded_port(owner, refs, executable, command, options) do
+    {timeout, kill} = options.group
+    args = ["--kill-after=1s", watchdog_seconds(options.timeout), executable | command.args]
+    deadline = if options.timeout == :infinity, do: :infinity, else: now() + options.timeout
 
-    if size <= remaining,
-      do: {:ok, {:capture, [data | chunks], remaining - size}},
-      else: :overflow
-  end
-
-  defp consume_chunk(%OutputBuffer{} = buffer, data), do: {:ok, OutputBuffer.emit(buffer, data)}
-
-  defp watchdog_seconds(:infinity), do: "0"
-  defp watchdog_seconds(milliseconds), do: "#{div(milliseconds + 999, 1000) + 2}s"
-
-  # The registered guardian owns the port and its group PID. There is no
-  # worker-death gap between opening the port and establishing cleanup ownership.
-  defp open_guarded_port(
-         owner,
-         owner_ref,
-         coordinator_ref,
-         executable,
-         args,
-         command,
-         options,
-         sink
-       ) do
-    case open_port(executable, port_options(command, args)) do
+    case open_port(timeout, port_options(command, args)) do
       {:ok, port} ->
         pid =
           case Port.info(port, :os_pid) do
@@ -306,238 +198,154 @@ defmodule Blitz.ProcessExecution do
             nil -> nil
           end
 
-        Process.put({__MODULE__, :group_pid}, pid)
-        Process.put({__MODULE__, :cleaned?}, false)
-        send(owner, {self(), {:port, port}})
-        lifecycle(sink, :started, %{worker: owner, guard: self(), group_pid: pid})
-        deadline = if options.timeout == :infinity, do: :infinity, else: now() + options.timeout
+        # The guard remains the port owner for the entire command. It forwards
+        # at most one unacknowledged chunk, and can enforce the deadline even
+        # while the output consumer is blocked on its IO leader.
+        state = %{
+          port: port,
+          pid: pid,
+          kill: kill,
+          owner: owner,
+          refs: refs,
+          deadline: deadline,
+          waiting?: false,
+          terminal: nil
+        }
 
-        reason =
-          try do
-            guard_loop(port, owner, owner_ref, coordinator_ref, deadline, options.group)
-          catch
-            _kind, reason ->
-              send(owner, {:blitz_guard_failed, self(), reason})
-              :guard_error
-          after
-            cleanup_once(port, options.group)
+        try do
+          guard_loop(state)
+        catch
+          kind, reason ->
+            cleanup(state, false)
+
+            send(
+              owner,
+              {self(), {:terminal, {:worker_crash, Exception.format_banner(kind, reason)}}}
+            )
+        end
+
+      {:error, reason} ->
+        send(owner, {self(), {:terminal, {:startup_error, reason}}})
+    end
+  end
+
+  defp open_port(executable, opts) do
+    {:ok, Port.open({:spawn_executable, executable}, opts)}
+  rescue
+    error -> {:error, Exception.format_banner(:error, error)}
+  end
+
+  defp guard_loop(%{terminal: outcome, waiting?: false} = state) when not is_nil(outcome) do
+    # Port data precedes its exit status. If the exit was received while an
+    # acknowledgement was outstanding, drain those already queued chunks.
+    port = state.port
+
+    receive do
+      {^port, {:data, bytes}} -> forward(state, bytes)
+    after
+      0 -> send(state.owner, {self(), {:terminal, outcome}})
+    end
+  end
+
+  defp guard_loop(state) do
+    %{port: port, refs: refs, waiting?: waiting, terminal: terminal} = state
+
+    remaining =
+      if state.deadline == :infinity, do: :infinity, else: max(0, state.deadline - now())
+
+    if remaining == 0 and is_nil(terminal) do
+      finish_port(state, :timeout, false)
+    else
+      receive do
+        {^port, {:data, bytes}} when not waiting ->
+          forward(state, bytes)
+
+        :ack when waiting ->
+          guard_loop(%{state | waiting?: false})
+
+        {^port, {:exit_status, code}} when is_nil(terminal) ->
+          finish_port(state, {:exit, code}, true)
+
+        {:EXIT, ^port, :normal} ->
+          guard_loop(state)
+
+        {:EXIT, ^port, reason} when is_nil(terminal) ->
+          finish_port(state, {:worker_crash, "port exited: #{inspect(reason)}"}, false)
+
+        :cancel ->
+          if is_nil(terminal), do: cleanup(state, false)
+
+        {:DOWN, ref, :process, _, _} ->
+          if ref in refs do
+            if is_nil(terminal), do: cleanup(state, false)
+          else
+            guard_loop(state)
           end
-
-        lifecycle(sink, :cleaned, %{worker: owner, group_pid: pid, reason: reason})
-
-      {:error, kind, reason, stack} ->
-        send(owner, {self(), {:startup_error, kind, reason, stack}})
+      after
+        remaining -> finish_port(state, :timeout, false)
+      end
     end
   end
 
-  defp open_port(executable, options) do
-    {:ok, Port.open({:spawn_executable, executable}, options)}
-  catch
-    kind, reason -> {:error, kind, reason, __STACKTRACE__}
+  defp forward(state, bytes) do
+    send(state.owner, {self(), {:data, bytes}})
+    guard_loop(%{state | waiting?: true})
   end
 
-  defp guard_loop(port, owner, owner_ref, coordinator_ref, deadline, group, terminal \\ nil) do
-    remaining =
-      if terminal,
-        do: 0,
-        else: if(deadline == :infinity, do: :infinity, else: max(0, deadline - now()))
-
-    receive do
-      {^port, {:data, data}} ->
-        acknowledgement = make_ref()
-        send(owner, {port, {:data, data}, self(), acknowledgement})
-
-        await_output(
-          port,
-          owner,
-          owner_ref,
-          coordinator_ref,
-          deadline,
-          group,
-          terminal,
-          acknowledgement
-        )
-
-      {^port, {:exit_status, code}} ->
-        cleanup_once(port, group, true)
-
-        guard_loop(
-          port,
-          owner,
-          owner_ref,
-          coordinator_ref,
-          :infinity,
-          group,
-          terminal || {:exit, code}
-        )
-
-      :finished ->
-        :finished
-
-      {:DOWN, ^owner_ref, :process, ^owner, _reason} ->
-        :owner_down
-
-      {:DOWN, ref, :process, _pid, _reason} when ref == coordinator_ref ->
-        :coordinator_down
-
-      {:EXIT, ^port, _reason} ->
-        guard_loop(port, owner, owner_ref, coordinator_ref, deadline, group, terminal)
-    after
-      remaining ->
-        if terminal do
-          send_terminal(owner, port, terminal)
-          :finished
-        else
-          cleanup_once(port, group)
-          guard_loop(port, owner, owner_ref, coordinator_ref, :infinity, group, :timeout)
-        end
-    end
+  defp finish_port(state, outcome, exited?) do
+    cleanup(state, exited?)
+    guard_loop(%{state | terminal: outcome, deadline: :infinity})
   end
 
-  # There is only one forwarded chunk in flight. Control and terminal messages
-  # remain responsive while the line-oriented consumer is blocked on its IO
-  # leader; no duplicate unbounded forwarding queue is introduced.
-  defp await_output(
-         port,
-         owner,
-         owner_ref,
-         coordinator_ref,
-         deadline,
-         group,
-         terminal,
-         acknowledgement
-       ) do
-    remaining =
-      if not is_nil(terminal) or deadline == :infinity,
-        do: :infinity,
-        else: max(0, deadline - now())
+  defp cleanup(%{port: port, pid: pid, kill: kill}, exited?) do
+    if is_integer(pid) do
+      # Even on normal exit a command may have left background descendants.
+      # On cancellation also cover the small interval before timeout sets pgid.
+      case System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true) do
+        {_, 0} ->
+          :ok
 
-    receive do
-      {:output_consumed, ^acknowledgement} ->
-        guard_loop(port, owner, owner_ref, coordinator_ref, deadline, group, terminal)
+        _ when not exited? ->
+          System.cmd(kill, ["-KILL", "--", "#{pid}"], stderr_to_stdout: true)
+          System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true)
 
-      {^port, {:exit_status, code}} ->
-        cleanup_once(port, group, true)
-
-        await_output(
-          port,
-          owner,
-          owner_ref,
-          coordinator_ref,
-          :infinity,
-          group,
-          terminal || {:exit, code},
-          acknowledgement
-        )
-
-      :finished ->
-        :finished
-
-      {:DOWN, ^owner_ref, :process, ^owner, _reason} ->
-        :owner_down
-
-      {:DOWN, ref, :process, _pid, _reason} when ref == coordinator_ref ->
-        :coordinator_down
-
-      {:EXIT, ^port, _reason} ->
-        await_output(
-          port,
-          owner,
-          owner_ref,
-          coordinator_ref,
-          deadline,
-          group,
-          terminal,
-          acknowledgement
-        )
-    after
-      remaining ->
-        cleanup_once(port, group)
-
-        await_output(
-          port,
-          owner,
-          owner_ref,
-          coordinator_ref,
-          :infinity,
-          group,
-          :timeout,
-          acknowledgement
-        )
-    end
-  end
-
-  defp send_terminal(owner, port, {:exit, code}), do: send(owner, {port, {:exit_status, code}})
-  defp send_terminal(owner, port, :timeout), do: send(owner, {port, :blitz_timeout})
-
-  defp cleanup_port(port, group, pid, exited?) do
-    running? = not exited? and not is_nil(Port.info(port))
-
-    case {group, pid} do
-      {{_timeout, kill}, pid} when is_integer(pid) -> kill_group(kill, pid, running?)
-      {nil, pid} when is_integer(pid) -> if running?, do: kill_process(pid)
-      _ -> :ok
+        _ ->
+          :ok
+      end
     end
 
-    if running?, do: await_port_exit(port)
-    if Port.info(port), do: Port.close(port)
-    :ok
-  end
+    if not exited? and Port.info(port) do
+      receive do
+        {^port, {:exit_status, _}} -> :ok
+        {:EXIT, ^port, _} -> :ok
+      after
+        1_000 -> :ok
+      end
 
-  defp await_port_exit(port) do
-    receive do
-      {^port, {:exit_status, _status}} -> :ok
-      {:EXIT, ^port, _reason} -> :ok
-    after
-      1_000 -> :ok
-    end
-  end
-
-  defp lifecycle(pid, event, fields) when is_pid(pid),
-    do: send(pid, {:blitz_process, event, fields})
-
-  defp lifecycle(fun, event, fields) when is_function(fun, 2), do: fun.(event, fields)
-  defp lifecycle(_sink, _event, _fields), do: :ok
-
-  defp cleanup_once(port, group, exited? \\ false) do
-    unless Process.get({__MODULE__, :cleaned?}, false) do
-      pid = Process.get({__MODULE__, :group_pid})
-      cleanup_port(port, group, pid, exited?)
-      Process.put({__MODULE__, :cleaned?}, true)
+      if Port.info(port), do: Port.close(port)
     end
 
     :ok
+  rescue
+    error in ArgumentError -> if Port.info(port), do: reraise(error, __STACKTRACE__), else: :ok
   end
 
-  defp kill_process(pid) do
-    case System.find_executable("kill") do
-      executable when is_binary(executable) ->
-        _ = System.cmd(executable, ["-KILL", "--", to_string(pid)], stderr_to_stdout: true)
-        :ok
+  defp port_options(command, args) do
+    env =
+      Enum.map(command.env, fn {key, value} ->
+        {to_charlist(key), if(is_nil(value), do: false, else: to_charlist(value))}
+      end)
 
-      _ ->
-        :ok
-    end
+    opts = [:binary, :exit_status, :stderr_to_stdout, :use_stdio, {:args, args}, {:env, env}]
+    if command.cd, do: [{:cd, command.cd} | opts], else: opts
   end
 
-  defp kill_group(kill, pid, fallback?) do
-    case System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true) do
-      {_, 0} ->
-        :ok
+  defp watchdog_seconds(:infinity), do: "0"
+  defp watchdog_seconds(ms), do: "#{div(ms + 999, 1000) + 2}s"
 
-      _ ->
-        if fallback? do
-          _ = System.cmd(kill, ["-KILL", "--", "#{pid}"], stderr_to_stdout: true)
-          _ = System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true)
-        end
+  def announce_completion(_, %{announce?: false}), do: :ok
 
-        :ok
-    end
-  end
-
-  def announce_completion(_result, %{announce?: false}), do: :ok
-
-  def announce_completion(result, _options) do
+  def announce_completion(result, _) do
     status =
       case result.failure_kind do
         nil -> "ok"
@@ -547,9 +355,6 @@ defmodule Blitz.ProcessExecution do
 
     IO.puts("<== #{result.id}: #{status} in #{result.duration_ms}ms")
   end
-
-  defp stored_tail(nil, _index), do: []
-  defp stored_tail(store, index), do: OutputBuffer.tail_from_store(store, index)
 
   defp now, do: System.monotonic_time(:millisecond)
 end

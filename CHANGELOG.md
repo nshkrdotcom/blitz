@@ -5,213 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — Pass 1 candidate
-
-- Use one shared admission scheduler for static command chains and dynamically
-  fed workspace work. Settle raw predecessors and failures directly in the
-  scheduler; keep workspace readiness/evidence policy in Impact.
-- Replace retained inspection with resource-admitted fresh subprocesses and
-  guarded independent metadata reuse.
-- Start cold v3 current-variant records with owner-only publication, pending
-  replacement and scoped revocation; leave v1/v2 state untouched.
-- Narrow environment identity to relevant and declared keys while passing the
-  full effective environment. Separate stable command variant and current input.
-- Remove audit/retention/prune and retained session machinery. Adapt maintained
-  harness interfaces; full runtime quality and performance qualification pending.
-
-- Add a bounded cold comparison with explicit planned pairs, matched CPU
-  receipts, an opt-in instrumented 0.5 comparator and separate overlap traces.
-- Reuse readiness order and same-boundary materialization checks without
-  weakening post-command verification. Runtime qualification remains pending.
-
-- Perform eligible inspections within preparation and verification workers,
-  with separate admission under constrained memory or aggregate inspection.
-- Admit raw same-ID successors without owner completion round trips and batch
-  workspace readiness submissions before acknowledging evidence publication.
-  Drain the shared queue in a single pass and settle fail-fast cancellation
-  without per-job requests.
-
-- Derive capacity and headroom from one set of resource observations and use
-  the current discovery sample for initial admission without another probe.
-- Construct live workspace occurrences directly; reserve advisory plans for
-  planning/dry-run, and group actual summaries once by specification.
-
-- Register process and temporary-resource guardians at creation, without
-  coordinator authorization round trips. Keep reservations until cleanup is
-  complete, including after invocation-owner or coordinator death. Read output
-  metrics from their existing per-attempt store instead of a duplicate message.
-
-- Keep only current project-chain heads in workspace readiness and conflict
-  checks. Retire completed observations, retain compact result summaries, and
-  discard blocked project suffixes directly. Resolve invocation project selection once.
-- Fence later preparation while an earlier opaque callback is ready or active,
-  and discard later prepared observations before opaque evaluation.
-
-- Route ordinary commands directly to readiness when neither prerequisite nor
-  evidence/output observation is needed and their conflict scope is known or
-  irrelevant. Avoid constructing unused evidence records for ordinary results.
-- Read published observation facts without acquiring refresh tickets; withdraw
-  the previous publication before a refresh, including a canceled refresh.
-- Reuse normalized task configuration and avoid executable fingerprint work
-  for command variants that cannot identify evidence.
-- Invalidate resolved dependency roots and declared configuration inputs after
-  fresh project evaluation; unknown resolution conservatively invalidates all facts.
-- Bind workspace membership to invocation selection and share its semantic hash
-  per task variant rather than rediscovering and hashing all projects at every
-  occurrence. New invocations rediscover configured projects.
-- Publish mutation revisions in one row, independent of cached fact count, and
-  cover filesystem-root mutations.
-
-## [0.6.0] - 2026-11-28
-
-### Added
-
-- Forward shared runner options through workspace and impact APIs and CLI,
-  with explicit child-argument passthrough, explain/diagnostic modes and
-  separate queue/admission metadata.
-- Add bounded memory-wait retries and telemetry-degraded/recovery diagnostics,
-  with deterministic resource-provider coverage.
-- Add opt-in experimental Linux CPU elasticity using scoped utilization and
-  pressure observations; nominal admission remains the default.
-- Add evidence opt-out and explicit semantic keys for opaque callbacks,
-  migration/measurement guides, runnable examples and CI/benchmark tooling.
-- Add bounded output chunk/byte/line and processing/IO measurements, planning
-  and storage counters, and explicit unavailable-metric reasons in benchmarks.
-
-- Add `extra_config_inputs` as additive declarations per workspace project or
-  canonical external path root, including ignored configuration files.
+## [Unreleased]
 
 ### Changed
 
-- Retain a lazy paired isolated inspector across compatible request-local Mix
-  evaluations with bounded correlated frames, runtime checks, guardian cleanup
-  and admission-accounted idle reservations. Use conventional configuration
-  guards by default, independent of task argv, with effective env identity.
-- Schedule only real requested occurrences; yield required acquisition at
-  readiness, verify it and reprepare the dependent. Ordinary workspace runs use
-  the same mechanism. Advisory planning does not launch an inspector.
-- Share current canonical root inventory, content and snapshot facts for an
-  invocation, invalidate on mutation and require post-completion read starts
-  for terminal verification. Retain full validation and closure identities.
-  Coordinate shared facts and retained requests with monitored invocation-local
-  keyed handoff, without distributed lock retry delays.
-- Remove the full-source configuration fallback and materialization projection
-  path. Retain flat consumer-resolved path graphs and pre/post evaluation checks.
-  Reuse validated index records and prune only after writes or explicit request.
-- **Breaking:** use one validated v2 exact-state index, structural JSON,
-  pending/failure revocation and exclusive local store writes. Old v1 state
-  is not reused or modified; explicit store roots use a v2 subdirectory.
-  Warm runs validate current inputs and retain per-task summaries.
-- Separate detected hard capacity, explicit ceilings, live headroom and
-  outstanding peak reservations; use a dynamic baseline and per-observation
-  launch debits to permit upward recovery without routinely double-charging
-  live allocations, with stricter fallback under observed pressure. Account
-  fractional CPU quotas in
-  millicpus and size OS children independently of parent BEAM schedulers.
-- Use argument-aware, machine-independent Mix resource priors; exclude
-  advisory scheduling hints and host budgets from semantic evidence identity.
-- Verify task inputs at ready/execution boundaries and after validation;
-  avoid caching mutable or unknown state. Treat acquisition as materialization
-  with verified applicable resolved dependencies and prerequisites (including
-  environment, target and acquisition restrictions). Keep the coordinator
-  responsive via monitored, resource-accounted preparation and verification.
-- Move operator-specific invalidator paths to explicit consumer policy;
-  custom/opaque task semantics require declared keys or run without reuse.
-- Stream/share file hashes, prune irrelevant trees, bound planning work,
-  avoid redundant inspection/index scans and retain crash-safe output tails
-  with less per-line term copying.
-- Check the project scope in one tagged Git inventory query. Reuse canonical
-  file-entry encoding across validation categories and load the compiled
-  inspector on compatible runtimes, compiling the same source otherwise.
-- Preserve exact executable and argv; use explicit color flags instead of
-  implicit Mix-to-Elixir invocation rewriting.
-
-### Fixed
-
-- Propagate transitive local/external path dependency and lock/config changes;
-  inspect sibling worktrees even when the root repository is clean.
-- Treat failed Git/dependency/file inspection and corrupt evidence as unknown,
-  not empty state or a passed result; preserve latest failed outcomes.
-- Recheck missing dependency checkouts, deduplicate equivalent preflights,
-  and reevaluate downstream work after mutations. Preserve unrelated passes
-  when a standard fetch has known owned lock and checkout paths.
-- Encode ANSI/control-character output as valid JSON, validate record
-  identity structurally and publish exact-state indexes atomically with
-  deterministic persisted publication ordering and audit history preservation.
-- Distinguish infeasible memory estimates from temporary shortage and telemetry
-  failure; reject estimates beyond the reserve-adjusted physical maximum and
-  retry even with no active jobs using one run-wide wait allowance.
-- Inspect dynamic Mix configuration and literal lockfiles in a matching
-  isolated Elixir process without running app configuration/task aliases or
-  allocating dependency-name atoms in the parent.
-- Preserve child argument ordering, reject misspelled impact options before
-  execution and keep one output request per flushed line.
-- Preserve exact exit status, failure propagation, stage result order,
-  process cleanup and bounded output across the refactor.
-- Retain crashed-worker reservations and mutation fences until process guardians
-  acknowledge cleanup, while observing fail-fast immediately. Keep opaque
-  preparation callbacks behind earlier conflicting validation finalization.
-- Include ignored formatter/Credo configuration, literal selected input and
-  required-check patterns, and explicit formatter configuration paths in current
-  snapshots. Reevaluate newly created matching files and fail closed on traversal
-  errors or unsupported external/dynamic selections.
+- Reconstruct on the released static stage model: one lightweight scheduler,
+  actual command stages, strict fractional CPU admission and bounded memory
+  waits. Ordinary workspace execution never uses evidence infrastructure.
+- Preserve exact child argv, cwd and environment; require native GNU timeout
+  and kill for command group ownership, cancellation and normal-exit cleanup.
+- Make acquisition and prerequisites explicit. Use command options, not new
+  environment variables.
+- Replace automatic Impact observation with declared dependency graphs, source
+  and additional input hashing, read-only semantic keys, required outputs and
+  exact current-pass evidence. Cold, dirty and forced attempts revoke before
+  executing and publish only on successful stable observation. Unknown inputs
+  execute without a pass. Writer stages fence evidence; warm skips reserve no
+  command resources. The store uses exclusive invocation ownership and atomic
+  current-record replacement.
 
 ### Removed
 
-- Remove independent root-clean pipeline fast skip, baseline/manifest skip
-  authorities, legacy index fallback and custom JSON parsing.
-- Remove implicit repository-specific source-overlay defaults and the old
-  acquisition lockfile self-invalidation policy; use declared invalidators
-  and actual resolved lock identity.
-- Remove automatic ANSI executable substitution; no hidden child VM tuning.
-- **Breaking:** remove flattened resource-discovery CPU/memory fields and the
-  old scalar headroom accessor. Use millicpus and tagged memory observations;
-  explicit ceilings do not stand in for unknown planning headroom.
+- Automatic Mix dependency inspection and materialization inference, persistent
+  inspector infrastructure, generalized dynamic orchestration, shared
+  observation caches, CPU elasticity, diagnostic machinery and evidence
+  history/baseline manifests. No migration, compatibility adapters or pruning.
+- Old configuration, options and evidence contracts are not supported. This is
+  a breaking replacement; callers must explicitly declare their input contract.
 
-### Compatibility and limitations
-
-- Keep Elixir `~> 1.18` and zero third-party runtime dependencies; explicitly
-  declare the OTP `:crypto` application used by hashing.
-- Normalize explicit child environment overrides with last-wins semantics,
-  including nil unsets. Preserve partial resource overrides when mapping commands.
-- Reject run-wide impact configuration inside individual task specifications,
-  unknown reserved CLI switches and the removed acquisition lockfile policy.
-  Custom validation contracts and opaque callbacks require explicit stable keys
-  for reuse; `cache?: false` producers always execute.
-- Preserve prior audit history when switching to compact retention. Compact v2
-  retention keeps the latest eight keys per project/task by persisted publication
-  sequence, independently of equal or backwards wall-clock timestamps.
-- Order semantic writers against affected readers using current dependency
-  scopes, while retaining independent read-only and disjoint-writer overlap.
-  A skipped or blocked occurrence never becomes a fabricated successful result.
-- Evidence does not restore build, PLT or documentation artifacts. Inputs must
-  remain stable; pre/post checks do not prove absence of arbitrary external ABA
-  changes. Unverifiable toolchains or inspection capacity produce unverified
-  execution instead of reusable evidence.
-- An unset Mix environment or unresolved project CLI target preference may make
-  direct inspection uncertain; actual commands still execute without reusable
-  evidence. Executable formatter/Credo configuration needs an explicit consumer
-  contract instead of inferred standard-task reuse.
-- Resource estimates and visible OS constraints remain advisory. Hidden cgroup
-  ancestors, detached process sessions and separate invocations are not contained.
-  The CPU experiment remains disabled by default on every platform; unsupported
-  or inconsistent pressure scopes fall back to nominal admission.
-- Live impact execution builds lightweight scheduling slots instead of eagerly
-  computing a provisional full plan. Concurrent resource-accounted observation
-  workers and guarded local configuration reuse avoid repeated child inspection;
-  current task fingerprints and pending/pass publication remain authoritative.
-- Add opt-in `extra_config_inputs` for conventional configuration dependencies,
-  `read_only?: true` to separate mutation scope from reuse, and `required_outputs`
-  to bind validation reuse to declared generated regular files. No artifact
-  restoration or implicit output inference is introduced.
-- Limit scoped writer invalidation to owned project evidence. Transitive exact
-  fingerprints continue to protect dependent tasks, including external projects.
-- Run independent fixture modules asynchronously, bound integration concurrency,
-  shorten the actual inspector deadline fixture and retain real process cleanup.
-- Run equivalent-work benchmark point gates before one full release check per
-  supported toolchain. Keep broader stress experiments opt-in; unavailable
-  attributable memory is reported without a memory acceptance claim. No measured
-  speedup is claimed.
+Native quality and comparative performance qualification are pending.
 
 ## [0.5.0] - 2026-11-27
 
@@ -404,7 +226,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial release.
 
-[0.6.0]: https://github.com/nshkrdotcom/blitz/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/nshkrdotcom/blitz/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/nshkrdotcom/blitz/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/nshkrdotcom/blitz/compare/v0.4.0...v0.4.1
