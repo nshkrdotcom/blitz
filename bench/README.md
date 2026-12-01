@@ -26,7 +26,7 @@ From a compiled checkout (absolute harness and fixture paths recommended):
 
 ```sh
 python3 /path/to/bench/measure.py --output /path/to/results/raw-01 -- \
-  mix run --no-compile --no-start /path/to/bench/workload.exs -- /path/to/raw.exs
+  mix run --no-compile /path/to/bench/workload.exs -- /path/to/raw.exs
 ```
 
 The driver prints workload microseconds inside the already started VM and

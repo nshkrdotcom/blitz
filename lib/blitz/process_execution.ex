@@ -3,46 +3,34 @@ defmodule Blitz.ProcessExecution do
 
   alias Blitz.{Command, OutputBuffer, Result}
 
-  # Resolve once per run. A native process-group wrapper is required rather
-  # than silently offering an unowned subprocess on unsupported platforms.
-  def group_tools do
-    timeout =
-      System.find_executable(if(:os.type() == {:unix, :darwin}, do: "gtimeout", else: "timeout"))
-
-    kill = System.find_executable("kill")
-
-    if timeout && kill && match?({:unix, _}, :os.type()) do
-      case System.cmd(timeout, ["--kill-after=1s", "0", "true"], stderr_to_stdout: true) do
-        {_, 0} -> {timeout, kill}
-        _ -> nil
-      end
-    end
-  rescue
-    ErlangError -> nil
-  end
+  @termination_grace_seconds 1
+  @escalation_delay @termination_grace_seconds * 1_000 + 1
 
   def resolve_executable(executable, command) do
     cwd = command.cd || File.cwd!()
 
     if String.contains?(executable, "/") do
-      executable_path(Path.expand(executable, cwd))
+      executable_path(Path.absname(executable, cwd))
     else
-      path =
-        case List.keyfind(command.env, "PATH", 0) do
-          {"PATH", value} -> value
-          nil -> System.get_env("PATH")
-        end
-
-      if path do
-        path
-        |> String.split(":")
-        |> Enum.find_value(fn dir ->
-          executable_path(
-            Path.expand(Path.join(if(dir == "", do: ".", else: dir), executable), cwd)
-          )
-        end)
-      end
+      resolve_on_path(executable, child_path(command), cwd)
     end
+  end
+
+  defp child_path(command) do
+    case List.keyfind(command.env, "PATH", 0) do
+      {"PATH", value} -> value
+      nil -> System.get_env("PATH")
+    end
+  end
+
+  defp resolve_on_path(_executable, nil, _cwd), do: nil
+
+  defp resolve_on_path(executable, path, cwd) do
+    path
+    |> String.split(":")
+    |> Enum.find_value(fn directory ->
+      executable_path(Path.absname(Path.join(directory, executable), cwd))
+    end)
   end
 
   defp executable_path(path) do
@@ -65,7 +53,7 @@ defmodule Blitz.ProcessExecution do
       try do
         case Command.missing_requirements(command) do
           [] ->
-            run_port(command, options, table, index, coordinator, invocation_owner, started)
+            run_command(command, options, table, index, coordinator, invocation_owner, started)
 
           missing ->
             Result.startup_error(
@@ -89,9 +77,11 @@ defmodule Blitz.ProcessExecution do
     result
   end
 
-  defp run_port(command, options, table, index, coordinator, invocation_owner, started) do
-    unless options.group,
-      do: raise(ArgumentError, "Blitz requires GNU timeout and kill (gtimeout on macOS)")
+  defp run_command(command, options, table, index, coordinator, invocation_owner, started) do
+    if command.cd && not File.dir?(command.cd),
+      do: raise(ArgumentError, "working directory unavailable: #{command.cd}")
+
+    validate_native_arguments!(command)
 
     executable =
       resolve_executable(command.command, command) ||
@@ -110,24 +100,17 @@ defmodule Blitz.ProcessExecution do
 
     {guard, ref} =
       spawn_monitor(fn ->
-        guard_start(owner, coordinator, invocation_owner, executable, command, options)
+        launch_when_registered(owner, coordinator, invocation_owner, executable, command, options)
       end)
 
     try do
-      # Register before the guard may open a port. A killed worker cannot
-      # leave an unregistered OS group behind; the guard monitors both owners.
+      # Register before launch so the scheduler can await native termination
+      # even if the output worker dies during the launch call.
       true = :ets.insert(table, {{:guard, index}, guard})
       send(guard, :start)
       {outcome, buffer} = collect(guard, ref, buffer)
       tail = buffer |> OutputBuffer.flush() |> OutputBuffer.tail()
-      duration = now() - started
-
-      case outcome do
-        {:exit, code} -> Result.from_command(command, code, duration, tail)
-        :timeout -> Result.timeout(command, duration, tail, options.timeout)
-        {:startup_error, reason} -> Result.startup_error(command, duration, tail, reason)
-        {:worker_crash, reason} -> Result.worker_crash(command, duration, tail, reason)
-      end
+      result(outcome, command, now() - started, tail, options.timeout)
     after
       send(guard, :cancel)
 
@@ -143,11 +126,33 @@ defmodule Blitz.ProcessExecution do
     end
   end
 
+  defp validate_native_arguments!(command) do
+    if Enum.any?(command.args, &contains_nul?/1),
+      do: raise(ArgumentError, "command arguments must not contain null bytes")
+
+    if Enum.any?(command.env, fn {key, value} ->
+         key == "" or :binary.match(key, ["=", <<0>>]) != :nomatch or
+           (value != nil and contains_nul?(value))
+       end),
+       do: raise(ArgumentError, "invalid command environment entry")
+  end
+
+  defp contains_nul?(value), do: :binary.match(value, <<0>>) != :nomatch
+
+  defp result(outcome, command, duration, tail, timeout) do
+    case outcome do
+      {:exit, code} -> Result.from_command(command, code, duration, tail)
+      {:signal, signal, core?} -> Result.signal(command, duration, tail, signal, core?)
+      :timeout -> Result.timeout(command, duration, tail, timeout)
+      {:startup_error, reason} -> Result.startup_error(command, duration, tail, reason)
+      {:worker_crash, reason} -> Result.worker_crash(command, duration, tail, reason)
+    end
+  end
+
   defp collect(guard, ref, buffer) do
     receive do
       {^guard, {:data, bytes}} ->
         buffer = OutputBuffer.emit(buffer, bytes)
-        send(guard, :ack)
         collect(guard, ref, buffer)
 
       {^guard, {:terminal, outcome}} ->
@@ -158,190 +163,132 @@ defmodule Blitz.ProcessExecution do
     end
   end
 
-  defp guard_start(owner, coordinator, invocation_owner, executable, command, options) do
-    owner_ref = Process.monitor(owner)
-    coordinator_ref = Process.monitor(coordinator)
-    invocation_ref = Process.monitor(invocation_owner)
+  defp launch_when_registered(owner, coordinator, invocation_owner, executable, command, options) do
     Process.flag(:trap_exit, true)
+    owners = [owner, coordinator, invocation_owner]
+    Enum.each(owners, &Process.monitor/1)
 
     receive do
       :start ->
-        if Process.alive?(owner) and Process.alive?(coordinator) and
-             Process.alive?(invocation_owner) do
-          guarded_port(
-            owner,
-            [owner_ref, coordinator_ref, invocation_ref],
-            executable,
-            command,
-            options
-          )
-        end
+        if Enum.all?(owners, &Process.alive?/1),
+          do: run_linked(owner, executable, command, options.timeout)
 
       :cancel ->
         :ok
 
-      {:DOWN, ref, :process, _, _} when ref in [owner_ref, coordinator_ref, invocation_ref] ->
+      {:DOWN, _, :process, _, _} ->
         :ok
     end
   end
 
-  defp guarded_port(owner, refs, executable, command, options) do
-    {timeout, kill} = options.group
-    args = ["--kill-after=1s", watchdog_seconds(options.timeout), executable | command.args]
-    deadline = if options.timeout == :infinity, do: :infinity, else: now() + options.timeout
-
-    case open_port(timeout, port_options(command, args)) do
-      {:ok, port} ->
-        pid =
-          case Port.info(port, :os_pid) do
-            {:os_pid, pid} -> pid
-            nil -> nil
-          end
-
-        # The guard remains the port owner for the entire command. It forwards
-        # at most one unacknowledged chunk, and can enforce the deadline even
-        # while the output consumer is blocked on its IO leader.
-        state = %{
-          port: port,
-          pid: pid,
-          kill: kill,
-          owner: owner,
-          refs: refs,
-          deadline: deadline,
-          waiting?: false,
-          terminal: nil
-        }
-
-        try do
-          guard_loop(state)
-        catch
-          kind, reason ->
-            cleanup(state, false)
-
-            send(
-              owner,
-              {self(), {:terminal, {:worker_crash, Exception.format_banner(kind, reason)}}}
-            )
-        end
+  defp run_linked(owner, executable, command, timeout) do
+    case launch(executable, command) do
+      {:ok, managed, os_pid} ->
+        deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
+        relay(owner, managed, os_pid, deadline, nil)
 
       {:error, reason} ->
-        send(owner, {self(), {:terminal, {:startup_error, reason}}})
+        send(owner, {self(), {:terminal, {:startup_error, inspect(reason)}}})
     end
   end
 
-  defp open_port(executable, opts) do
-    {:ok, Port.open({:spawn_executable, executable}, opts)}
-  rescue
-    error -> {:error, Exception.format_banner(:error, error)}
-  end
+  defp launch(executable, command) do
+    # Mix tasks can run without starting their project application.
+    with {:ok, _} <- Application.ensure_all_started(:erlexec) do
+      env =
+        Map.merge(
+          System.get_env(),
+          Map.new(command.env, fn {key, value} ->
+            {key, value || false}
+          end)
+        )
 
-  defp guard_loop(%{terminal: outcome, waiting?: false} = state) when not is_nil(outcome) do
-    # Port data precedes its exit status. If the exit was received while an
-    # acknowledgement was outstanding, drain those already queued chunks.
-    port = state.port
+      options = [
+        :stdout,
+        {:stderr, :stdout},
+        {:group, 0},
+        :kill_group,
+        {:kill_timeout, @termination_grace_seconds},
+        {:env, [:clear | Map.to_list(env)]},
+        {:cd, Path.absname(command.cd || File.cwd!())}
+      ]
 
-    receive do
-      {^port, {:data, bytes}} -> forward(state, bytes)
-    after
-      0 -> send(state.owner, {self(), {:terminal, outcome}})
+      :exec.run_link([executable | command.args], options)
     end
+  catch
+    :exit, reason -> {:error, reason}
   end
 
-  defp guard_loop(state) do
-    %{port: port, refs: refs, waiting?: waiting, terminal: terminal} = state
+  # Keep lifecycle messages independent of the worker's synchronous output.
+  # erlexec sends data and the linked exit from the same managed Erlang process.
+  defp relay(owner, managed, os_pid, deadline, timed_out) do
+    remaining = if deadline == :infinity, do: :infinity, else: max(0, deadline - now())
 
-    remaining =
-      if state.deadline == :infinity, do: :infinity, else: max(0, state.deadline - now())
+    if remaining == 0 do
+      case :exec.stop(managed) do
+        :ok when is_nil(timed_out) ->
+          # The native loop can defer escalation while output is continuously ready.
+          relay(owner, managed, os_pid, now() + @escalation_delay, true)
 
-    if remaining == 0 and is_nil(terminal) do
-      finish_port(state, :timeout, false)
+        :ok ->
+          relay(owner, managed, os_pid, :infinity, timed_out)
+
+        {:error, reason} when reason in [:no_process, :esrch] ->
+          relay(owner, managed, os_pid, :infinity, timed_out)
+
+        {:error, ~c"pid not alive" ++ _} ->
+          relay(owner, managed, os_pid, :infinity, timed_out)
+
+        {:error, reason} ->
+          exit({:stop_failed, reason})
+      end
     else
       receive do
-        {^port, {:data, bytes}} when not waiting ->
-          forward(state, bytes)
+        {:stdout, ^os_pid, bytes} ->
+          send(owner, {self(), {:data, bytes}})
+          relay(owner, managed, os_pid, deadline, timed_out)
 
-        :ack when waiting ->
-          guard_loop(%{state | waiting?: false})
-
-        {^port, {:exit_status, code}} when is_nil(terminal) ->
-          finish_port(state, {:exit, code}, true)
-
-        {:EXIT, ^port, :normal} ->
-          guard_loop(state)
-
-        {:EXIT, ^port, reason} when is_nil(terminal) ->
-          finish_port(state, {:worker_crash, "port exited: #{inspect(reason)}"}, false)
+        {:EXIT, ^managed, reason} ->
+          send(owner, {self(), {:terminal, outcome(reason, timed_out)}})
 
         :cancel ->
-          if is_nil(terminal), do: cleanup(state, false)
+          cancel(managed)
 
-        {:DOWN, ref, :process, _, _} ->
-          if ref in refs do
-            if is_nil(terminal), do: cleanup(state, false)
-          else
-            guard_loop(state)
-          end
+        {:DOWN, _, :process, _, _} ->
+          cancel(managed)
       after
-        remaining -> finish_port(state, :timeout, false)
+        remaining -> relay(owner, managed, os_pid, deadline, timed_out)
       end
     end
   end
 
-  defp forward(state, bytes) do
-    send(state.owner, {self(), {:data, bytes}})
-    guard_loop(%{state | waiting?: true})
-  end
+  defp cancel(managed) do
+    :exec.stop(managed)
 
-  defp finish_port(state, outcome, exited?) do
-    cleanup(state, exited?)
-    guard_loop(%{state | terminal: outcome, deadline: :infinity})
-  end
+    receive do
+      {:EXIT, ^managed, _reason} -> :ok
+    after
+      @escalation_delay ->
+        :exec.stop(managed)
 
-  defp cleanup(%{port: port, pid: pid, kill: kill}, exited?) do
-    if is_integer(pid) do
-      # Even on normal exit a command may have left background descendants.
-      # On cancellation also cover the small interval before timeout sets pgid.
-      case System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true) do
-        {_, 0} ->
-          :ok
-
-        _ when not exited? ->
-          System.cmd(kill, ["-KILL", "--", "#{pid}"], stderr_to_stdout: true)
-          System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true)
-
-        _ ->
-          :ok
-      end
+        receive do
+          {:EXIT, ^managed, _reason} -> :ok
+        end
     end
+  end
 
-    if not exited? and Port.info(port) do
-      receive do
-        {^port, {:exit_status, _}} -> :ok
-        {:EXIT, ^port, _} -> :ok
-      after
-        1_000 -> :ok
-      end
+  defp outcome(:normal, true), do: :timeout
+  defp outcome({:exit_status, _}, true), do: :timeout
+  defp outcome(:normal, _), do: {:exit, 0}
 
-      if Port.info(port), do: Port.close(port)
+  defp outcome({:exit_status, status}, _) when status >= 0 do
+    case :exec.status(status) do
+      {:status, code} -> {:exit, code}
+      {:signal, signal, core?} -> {:signal, signal, core?}
     end
-
-    :ok
-  rescue
-    error in ArgumentError -> if Port.info(port), do: reraise(error, __STACKTRACE__), else: :ok
   end
 
-  defp port_options(command, args) do
-    env =
-      Enum.map(command.env, fn {key, value} ->
-        {to_charlist(key), if(is_nil(value), do: false, else: to_charlist(value))}
-      end)
-
-    opts = [:binary, :exit_status, :stderr_to_stdout, :use_stdio, {:args, args}, {:env, env}]
-    if command.cd, do: [{:cd, command.cd} | opts], else: opts
-  end
-
-  defp watchdog_seconds(:infinity), do: "0"
-  defp watchdog_seconds(ms), do: "#{div(ms + 999, 1000) + 2}s"
+  defp outcome(reason, _), do: {:worker_crash, "erlexec child exited: #{inspect(reason)}"}
 
   def announce_completion(_, %{announce?: false}), do: :ok
 

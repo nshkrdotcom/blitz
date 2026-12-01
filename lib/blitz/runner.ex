@@ -18,15 +18,6 @@ defmodule Blitz.Runner do
       else
         budget = Resources.detect(options.budget)
 
-        group =
-          if policy do
-            :unresolved
-          else
-            ProcessExecution.group_tools() ||
-              raise(ArgumentError, "Blitz requires GNU timeout and kill (gtimeout on macOS)")
-          end
-
-        options = Map.put(options, :group, group)
         owner = self()
 
         if options.announce? do
@@ -80,8 +71,6 @@ defmodule Blitz.Runner do
     _ = Resources.validate_ceilings!(opts[:budget])
     Map.new(opts)
   end
-
-  def group_tools_available?, do: not is_nil(ProcessExecution.group_tools())
 
   defp items!(stages) do
     {items, _} =
@@ -220,20 +209,22 @@ defmodule Blitz.Runner do
 
   defp settle_skips(state) do
     {state, kept, skipped?} =
-      Enum.reduce(state.pending, {state, [], false}, fn item, {state, kept, skipped?} ->
-        if not Map.get(item, :checked?, false) and ready?(item, state) do
-          case state.policy.skip.(item.stage, item.command) do
-            :run -> {state, [Map.put(item, :checked?, true) | kept], skipped?}
-            {:skip, _, _} = skip -> {complete(state, item, skip), kept, true}
-          end
-        else
-          {state, [item | kept], skipped?}
-        end
-      end)
+      Enum.reduce(state.pending, {state, [], false}, &settle_skip/2)
 
     state = %{state | pending: Enum.reverse(kept)}
     # A skipped predecessor may unlock an earlier entry in priority order.
     if skipped?, do: settle_skips(state), else: state
+  end
+
+  defp settle_skip(item, {state, kept, skipped?}) do
+    if not Map.get(item, :checked?, false) and ready?(item, state) do
+      case state.policy.skip.(item.stage, item.command) do
+        :run -> {state, [Map.put(item, :checked?, true) | kept], skipped?}
+        {:skip, _, _} = skip -> {complete(state, item, skip), kept, true}
+      end
+    else
+      {state, [item | kept], skipped?}
+    end
   end
 
   defp admit_item(item, {state, kept, memory}) do
@@ -255,12 +246,8 @@ defmodule Blitz.Runner do
   defp launch(state, item, cpu) do
     coordinator = self()
 
-    options =
-      if state.options.group == :unresolved,
-        do: %{state.options | group: ProcessExecution.group_tools()},
-        else: state.options
-
     table = state.table
+    options = state.options
     policy = state.policy
     owner = state.owner
 
@@ -277,8 +264,7 @@ defmodule Blitz.Runner do
 
     %{
       state
-      | options: options,
-        running: Map.put(state.running, task.ref, job),
+      | running: Map.put(state.running, task.ref, job),
         free_cpu: state.free_cpu - cpu,
         reserved: state.reserved + item.demand.memory_mib,
         wait_since: nil
@@ -333,7 +319,7 @@ defmodule Blitz.Runner do
       await_guard(state.table, job.item.index)
     end)
 
-    exit(:shutdown)
+    state.results
   end
 
   defp await_guard(table, index) do

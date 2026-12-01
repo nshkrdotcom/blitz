@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reconstruct on the released static stage model: one lightweight scheduler,
   actual command stages, strict fractional CPU admission and bounded memory
   waits. Ordinary workspace execution never uses evidence infrastructure.
-- Preserve exact child argv, cwd and environment; require native GNU timeout
-  and kill for command group ownership, cancellation and normal-exit cleanup.
+- Preserve exact child argv, cwd and environment. Use erlexec for native
+  subprocess management and report signal exits separately.
 - Make acquisition and prerequisites explicit. Use command options, not new
   environment variables.
 - Replace automatic Impact observation with declared dependency graphs, source

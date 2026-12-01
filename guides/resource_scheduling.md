@@ -39,30 +39,36 @@ and not a budget-wait timeout. Both are explicit options; no environment knobs.
 
 ## Process and output contract
 
-A single registered guardian owns each command's port. GNU timeout creates the
-process group; the guardian observes worker, coordinator and invocation owner,
-and kills the group at completion, cancellation or deadline. A real command exit
-124 is an exit, not a timeout. Native GNU `timeout` and `kill` are mandatory for
-actual commands, even with no finite deadline. Detached sessions or processes
-that deliberately leave the group are not contained. Hard termination of the
-entire BEAM/host, OS denial of signals, and OS process-ID reuse are outside an
-in-process guarantee. Rapid launch/exit and cleanup races require native stress
-qualification. The safety wrapper and group cleanup have nonzero cost.
+erlexec launches the exact argv in a dedicated OS process group. A linked
+execution process waits for erlexec's terminal notification and observes the
+worker, scheduler and original caller. It can request termination while the
+worker is blocked writing output. The scheduler waits for the execution process
+when a worker dies so it can keep the reservation until native completion.
 
-The command's argv is passed as separate arguments, not interpolated into a
-shell command. Relative executables and relative PATH entries resolve from
-`cd`; an explicit PATH override is used. Environment entries are passed through
-native port options. No Mix executable rewrite occurs. The caller controls
-whether to invoke a shell. Executable discovery and file checks do not provide
-an adversarial filesystem sandbox.
+Blitz uses a monotonic deadline to request termination through erlexec. When
+erlexec accepts that request, Blitz reports a timeout. Commands that exit
+normally with code 124 report an ordinary failed exit. Signal exits have
+`:signal` as their failure kind. erlexec 2.6 does not expose an atomic
+completion-versus-deadline decision, so a stop racing with native exit can
+still be ambiguous.
 
-Live output is optional, line-prefixed by default; complete combined bytes may
-be written to `output_path` (relative paths resolve in the caller's directory).
-Tail retention is 50 lines of at most 16384 input bytes per line, plus a truncation
-marker. Invalid UTF-8 is represented safely. A guardian can kill a group even
-while its output consumer blocks. Result delivery still requires the consumer
-to drain. Bounded retained tails do not imply a hard bound on VM mailboxes or
-OS buffering during a high-volume blocked stream.
+erlexec sends SIGTERM to the group on leader exit. It can escalate while the
+leader is still managed. After leader exit it cannot confirm that every
+descendant stopped, and a remaining descendant that ignores SIGTERM may
+survive. Commands that require full completion before a same-ID successor
+should wait for their descendants. Processes that leave the group and hard
+termination of the entire VM or native manager are outside this contract.
+
+Executable lookup uses the command's effective PATH and resolves relative
+paths from its working directory. Blitz passes argv and environment directly,
+including explicit environment removals.
+
+Live output is optional and line-prefixed by default. An optional output file
+retains combined stdout and stderr bytes. The result tail retains 50 lines of
+at most 16384 input bytes each, plus a truncation marker. Invalid UTF-8 is
+represented safely. erlexec output is delivered asynchronously and pending
+output can accumulate in mailboxes when a consumer is blocked. Deadline and
+cancellation handling continue independently of that consumer.
 
 ## Options
 

@@ -335,31 +335,27 @@ defmodule BlitzTest do
 
   @tag :scheduler_regression
   test "reports timed out workers distinctly from command exits" do
-    if Blitz.Runner.group_tools_available?() do
-      command = Blitz.command(id: "blocked", command: "sh", args: ["-c", "sleep 30"])
+    command = Blitz.command(id: "blocked", command: "sh", args: ["-c", "sleep 30"])
 
-      assert {:error, %Error{} = error, [[failure]]} =
-               Blitz.run([%{commands: [command]}], timeout: 250, announce?: false)
+    assert {:error, %Error{} = error, [[failure]]} =
+             Blitz.run([%{commands: [command]}], timeout: 250, announce?: false)
 
-      assert failure.failure_kind == :timeout
-      assert failure.exit_code == nil
-      assert failure.duration_ms >= 0
-      assert Exception.message(error) =~ "reason: timeout after 250ms"
-    end
+    assert failure.failure_kind == :timeout
+    assert failure.exit_code == nil
+    assert failure.duration_ms >= 0
+    assert Exception.message(error) =~ "reason: timeout after 250ms"
   end
 
   @tag :scheduler_regression
   test "reports staged worker timeouts without launching pending commands" do
-    if Blitz.Runner.group_tools_available?() do
-      command = Blitz.command(id: "a", command: "sh", args: ["-c", "sleep 30"])
-      stages = [%{commands: [command]}, %{commands: [Gate.command("a", "a2")]}]
+    command = Blitz.command(id: "a", command: "sh", args: ["-c", "sleep 30"])
+    stages = [%{commands: [command]}, %{commands: [Gate.command("a", "a2")]}]
 
-      assert {:error, %Error{} = error, [[result], []]} =
-               Blitz.run(stages, timeout: 250, announce?: false)
+    assert {:error, %Error{} = error, [[result], []]} =
+             Blitz.run(stages, timeout: 250, announce?: false)
 
-      assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
-      assert result.output_tail == []
-    end
+    assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
+    assert result.output_tail == []
   end
 
   @tag :scheduler_regression

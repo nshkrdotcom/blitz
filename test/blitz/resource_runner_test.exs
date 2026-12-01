@@ -6,7 +6,6 @@ defmodule Blitz.ResourceRunnerTest do
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @capacity Resources.detect()
-  @group_tools Blitz.Runner.group_tools_available?()
 
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
   test "one memory budget controls overlapping stages" do
@@ -141,7 +140,6 @@ defmodule Blitz.ResourceRunnerTest do
     end
   end
 
-  @tag skip: not @group_tools
   test "timeout preserves a real process exit of 124 as an ordinary exit" do
     command = Gate.command("exit124", "exit124", 124)
 
@@ -153,17 +151,11 @@ defmodule Blitz.ResourceRunnerTest do
              )
   end
 
-  @tag skip: not @group_tools
   test "deadline terminates a command group including descendants and retains streamed output" do
     pid_file =
       Path.join(System.tmp_dir!(), "blitz_grandchild_#{System.unique_integer([:positive])}.pid")
 
     on_exit(fn ->
-      case File.read(pid_file) do
-        {:ok, pid} -> _ = System.cmd("kill", ["-KILL", String.trim(pid)], stderr_to_stdout: true)
-        _ -> :ok
-      end
-
       File.rm(pid_file)
     end)
 
@@ -187,14 +179,6 @@ defmodule Blitz.ResourceRunnerTest do
 
     grandchild_pid = pid_file |> File.read!() |> String.trim()
     assert grandchild_pid =~ ~r/^\d+$/
-    {_out, status} = System.cmd("kill", ["-0", grandchild_pid], stderr_to_stdout: true)
-
-    zombie? =
-      case File.read("/proc/#{grandchild_pid}/stat") do
-        {:ok, stat} -> Regex.match?(~r/\) Z /, stat)
-        _ -> false
-      end
-
-    assert status != 0 or zombie?
+    assert Gate.stopped?(grandchild_pid)
   end
 end

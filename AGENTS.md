@@ -18,7 +18,8 @@
   Mix/Hex child variables and effective environment observation are intentional.
 - Qualify on native, already installed asdf-selected Elixir/OTP toolchains only.
   No Docker, container provisioning, automatic installs, or global toolchain
-  changes. Do not commit, tag, push or publish without explicit authorization.
+  changes. Ordinary project dependency operations are authorized. Do not commit,
+  tag, push or publish without explicit authorization.
 - Run formatting, warnings-as-errors compilation, full tests, strict Credo,
   Dialyzer, docs, examples and package inspection. Keep source and tests honest
   about scope. Benchmark against the released implementation with equivalent

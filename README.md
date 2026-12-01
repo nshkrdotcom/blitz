@@ -12,10 +12,13 @@ scheduler, sandbox or package manager.
 
 ## Requirements
 
-Elixir 1.18 or later, compatible Erlang/OTP, and a Unix host with GNU `timeout`
-(`gtimeout` on macOS) and `kill`. Use the native toolchain selected by asdf.
-Blitz has no runtime Hex dependencies. For tooling-only usage declare Blitz with
-`runtime: false`. For the current development source, use a local path dependency.
+Elixir 1.18 or later and compatible Erlang/OTP. Mix builds Blitz's runtime
+dependency, erlexec, with Make and a C++ compiler. erlexec supports Linux,
+macOS and several other Unix platforms. Its native manager requires a nonempty
+`SHELL` in the application environment even for direct argv execution.
+
+For tooling-only usage declare Blitz with `runtime: false`. For development
+against an unreleased checkout, use a local path dependency.
 
 ## Run commands
 

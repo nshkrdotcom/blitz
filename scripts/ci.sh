@@ -9,5 +9,5 @@ mix test --warnings-as-errors
 mix credo --strict
 mix dialyzer
 mix docs
-mix run --no-start examples/raw.exs
+mix run examples/raw.exs
 mix hex.build

@@ -202,6 +202,19 @@ defmodule Blitz.ImpactTest do
     end
   end
 
+  test "a deadline revokes an old pass and cannot publish a new one", %{root: root} do
+    workspace = config(root)
+    options = opts("test ! -e .blitz/wait || exec sleep 30", only_projects: ["a"])
+    assert [_] = Impact.run!(workspace, :check, [], options).executed_results
+
+    File.mkdir_p!(Path.join(root, "a/.blitz"))
+    File.touch!(Path.join(root, "a/.blitz/wait"))
+    forced = Keyword.merge(options, force: true, runner: [timeout: 150] ++ @runner)
+    error = assert_raise Error, fn -> Impact.run!(workspace, :check, [], forced) end
+    assert [%{failure_kind: :timeout}] = error.failures
+    assert [{"a", :run, :no_current_pass}] = Impact.plan(workspace, :check, [], options).planned
+  end
+
   test "required outputs must exist both at skip and publication", %{root: root} do
     workspace =
       config(root,
