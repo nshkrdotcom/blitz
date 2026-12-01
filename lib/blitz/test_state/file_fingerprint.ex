@@ -47,12 +47,15 @@ defmodule Blitz.TestState.FileFingerprint do
   defp project_files(directory, store) do
     case Git.repo_files(directory) do
       {:ok, files} ->
+        candidates = Enum.reject(files, fn file ->
+          excluded?(file) or inside?(Path.join(directory, file), store)
+        end)
+
+        nested = nested_projects(directory, candidates)
+
         files =
-          files
-          |> Enum.reject(fn file ->
-            excluded?(file) or nested_project_file?(directory, file) or
-              inside?(Path.join(directory, file), store)
-          end)
+          candidates
+          |> Enum.reject(&nested_project_file?(&1, nested))
           |> Enum.sort()
 
         # An ignored nested project may be invisible to an enclosing Git
@@ -183,11 +186,19 @@ defmodule Blitz.TestState.FileFingerprint do
   defp inside?(_path, nil), do: false
   defp inside?(path, store), do: path == store or String.starts_with?(path, store <> "/")
 
-  defp nested_project_file?(root, file) do
+  defp nested_projects(root, files) do
+    files
+    |> Enum.map(&Path.dirname/1)
+    |> Enum.uniq()
+    |> Enum.flat_map(&ancestor_dirs/1)
+    |> Enum.uniq()
+    |> Enum.filter(&File.regular?(Path.join([root, &1, "mix.exs"])))
+    |> MapSet.new()
+  end
+
+  defp nested_project_file?(file, nested) do
     file != "mix.exs" and
-      file |> Path.dirname() |> ancestor_dirs() |> Enum.any?(fn dir ->
-        File.regular?(Path.join([root, dir, "mix.exs"]))
-      end)
+      Enum.any?(ancestor_dirs(Path.dirname(file)), &MapSet.member?(nested, &1))
   end
 
   defp ancestor_dirs("."), do: []

@@ -95,12 +95,14 @@ defmodule Blitz.ResourcesTest do
   end
 
   test "command estimates describe work, and invalid resource keys fail closed" do
+    assert Command.demand!("mix", %{}) == %{cpu: 2, memory_mib: 768, priority: 0}
+    assert Command.demand!("mix", cpu: 0.5).cpu == 0.5
     assert Command.demand!("mix", ["test"], %{}).cpu == 2
     assert Command.demand!("mix", ["format"], %{}).memory_mib == 256
     assert Command.demand!("sh", [], %{}).cpu == 1
 
     assert Command.new(id: "heavy", command: "mix", resources: [cpu: 4, memory_mib: 2048]).resources ==
-             %{cpu: 4, memory_mib: 2048}
+             %{cpu: 4, memory_mib: 2048, priority: 0}
 
     assert_raise ArgumentError, fn ->
       Command.new(id: "bad", command: "mix", resources: [cpu: 0])
@@ -109,6 +111,46 @@ defmodule Blitz.ResourcesTest do
     assert_raise ArgumentError, fn ->
       Command.new(id: "bad", command: "mix", resources: [cpus: 2])
     end
+  end
+
+  test "resolved public resources retain explicit overrides when argv is mapped" do
+    command = Command.new(id: "mapped", command: "mix", args: ["test"])
+    assert command.resources == %{cpu: 2, memory_mib: 768, priority: 0}
+
+    format = Command.new(%{command | args: ["format"]})
+    assert format.resources == %{cpu: 1, memory_mib: 256, priority: 0}
+    assert Command.new(format).resources == format.resources
+
+    # An explicit CPU value equal to the old default is still an override.
+    pinned = Command.new(id: "pinned", command: "mix", args: ["test"], resources: [cpu: 2])
+
+    assert Command.new(%{pinned | args: ["format"]}).resources ==
+             %{cpu: 2, memory_mib: 256, priority: 0}
+
+    mapped = %{
+      command
+      | command: "sh",
+        args: [],
+        resources: Map.put(command.resources, :priority, 7)
+    }
+
+    assert Command.new(mapped).resources == %{cpu: 1, memory_mib: 128, priority: 7}
+  end
+
+  test "initially unavailable optional telemetry permits serial work but required telemetry does not" do
+    mib = 1_048_576
+    assert Resources.combine_headroom(nil, []) == nil
+    assert Resources.combine_headroom(nil, [nil, nil]) == nil
+    assert Resources.combine_headroom(nil, [nil, :unknown]) == :unknown
+    assert Resources.combine_headroom(nil, [100 * mib]) == :unknown
+    assert Resources.combine_headroom(200 * mib, [100 * mib, nil]) == 85
+    assert Resources.combine_headroom(200 * mib, [:unknown]) == :unknown
+
+    budget = %{memory_ceiling: 256, telemetry_required?: false}
+    assert Resources.admission_headroom(budget, 0, 0, false, nil) == :single
+    assert Resources.admission_headroom(budget, 128, 1, false, nil) == 0
+    assert Resources.admission_headroom(budget, 0, 0, true, nil) == 0
+    assert Resources.admission_headroom(budget, 0, 0, false, :unknown) == 0
   end
 
   test "fractional quotas and strict outstanding reservations" do

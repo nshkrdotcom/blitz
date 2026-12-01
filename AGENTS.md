@@ -9,13 +9,19 @@
   evidence are core workspace features. Additional contracts are optional
   extensions. Exact passing evidence is authoritative; revoke before work and
   publish only verified success. Ordinary execution does not use evidence.
-  Bound isolated discovery, classify actual command semantics consistently for
+  Default ordinary planning to literal/filesystem preflight; inspected
+  ordinary preflight is explicit. Unknown discovery never authorizes automatic
+  acquisition. Bound isolated discovery, classify actual command semantics consistently for
   reuse and writer fencing, and never retain observations across admission waits.
   Preserve historical reuse; prune bounded compact history after mutations,
-  not on unchanged warm reads. Retry unexpected writers exclusively before
+  not on unchanged warm reads. Allow unbounded valid-history limits explicitly.
+  Reuse the surviving-pass set only within exclusively owned pruning; disk
+  evidence stays authoritative outside that operation. Retry unexpected writers exclusively before
   launching them, using the existing scheduler.
 - Resource estimates describe demand, not developer machines. Keep CPU/memory
-  sizing in Resources, use explicit options, and do not claim kernel isolation.
+  sizing in Resources, expose resolved command estimates, use explicit options,
+  and do not claim kernel isolation. Preserve useful released public contracts
+  without old-data readers or parallel implementations.
   Preserve deadlines, conditional process supervision, exact argv and output.
   No new mandatory external runtime utilities or third-party runtime deps.
 - No Blitz-specific environment variables or global environment mutations.

@@ -24,14 +24,17 @@ defmodule Blitz.CLI do
     "--base" => {:impact, :base, :string},
     "--head" => {:impact, :head, :string},
     "--retention" => {:impact, :retention, :retention},
-    "--keep-per-task" => {:impact, :keep_per_task, :nonnegative},
-    "--keep-manifests" => {:impact, :keep_manifests, :nonnegative}
+    "--keep-per-task" => {:impact, :keep_per_task, :history},
+    "--keep-manifests" => {:impact, :keep_manifests, :history}
   }
   @impact_booleans %{
     "--dry-run" => {:dry_run, true},
     "--force" => {:force, true},
     "-f" => {:force, true},
-    "--explain" => {:explain, true}
+    "--explain" => {:explain, true},
+    "--no-dry-run" => {:dry_run, false},
+    "--no-force" => {:force, false},
+    "--no-explain" => {:explain, false}
   }
 
   @spec parse([String.t()], :workspace | :impact) ::
@@ -44,8 +47,8 @@ defmodule Blitz.CLI do
     {task, child} =
       case {mode, tokens} do
         {_, [task | rest]} when task != "" ->
-          if String.starts_with?(task, "-") or (mode == :impact and rest != []) do
-            Mix.raise("Expected one configured task; impact child arguments must follow --")
+          if String.starts_with?(task, "-") do
+            Mix.raise("Expected a configured Blitz workspace task name")
           end
 
           {task, rest ++ suffix}
@@ -85,8 +88,8 @@ defmodule Blitz.CLI do
         scan(rest, mode, %{state | runner: Keyword.put(state.runner, key, value)})
 
       definition = impact_boolean(mode, flag) ->
-        boolean!(inline, flag)
-        {key, value} = definition
+        {key, default} = definition
+        value = impact_boolean_value!(inline, flag, default)
         scan(rest, mode, %{state | impact: Keyword.put(state.impact, key, value)})
 
       String.starts_with?(flag, ["--blitz-", "--no-blitz-"]) ->
@@ -127,7 +130,16 @@ defmodule Blitz.CLI do
   defp boolean!(nil, _flag), do: :ok
   defp boolean!(_value, flag), do: Mix.raise("#{flag} does not accept a value")
 
+  defp impact_boolean_value!(nil, _flag, default), do: default
+  defp impact_boolean_value!("true", _flag, true), do: true
+  defp impact_boolean_value!("false", _flag, true), do: false
+
+  defp impact_boolean_value!(_value, flag, _default),
+    do: Mix.raise("Invalid boolean value for #{flag}")
+
   defp value!(_flag, value, :string), do: value
+  defp value!(_flag, "infinity", :history), do: :infinity
+  defp value!(flag, value, :history), do: value!(flag, value, :nonnegative)
   defp value!(_flag, "infinity", :timeout), do: :infinity
   defp value!(flag, value, :timeout), do: value!(flag, value, :positive)
   defp value!(_flag, value, :retention) when value in ["compact", "audit"], do: value

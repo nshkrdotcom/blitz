@@ -13,7 +13,8 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
       mix blitz.test_state.prune --store-dir /tmp/blitz-state --retention audit
 
   Keep 32 recent passing states per project/task and 64 valid manifests by
-  default. Zero discards the corresponding retained index. Audit retention
+  default. Zero discards the corresponding retained index; infinity retains
+  all valid history for that index. Audit retention
   preserves audit streams; compact retention removes them.
   """
 
@@ -27,14 +28,15 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
           store_dir: :string,
           root: :string,
           retention: :string,
-          keep_per_task: :integer,
-          keep_manifests: :integer
+          keep_per_task: :string,
+          keep_manifests: :string
         ]
       )
 
     validate_invalid!(invalid)
     validate_positional!(positional)
 
+    opts = Enum.map(opts, &normalize_limit!/1)
     root = opts[:root] || File.cwd!()
     store = Store.new(root, opts)
     Store.with_lock(store, fn -> Store.prune!(store, opts) end)
@@ -43,6 +45,18 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
   after
     Mix.Task.reenable("blitz.test_state.prune")
   end
+
+  defp normalize_limit!({key, "infinity"}) when key in [:keep_per_task, :keep_manifests],
+    do: {key, :infinity}
+
+  defp normalize_limit!({key, value}) when key in [:keep_per_task, :keep_manifests] do
+    case Integer.parse(value) do
+      {limit, ""} when limit >= 0 -> {key, limit}
+      _ -> Mix.raise("#{key} must be a nonnegative integer or infinity")
+    end
+  end
+
+  defp normalize_limit!(option), do: option
 
   defp validate_invalid!([]), do: :ok
 

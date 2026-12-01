@@ -67,7 +67,7 @@ defmodule Blitz.TestStateTest do
         status: "passed"
       })
 
-      Store.prune!(store, keep_task_state_hashes: [kept_hash])
+      Store.with_lock(store, fn -> Store.prune!(store, keep_task_state_hashes: [kept_hash]) end)
 
       assert Store.covered?(store, kept_hash)
       refute Store.covered?(store, stale_hash)
@@ -94,6 +94,224 @@ defmodule Blitz.TestStateTest do
       assert File.exists?(Path.join([store.root, "commits", "abc123.ndjson"]))
       assert Store.covered?(store, task_state_hash)
     end)
+  end
+
+  @tag :tmp_dir
+  test "pruning retains only surviving valid references and preserves audit history", %{
+    tmp_dir: root
+  } do
+    store = Store.new(root, retention: :audit)
+
+    records = [
+      {:old, ".", "test", "passed", 1},
+      {:middle, ".", "test", "passed", 2},
+      {:newest, ".", "test", "passed", 3},
+      {:other_project, "apps/other", "test", "passed", 1},
+      {:other_task, ".", "compile", "passed", 1},
+      {:filtered, "apps/filtered", "test", "passed", 9},
+      {:failed, ".", "test", "failed", 10},
+      {:malformed, ".", "test", "passed", 11},
+      {:wrong_digest, ".", "test", "passed", 12},
+      {:revoked, ".", "test", "passed", 13}
+    ]
+
+    digests =
+      Map.new(records, fn {name, project, task, status, timestamp} ->
+        digest = Hash.hash("prune state", name)
+
+        Store.append_result!(store, %{
+          task_state_hash: digest,
+          project_path: project,
+          task: task,
+          status: status,
+          repo_commit: "abc123"
+        })
+
+        rewrite_timestamp!(state_record_path(store, digest), timestamp)
+        {name, digest}
+      end)
+
+    digests = Map.put(digests, :missing, Hash.hash("prune state", :missing))
+    File.write!(state_record_path(store, digests.malformed), "not json")
+    wrong = state_record_path(store, digests.wrong_digest)
+
+    File.write!(
+      wrong,
+      JSON.encode!(Map.put(JSON.decode!(File.read!(wrong)), "task_state_hash", digests.newest))
+    )
+
+    Store.revoke!(store, digests.revoked)
+
+    references = [
+      {:shared_a, [:newest, :middle, :other_project], 30},
+      {:shared_b, [:newest, :other_task], 29},
+      {:manifest_limit, [:middle], 1},
+      {:filtered_manifest, [:newest], 40},
+      {:history_removed, [:old], 50},
+      {:filtered_state, [:filtered], 51},
+      {:failed, [:failed], 52},
+      {:malformed, [:malformed], 53},
+      {:wrong_digest, [:wrong_digest], 54},
+      {:revoked, [:revoked], 55},
+      {:missing, [:missing], 56},
+      {:bad_manifest, [:newest], 57}
+    ]
+
+    manifests =
+      Map.new(references, fn {name, states, timestamp} ->
+        digest = Hash.hash("prune manifest", name)
+
+        Store.write_pipeline_manifest!(store, %{
+          pipeline_hash: digest,
+          status: "passed",
+          total_commands: length(states),
+          task_state_hashes: Enum.map(states, &Map.fetch!(digests, &1))
+        })
+
+        rewrite_timestamp!(manifest_record_path(store, digest), timestamp)
+        {name, digest}
+      end)
+
+    File.write!(manifest_record_path(store, manifests.bad_manifest), "{}")
+
+    workspace = Hash.hash("prune workspace", 1)
+
+    entries =
+      Enum.map(records, fn {name, project, task, _, _} ->
+        %{project_path: project, task: task, task_state_hash: Map.fetch!(digests, name)}
+      end)
+
+    entries = entries ++ [%{task_state_hash: digests.missing}, %{task: "invalid"}]
+
+    Store.write_clean_baseline!(store, %{
+      workspace_state_hash: workspace,
+      entries: entries,
+      sentinel: "preserved"
+    })
+
+    audit = File.read!(Path.join(store.root, "results.ndjson"))
+    commit_audit = File.read!(Path.join(store.root, "commits/abc123.ndjson"))
+
+    Store.with_lock(store, fn ->
+      Store.prune!(store,
+        keep_per_task: 2,
+        keep_manifests: 2,
+        keep_task_state_hashes: Map.values(Map.delete(digests, :filtered)),
+        keep_pipeline_hashes: Map.values(Map.delete(manifests, :filtered_manifest))
+      )
+    end)
+
+    retained = Enum.map([:middle, :newest, :other_project, :other_task], &Map.fetch!(digests, &1))
+
+    assert Enum.sort(Enum.filter(Map.values(digests), &Store.covered?(store, &1))) ==
+             Enum.sort(retained)
+
+    assert Enum.sort(Path.wildcard(Path.join(store.root, "states/*.json"))) ==
+             Enum.sort(Enum.map(retained, &state_record_path(store, &1)))
+
+    assert Enum.sort(Path.wildcard(Path.join(store.root, "manifests/*.json"))) ==
+             Enum.sort(
+               Enum.map(
+                 [manifests.shared_a, manifests.shared_b],
+                 &manifest_record_path(store, &1)
+               )
+             )
+
+    assert {:ok, _} = Store.pipeline_manifest(store, manifests.shared_a)
+    assert {:ok, _} = Store.pipeline_manifest(store, manifests.shared_b)
+    assert {:ok, entries} = Store.latest_clean_baseline(store, workspace)
+    assert Enum.sort(Enum.map(entries, & &1["task_state_hash"])) == Enum.sort(retained)
+
+    assert JSON.decode!(File.read!(Path.join(store.root, "baseline.json")))["sentinel"] ==
+             "preserved"
+
+    Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: 0, keep_manifests: 0) end)
+    assert Path.wildcard(Path.join(store.root, "states/*.json")) == []
+    assert Path.wildcard(Path.join(store.root, "manifests/*.json")) == []
+    assert :error = Store.latest_clean_baseline(store, workspace)
+    refute File.exists?(Path.join(store.root, "baseline.json"))
+    assert File.read!(Path.join(store.root, "results.ndjson")) == audit
+    assert File.read!(Path.join(store.root, "commits/abc123.ndjson")) == commit_audit
+  end
+
+  @tag :tmp_dir
+  test "unlimited retention and deterministic ties preserve independent histories", %{
+    tmp_dir: root
+  } do
+    store = Store.new(root, keep_per_task: :infinity, keep_manifests: :infinity)
+
+    groups =
+      for {project, task} <- [{".", "test"}, {".", "compile"}, {"other", "test"}] do
+        hashes =
+          for n <- 1..34 do
+            digest = Hash.hash("unlimited state", {project, task, n})
+
+            Store.append_result!(store, %{
+              task_state_hash: digest,
+              project_path: project,
+              task: task,
+              status: "passed"
+            })
+
+            rewrite_timestamp!(state_record_path(store, digest), 1)
+            digest
+          end
+
+        hashes
+      end
+
+    for n <- 1..65 do
+      digest = Hash.hash("unlimited manifest", n)
+
+      Store.write_pipeline_manifest!(store, %{
+        pipeline_hash: digest,
+        status: "passed",
+        total_commands: 1,
+        task_state_hashes: [Enum.max(hd(groups))]
+      })
+
+      rewrite_timestamp!(manifest_record_path(store, digest), 1)
+    end
+
+    Store.with_lock(store, fn -> Store.prune!(store) end)
+    assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 102
+    assert length(Path.wildcard(Path.join(store.root, "manifests/*.json"))) == 65
+
+    Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: 1, keep_manifests: 1) end)
+    kept = Enum.map(groups, &Enum.max/1)
+
+    assert Enum.sort(Path.wildcard(Path.join(store.root, "states/*.json"))) ==
+             Enum.sort(Enum.map(kept, &state_record_path(store, &1)))
+
+    manifest = Enum.max(for n <- 1..65, do: Hash.hash("unlimited manifest", n))
+
+    assert Path.wildcard(Path.join(store.root, "manifests/*.json")) == [
+             manifest_record_path(store, manifest)
+           ]
+  end
+
+  @tag :tmp_dir
+  test "pruning does not continue with an assumed retention set after deletion failure", %{
+    tmp_dir: root
+  } do
+    store = Store.new(root)
+    digest = Hash.hash("invalid state directory", 1)
+    Store.ensure_store!(store)
+    # File.rm cannot remove this directory as if it were a passing record.
+    File.mkdir!(state_record_path(store, digest))
+    manifest = Hash.hash("invalid manifest reference", 1)
+
+    Store.write_pipeline_manifest!(store, %{
+      pipeline_hash: manifest,
+      status: "passed",
+      total_commands: 1,
+      task_state_hashes: [digest]
+    })
+
+    before = File.read!(manifest_record_path(store, manifest))
+    assert_raise File.Error, fn -> Store.with_lock(store, fn -> Store.prune!(store) end) end
+    assert File.read!(manifest_record_path(store, manifest)) == before
+    refute File.exists?(Path.join(store.root, "lock"))
   end
 
   test "store defaults ignore process env and use explicit options" do
@@ -871,7 +1089,7 @@ defmodule Blitz.TestStateTest do
       File.mkdir_p!(Path.join([store.root, "output"]))
       File.write!(Path.join(store.root, "results.ndjson"), "stale\n")
 
-      Store.prune!(store)
+      Store.with_lock(store, fn -> Store.prune!(store) end)
 
       assert File.exists?(Path.join([store.root, "baseline.json"]))
       refute File.exists?(Path.join(store.root, "results.ndjson"))
@@ -916,6 +1134,16 @@ defmodule Blitz.TestStateTest do
       task: Atom.to_string(task),
       status: "passed"
     }
+  end
+
+  defp state_record_path(store, digest), do: Path.join([store.root, "states", digest <> ".json"])
+
+  defp manifest_record_path(store, digest),
+    do: Path.join([store.root, "manifests", digest <> ".json"])
+
+  defp rewrite_timestamp!(path, timestamp) do
+    record = path |> File.read!() |> JSON.decode!() |> Map.put("recorded_at_us", timestamp)
+    File.write!(path, JSON.encode!(record))
   end
 
   defp workspace_config(root) do

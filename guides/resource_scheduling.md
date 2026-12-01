@@ -20,9 +20,11 @@ ancestors cannot be inferred. On Linux, available memory is based on
 usage (deducting reclaimable `inactive_file` / `total_inactive_file` when
 reported in `memory.stat`). On macOS, free, inactive and speculative pages from
 `vm_stat` provide an estimate. Blitz reserves 15% of detected memory headroom
-for non-job activity. A supplied memory ceiling can lower that budget; if
-detection is unavailable, an explicit ceiling is a caller-provided estimate,
-otherwise admission is serial.
+for non-job activity. A supplied memory ceiling can lower that budget. If
+optional telemetry is initially unavailable and there is no unreadable finite
+constraint, an explicit ceiling is a caller-provided estimate; otherwise
+admission is serial. A visible unlimited controller is not itself a memory
+limit. Unreadable required telemetry blocks admission.
 
 The default per-command estimates are:
 
@@ -37,6 +39,11 @@ The default per-command estimates are:
 
 These are workload defaults, not measured RSS or host-specific counts. Set
 `resources: [cpu: n, memory_mib: m, priority: p]` for known heavier tasks.
+`Command.resources` exposes the resolved map. `Command.demand!/2` resolves
+executable defaults; the three-argument form also uses argv. Command mappers
+recalculate inferred defaults while preserving explicit overrides. To pin a
+value equal to an inferred estimate when changing argv, construct the mapped
+command with that explicit resource override.
 A CPU request larger than the machine is clamped to available CPU capacity so
 single heavy commands still run on small hosts. Reservations are returned on
 completion. Memory admission checks both remaining estimated reservations and

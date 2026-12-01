@@ -12,7 +12,7 @@ defmodule Blitz.CLITest do
     assert runner[:budget] == [cpu: 1.5]
   end
 
-  test "impact requires child args after the separator" do
+  test "impact accepts released positional arguments and separates child flags" do
     assert {"test", ["--seed", "0"], impact, runner} =
              CLI.parse(
                ["test", "--force", "--blitz-memory-wait-timeout", "500", "--", "--seed", "0"],
@@ -22,6 +22,17 @@ defmodule Blitz.CLITest do
     assert impact[:force]
     assert runner[:memory_wait_timeout] == 500
     assert_raise Mix.Error, fn -> CLI.parse(["test", "--seed", "0"], :impact) end
+
+    assert {"test", ["test/demo_test.exs", "--seed", "0"], options, []} =
+             CLI.parse(["test", "test/demo_test.exs", "--no-force", "--", "--seed", "0"], :impact)
+
+    assert options[:force] == false
+
+    assert {"test", [], options, []} =
+             CLI.parse(["test", "--dry-run=false", "--no-explain"], :impact)
+
+    assert options[:dry_run] == false
+    assert options[:explain] == false
   end
 
   test "execution and admission deadlines remain separate options" do
@@ -62,6 +73,15 @@ defmodule Blitz.CLITest do
 
     assert impact[:keep_per_task] == 2
     assert impact[:keep_manifests] == 0
+
+    assert {"test", [], unlimited, []} =
+             CLI.parse(
+               ["test", "--keep-per-task=infinity", "--keep-manifests", "infinity"],
+               :impact
+             )
+
+    assert unlimited[:keep_per_task] == :infinity
+    assert unlimited[:keep_manifests] == :infinity
     assert_raise Mix.Error, fn -> CLI.parse(["test", "--keep-per-task=-1"], :impact) end
   end
 

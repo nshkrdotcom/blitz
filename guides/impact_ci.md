@@ -19,8 +19,10 @@ input profiles. It does not require a second dependency graph. Literal Mix
 project definitions, including supported data-only helpers and attributes,
 are read without evaluating them. Dynamic configuration is inspected in a
 fresh Elixir process with the command's effective environment and task
-arguments. Ordinary workspace runs may inspect dynamic configuration for
-automatic dependency acquisition, but never use Impact evidence. Initial
+arguments. Ordinary workspace planning uses literal configuration and
+filesystem checks by default, and never uses Impact evidence. Set
+`preflight?: :inspect` on a task to request isolated dynamic ordinary
+preflight. Initial
 planning shares one monotonic discovery budget across selected projects and
 tasks, including dry-run or clean-manifest verification. Each readiness
 observation has its own budget across the dependency closure. Each budget
@@ -31,11 +33,18 @@ its child-local watchdog halts normal BEAM code; this is not containment of
 arbitrary native code or detached children. The inspection budget is not an
 end-to-end pipeline or filesystem-I/O deadline. Dynamic acquisition uses
 the actual lockfile, dependency directory, active declarations and path closure.
-Unknown discovery schedules acquisition when preflight is enabled; an
-unconfigured acquisition task defaults to `mix deps.get`. The target
-command's explicit environment takes precedence over acquisition defaults.
-Preflight is planned before execution; an existing planned acquisition is
-rechecked at readiness. If a previous task introduces wholly new dependencies,
+Only confirmed missing materialization schedules automatic acquisition.
+Unknown discovery prevents evidence reuse but does not itself schedule
+`deps.get`. Ordinary planning retains the fixed-path lockfile/bootstrap
+heuristic without evaluating dynamic dependency helpers. Nonconventional
+ordinary configuration may need inspected preflight or an explicit acquisition
+task. An unconfigured acquisition task defaults to `mix deps.get`. Preflight
+checks use the mapped target's cwd and effective environment; its explicit
+environment takes precedence over acquisition defaults before the acquisition
+command itself is mapped. Preflight is planned before execution; an existing
+planned acquisition is rechecked at readiness. Unknown state omits automatic acquisition even in a
+forced run. Known materialized state skips acquisition unless explicitly
+forced. Explicitly configured acquisition tasks can still run or be forced. If a previous task introduces wholly new dependencies,
 plan acquisition explicitly in that pipeline.
 
 ## Decisions and pipelines
@@ -87,8 +96,11 @@ exact state, clean baseline, changed-file impact, missing coverage, missing
 inputs/outputs, preflight, forced work, or unverifiable semantics. Dry-runs
 explain observations without executing configured tasks or writing evidence;
 dynamic configuration inspection may still evaluate trusted project code in
-its isolated child. Summaries retain selected/skipped/total counts and executed
-results. `only_projects` and `command_mapper` remain available in API options.
+its isolated child. Summaries retain selected/skipped/total counts and
+`executed_results` contains persisted result records, including task-state
+identity, status, result ID and execution metadata. The compact on-disk index
+may keep only the fields needed for evidence. `only_projects` and
+`command_mapper` remain available in API options.
 
 ## Input profiles
 

@@ -41,14 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when those tools are absent. No third-party runtime dependency is introduced.
 - Discover conventional literal Mix dependencies without evaluating project code
   in the coordinator, including data-only helpers and common literal attributes.
-  Evaluate dynamic configuration in a fresh child when acquisition or evidence
-  needs it. Share one initial discovery deadline across selected projects and
-  tasks; separately bound readiness observations, output and response size.
-  Use actual active declarations, lockfile and dependency paths for conditional
-  acquisition, including transitive path inputs and locked packages. Unknown
-  discovery cannot authorize reuse or prove materialization complete.
+  Default ordinary planning to literal and filesystem preflight, including the
+  fixed-path bootstrap case. Evaluate dynamic configuration in a fresh child
+  for Impact or explicitly inspected ordinary preflight. Share one initial
+  discovery deadline across selected projects and tasks; separately bound
+  readiness observations, output and response size. Use active declarations,
+  actual dependency paths and transitive requirements when known. Unknown
+  discovery neither authorizes acquisition nor establishes passing evidence.
+  Recheck planned acquisition at readiness; use mapped target context.
 - Read project source bytes once per observation and share content digests
-  across task profiles. Use deterministic term hashing and OTP crypto.
+  across task profiles. Deduplicate package-closure traversal within each
+  observation and nested-project boundary checks within each file scan.
+  Use deterministic term hashing and OTP crypto.
 - Revoke exact passing evidence before execution and publish only after a
   successful command with stable, known inputs and present prerequisites and
   outputs. A baseline or manifest is a hint, not an independent skip authority.
@@ -62,9 +66,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digest records, optional audit streams and automatic post-write pruning. Keep
   configurable recent passing states per project/task and valid manifests;
   retain explicit pruning without scanning unchanged warm reads by default.
-  Remove invalid references without resurrecting revoked evidence. Support
+  Keep an explicit unlimited-history option. Validate retained manifests and
+  baseline entries against the surviving pass set during pruning, without
+  reopening pass records for each reference. Remove invalid references without
+  resurrecting revoked evidence. Support
   workspace-wide and per-task inherited-environment exclusion scopes. **Breaking:**
   the fresh store at `.blitz/state` does not read or migrate older evidence.
+
+- Preserve executable-only `Command.demand!/2`, resolved command resource
+  estimates, persisted Impact result records and positional child arguments.
+  Reprofile inferred demand after mapping; retain explicit overrides. Restore
+  serial admission when initial optional memory telemetry is unavailable,
+  without bypassing unreadable finite limits or lost required telemetry.
+- Validate benchmark fixture options, reject nonempty options in default
+  workspace mode and align explicit planning's execution fail-fast default.
+  Document planning differences instead of silently dropping options.
 
 ### Removed
 

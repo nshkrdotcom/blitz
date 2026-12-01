@@ -71,7 +71,11 @@ defmodule Blitz.MixWorkspace do
     environment(workspace, project_path, task, task!(workspace, task))
   end
 
-  @doc "Build stages for one workspace task and any missing dependency preflight."
+  @doc """
+  Build stages for a workspace task and confirmed missing dependency preflight.
+  Default planning reads literal configuration and filesystem state; tasks with
+  `preflight?: :inspect` explicitly enable bounded isolated dynamic discovery.
+  """
   @spec plan(workspace_config(), task_name(), [String.t()]) :: [stage()]
   def plan(config, task, args \\ []) do
     workspace = load!(config)
@@ -79,12 +83,31 @@ defmodule Blitz.MixWorkspace do
   end
 
   @doc false
-  def plan_until(workspace, task, args, deadline, projects, runner \\ []) do
+  def plan_until(workspace, task, args, deadline, projects, opts \\ []) do
     task_config = task!(workspace, task)
-    commands = Enum.map(projects, &build_command(workspace, &1, task, task_config, args))
+
+    commands =
+      Enum.map(projects, fn project ->
+        workspace
+        |> build_command(project, task, task_config, args)
+        |> map_command(opts[:command_mapper])
+      end)
 
     preflight =
-      if task_config.preflight?, do: preflight(workspace, commands, deadline, runner), else: []
+      if task_config.preflight? do
+        inspect? = opts[:inspect?] == true or task_config.preflight? == :inspect
+
+        preflight(
+          workspace,
+          commands,
+          deadline,
+          opts[:runner] || [],
+          inspect?,
+          opts[:command_mapper]
+        )
+      else
+        []
+      end
 
     [%{task: :deps_get, commands: preflight}, %{task: task, commands: commands}]
     |> Enum.reject(&(&1.commands == []))
@@ -99,7 +122,7 @@ defmodule Blitz.MixWorkspace do
     deadline = DependencyState.deadline(Keyword.get(opts, :timeout, :infinity))
 
     workspace
-    |> plan_until(task, args, deadline, paths(workspace), opts)
+    |> plan_until(task, args, deadline, paths(workspace), runner: opts)
     |> Blitz.run!(Keyword.put_new(opts, :fail_fast?, true))
 
     :ok
@@ -214,7 +237,7 @@ defmodule Blitz.MixWorkspace do
       color: boolean!(config, :color, false),
       env: Map.get(config, :env),
       mix_env: if(mix_env in [nil, :inherit], do: :inherit, else: to_string(mix_env)),
-      preflight?: boolean!(config, :preflight?, name != :deps_get),
+      preflight?: preflight_mode!(Map.get(config, :preflight?, name != :deps_get)),
       resources: resources,
       requires: path_list!(Map.get(config, :requires, [])),
       inputs: path_list!(Map.get(config, :inputs, [])),
@@ -294,9 +317,23 @@ defmodule Blitz.MixWorkspace do
         {to_string(key), if(is_nil(value), do: nil, else: to_string(value))}
       end)
 
-  defp preflight(workspace, commands, deadline, runner) do
+  defp preflight_mode!(mode) when mode in [true, false, :inspect], do: mode
+  defp preflight_mode!(_), do: Mix.raise("preflight? must be boolean or :inspect")
+
+  defp map_command(command, nil), do: command
+
+  defp map_command(command, mapper) when is_function(mapper, 1) do
+    mapped = Command.new(mapper.(command))
+
+    if mapped.id != command.id,
+      do: raise(ArgumentError, "command_mapper must preserve project ids")
+
+    mapped
+  end
+
+  defp preflight(workspace, commands, deadline, runner, inspect?, mapper) do
     commands
-    |> Enum.filter(&needs_acquisition?(&1, deadline, runner))
+    |> Enum.filter(&(acquisition_status(&1, deadline, runner, inspect?) == :needed))
     |> Enum.map(fn target ->
       acquire =
         build_command(workspace, target.id, :deps_get, task_config(workspace, :deps_get), [])
@@ -304,15 +341,17 @@ defmodule Blitz.MixWorkspace do
       # Dynamic dependency configuration may read any explicit target override,
       # not just MIX_ENV. Keep acquisition-only keys, with target values winning.
       env = Map.merge(Map.new(acquire.env), Map.new(target.env))
-      %{acquire | env: Command.normalize_env(env)}
+
+      %{acquire | cd: target.cd, env: Command.normalize_env(env)}
+      |> map_command(mapper)
     end)
   end
 
   @doc false
-  def needs_acquisition?(command, deadline, runner) do
+  def acquisition_status(command, deadline, runner, inspect?) do
     options = Map.new(runner) |> Map.put_new(:emit_output?, true)
     actual = %{command | env: ProcessExecution.child_env(command, options)}
-    DependencyState.needs_acquisition?(actual, deadline)
+    DependencyState.acquisition_status(actual, deadline, inspect?)
   end
 
   defp build_command(workspace, project, task, config, args) do

@@ -32,38 +32,67 @@ defmodule Blitz.MixWorkspace.DependencyState do
     _ -> :unknown
   end
 
-  # Inspect actual configuration when literal discovery cannot establish it.
-  # A caller can share a deadline across an entire planning pass. Unknown
-  # configuration never proves that dependency acquisition is unnecessary.
-  def needs_acquisition?(%Command{} = command, deadline \\ deadline(:infinity)) do
+  # Unknown is neither proof of completeness nor permission to mutate.
+  # Ordinary planning only reads literal configuration and filesystem state.
+  # Impact (and explicitly requested inspected preflight) may evaluate Mix
+  # configuration under the existing shared discovery deadline.
+  def acquisition_status(%Command{} = command, deadline, inspect?) do
     root = command.cd || File.cwd!()
 
-    with {:ok, config} <- configuration(root, command, deadline),
-         {:ok, lock} <- read_lock(config.lockfile),
-         {:ok, names, _visited} <-
-           requirements(
-             config.deps,
-             command,
-             deadline,
-             MapSet.new([
-               {Blitz.MixWorkspace.canonical_path(root), effective(command, "MIX_ENV") || "dev"}
-             ]),
-             []
-           ) do
-      required = required_packages(names, lock)
+    case configuration(root, command, deadline, inspect?) do
+      {:ok, config} ->
+        with {:ok, lock} <- read_lock(config.lockfile) do
+          if File.regular?(config.lockfile) and not File.dir?(config.deps_path) do
+            :needed
+          else
+            key =
+              {Blitz.MixWorkspace.canonical_path(root), effective(command, "MIX_ENV") || "dev"}
 
-      (File.exists?(config.lockfile) and not File.dir?(config.deps_path)) or
-        Enum.any?(required, fn name ->
-          not Map.has_key?(lock, name) or not File.dir?(Path.join(config.deps_path, name))
-        end)
-    else
-      _ -> true
+            case requirements(config.deps, command, deadline, inspect?, MapSet.new([key]), []) do
+              {:ok, names, _visited} ->
+                missing? =
+                  Enum.any?(required_packages(names, lock), fn name ->
+                    not Map.has_key?(lock, name) or
+                      not File.dir?(Path.join(config.deps_path, name))
+                  end)
+
+                if missing?, do: :needed, else: :ready
+
+              :unknown ->
+                :unknown
+            end
+          end
+        end
+
+      :unknown when not inspect? ->
+        # Preserve the released missing-directory bootstrap heuristic only
+        # when the project exposes fixed paths and an actual readable lock.
+        # Do not infer active package declarations from the entire lock.
+        missing_directory(root, command)
+
+      :unknown ->
+        :unknown
     end
   rescue
-    _ -> true
+    _ -> :unknown
   end
 
-  defp requirements(deps, command, deadline, visited, names) do
+  defp missing_directory(root, command) do
+    with {:ok, fields, _forms} <- fixed_project(root),
+         lockfile when is_binary(lockfile) <- Keyword.get(fields, :lockfile, "mix.lock"),
+         deps when is_binary(deps) <-
+           effective(command, "MIX_DEPS_PATH") || Keyword.get(fields, :deps_path, "deps"),
+         path = Path.expand(lockfile, root),
+         true <- File.regular?(path),
+         {:ok, _} <- read_lock(path),
+         false <- File.dir?(Path.expand(deps, root)) do
+      :needed
+    else
+      _ -> :unknown
+    end
+  end
+
+  defp requirements(deps, command, deadline, inspect?, visited, names) do
     Enum.reduce_while(deps, {:ok, names, visited}, fn dep, {:ok, names, seen} ->
       if is_nil(dep.path) do
         {:cont, {:ok, [dep.app | names], seen}}
@@ -80,9 +109,16 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
           child = %{command | env: env, cd: dep.path}
 
-          with {:ok, config} <- configuration(dep.path, child, deadline),
+          with {:ok, config} <- configuration(dep.path, child, deadline, inspect?),
                {:ok, children, seen} <-
-                 requirements(config.deps, child, deadline, MapSet.put(seen, key), names) do
+                 requirements(
+                   config.deps,
+                   child,
+                   deadline,
+                   inspect?,
+                   MapSet.put(seen, key),
+                   names
+                 ) do
             {:cont, {:ok, children, seen}}
           else
             _ -> {:halt, :unknown}
@@ -117,10 +153,13 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end
   end
 
-  defp configuration(root, command, deadline) do
+  defp configuration(root, command, deadline, inspect? \\ true) do
     case literal_configuration(root, command) do
       {:ok, config} ->
         {:ok, config}
+
+      :unknown when not inspect? ->
+        :unknown
 
       :unknown ->
         remaining = deadline - System.monotonic_time(:millisecond)
@@ -138,6 +177,19 @@ defmodule Blitz.MixWorkspace.DependencyState do
   # Computed project/alias lists or other top-level executable forms remain
   # unknown and receive a stage fence.
   defp declared_aliases(root) do
+    with {:ok, fields, forms} <- fixed_project(root),
+         {:ok, aliases} <- fixed_aliases(Keyword.get(fields, :aliases, []), forms),
+         true <- Keyword.keyword?(aliases),
+         true <- Keyword.keys(aliases) == Enum.uniq(Keyword.keys(aliases)) do
+      Enum.map(Keyword.keys(aliases), &to_string/1)
+    else
+      _ -> :unknown
+    end
+  rescue
+    _ -> :unknown
+  end
+
+  defp fixed_project(root) do
     with {:ok, source} <- File.read(Path.join(root, "mix.exs")),
          {:ok,
           {:defmodule, _, [{:__aliases__, _, name}, [do: {:__block__, _, [use_mix | forms]}]]}}
@@ -148,11 +200,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
          true <- Enum.all?(forms, &declaration_form?/1),
          {:ok, fields} <- fixed_definition(forms, :project, [:def]),
          true <- Keyword.keyword?(fields),
-         true <- Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)),
-         {:ok, aliases} <- fixed_aliases(Keyword.get(fields, :aliases, []), forms),
-         true <- Keyword.keyword?(aliases),
-         true <- Keyword.keys(aliases) == Enum.uniq(Keyword.keys(aliases)) do
-      Enum.map(Keyword.keys(aliases), &to_string/1)
+         true <- Keyword.keys(fields) == Enum.uniq(Keyword.keys(fields)) do
+      {:ok, fields, forms}
     else
       _ -> :unknown
     end

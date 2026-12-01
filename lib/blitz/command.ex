@@ -10,6 +10,7 @@ defmodule Blitz.Command do
     cd: nil,
     env: [],
     resources: %{},
+    inferred_resources: %{},
     requires: []
   ]
 
@@ -22,6 +23,7 @@ defmodule Blitz.Command do
           env: [{String.t(), String.t() | nil}],
           output_path: String.t() | nil,
           resources: map(),
+          inferred_resources: map(),
           requires: [String.t()]
         }
 
@@ -31,8 +33,9 @@ defmodule Blitz.Command do
   def new(attributes), do: normalize!(struct!(__MODULE__, Map.new(attributes)))
 
   @doc "Resolve advisory resource estimates, independently of host size."
+  @spec demand!(String.t(), keyword() | map()) :: demand()
   @spec demand!(String.t(), [String.t()], keyword() | map()) :: demand()
-  def demand!(executable, args, resources) do
+  def demand!(executable, args \\ [], resources) do
     {cpu, memory} = profile(Path.basename(executable), args)
     defaults = %{cpu: cpu, memory_mib: memory, priority: 0}
     resources = Map.new(resources)
@@ -77,10 +80,16 @@ defmodule Blitz.Command do
     if executable == "" or id == "", do: raise(ArgumentError, "empty command or id")
     args = Enum.map(command.args, &to_string/1)
 
-    # Keep only explicit overrides in the public command. The runner resolves
-    # estimates once per item, after any caller mapping of executable/argv.
-    resources = Map.new(command.resources)
-    _ = demand!(executable, args, resources)
+    # Expose resolved estimates as before. Track only inferred defaults so
+    # re-normalization after a command mapper can profile new argv without
+    # dropping explicit overrides, including overrides equal to a default.
+    overrides =
+      Map.new(command.resources)
+      |> Map.reject(fn {key, value} ->
+        Map.fetch(command.inferred_resources, key) == {:ok, value}
+      end)
+
+    resources = demand!(executable, args, overrides)
 
     %{
       command
@@ -91,6 +100,7 @@ defmodule Blitz.Command do
         output_path: optional_string(command.output_path),
         env: normalize_env(command.env),
         resources: resources,
+        inferred_resources: Map.drop(resources, Map.keys(overrides)),
         requires: Enum.map(command.requires, &to_string/1)
     }
   end

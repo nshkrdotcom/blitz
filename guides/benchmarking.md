@@ -21,7 +21,10 @@ Use paired alternating order, multiple independent repetitions, wall time,
 process CPU time and separately sampled process-tree memory. Preserve individual
 measurements, commands, proof and host conditions. Compare against the released
 implementation, not only the immediately previous development revision. See
-`bench/README.md` for a neutral external measurement harness. Run correctness
+`bench/README.md` for a neutral external measurement harness. Default workspace
+fixtures reject explicit runner options; explicit planning applies options to
+execution, not `plan/3`, and defaults to fail-fast. Record which mode is used.
+Run correctness
 qualification first; no performance claim is established by static source review.
 In Impact comparisons include a real dynamic Mix workspace as well as literal
 project definitions. For one unchanged, evidence-enabled command, expect one
@@ -30,8 +33,12 @@ admitted dirty execution, and a fresh pre-execution observation if admission
 was delayed. A rejected clean manifest may add an earlier partial verification.
 Count actual discovery launches and materialization reads on shared dependency
 graphs, and check the shared initial planning budget with multiple dynamic
-projects. Measure automatic pruning in dirty/mutating runs and verify it is
-not added to ordinary exact warm reads. Include mixed reader/writer stages
+projects. Verify default ordinary planning never launches dynamic inspectors;
+measure explicitly inspected preflight separately. Measure automatic pruning
+in dirty/mutating runs and verify it is not added to ordinary exact warm reads.
+For an owned store with many shared references, count state-file reads during
+pruning separately from manifest and baseline reads; the state scan should not
+scale with the number of those references. Include mixed reader/writer stages
 and exclusive retries in correctness checks. Compare identical workload
 semantics when exercising the optional
 inherited-environment scope. Keep memory admission conservative when telemetry

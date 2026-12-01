@@ -16,8 +16,18 @@ defmodule Blitz.ImpactSafetyTest do
     workspace = workspace(root)
     opts = options("true")
 
-    assert %{selected: 1, skipped: 0} = Impact.run!(workspace, :compile, [], opts)
-    assert %{selected: 0, skipped: 1} = Impact.run!(workspace, :compile, [], opts)
+    assert %{selected: 1, skipped: 0, executed_results: [record]} =
+             Impact.run!(workspace, :compile, [], opts)
+
+    assert record.project_path == "."
+    assert record.task == "compile"
+    assert record.status == "passed"
+    assert is_binary(record.result_id)
+    assert is_binary(record.task_state_hash)
+
+    assert %{selected: 0, skipped: 1, executed_results: []} =
+             Impact.run!(workspace, :compile, [], opts)
+
     File.write!(source, original <> "\n# changed\n")
     assert %{selected: 1, skipped: 0} = Impact.run!(workspace, :compile, [], opts)
     File.write!(source, original)
@@ -98,6 +108,30 @@ defmodule Blitz.ImpactSafetyTest do
   end
 
   @tag :tmp_dir
+  test "shared package requirements across path dependencies are resolved against the root lock",
+       %{tmp_dir: root} do
+    project!(root, "demo", ~s([{:left, path: "apps/left"}, {:right, path: "apps/right"}]))
+
+    for name <- ["left", "right"] do
+      project!(Path.join(root, "apps/#{name}"), name, ~s([{:shared, "~> 1.0"}]))
+    end
+
+    File.write!(
+      Path.join(root, "mix.lock"),
+      ~S|%{shared: {:hex, :shared, "1.0.0", "a", [], [], "hexpm", "b"}}|
+    )
+
+    config = without_preflight(workspace(root))
+    assert [%{decisions: [missing]}] = Impact.plan(config, :compile, [], runner: @runner).stages
+    refute missing.materialized?
+    File.mkdir_p!(Path.join(root, "deps/shared"))
+    assert [%{decisions: [ready]}] = Impact.plan(config, :compile, [], runner: @runner).stages
+    assert ready.materialized?
+    assert Map.has_key?(ready.graph, "apps/left")
+    assert Map.has_key?(ready.graph, "apps/right")
+  end
+
+  @tag :tmp_dir
   test "ordinary preflight detects a missing transitive locked dependency", %{tmp_dir: root} do
     project!(root, "demo", ~s([{:direct, "~> 1.0"}]))
 
@@ -147,11 +181,14 @@ defmodule Blitz.ImpactSafetyTest do
     tmp_dir: root
   } do
     project!(root, "demo")
+    marker = Path.join(root, ".blitz/inspected")
+    File.mkdir_p!(Path.dirname(marker))
 
     File.write!(Path.join(root, "mix.exs"), """
     defmodule Demo.MixProject do
       use Mix.Project
       def project do
+        File.touch!(#{inspect(marker)})
         [app: :demo, version: "0.1.0", deps_path: System.fetch_env!("FIXTURE_DEPS_PATH"),
          lockfile: "custom.lock", deps: deps()]
       end
@@ -181,13 +218,26 @@ defmodule Blitz.ImpactSafetyTest do
       ]
     ]
 
-    assert [%{task: :deps_get, commands: [acquire]}, %{task: :test}] =
-             MixWorkspace.plan(config, :test)
+    assert [%{task: :test}] = MixWorkspace.plan(config, :test)
+    refute File.exists?(marker)
 
+    inspected =
+      Keyword.update!(config, :tasks, fn tasks ->
+        Keyword.update!(tasks, :test, &Keyword.put(&1, :preflight?, :inspect))
+      end)
+
+    assert [%{task: :deps_get, commands: [acquire]}, %{task: :test}] =
+             MixWorkspace.plan(inspected, :test)
+
+    assert File.exists?(marker)
     assert Map.new(acquire.env)["FIXTURE_DEPS_PATH"] == "vendor"
     assert Map.new(acquire.env)["MIX_ENV"] == "test"
+
+    assert [%{task: :deps_get}, %{task: :test}] =
+             Impact.plan(config, :test, [], runner: @runner).stages
+
     File.mkdir_p!(Path.join(root, "vendor/child"))
-    assert [%{task: :test}] = MixWorkspace.plan(config, :test)
+    assert [%{task: :test}] = MixWorkspace.plan(inspected, :test)
   end
 
   @tag :tmp_dir
@@ -216,19 +266,141 @@ defmodule Blitz.ImpactSafetyTest do
 
     deadline = DependencyState.deadline(5_000)
 
-    assert [%{task: :deps_get, commands: acquisitions}, %{task: :compile}] =
+    assert [%{task: :compile, commands: commands}] =
              MixWorkspace.plan_until(
                config,
                :compile,
                [],
                deadline,
-               MixWorkspace.project_paths(config)
-             )
+               MixWorkspace.project_paths(config), inspect?: true)
 
-    assert Enum.map(acquisitions, & &1.id) == ["first", "second", "third"]
+    assert Enum.map(commands, & &1.id) == ["first", "second", "third"]
     assert File.exists?(Path.join(root, "first/inspected"))
     refute File.exists?(Path.join(root, "second/inspected"))
     refute File.exists?(Path.join(root, "third/inspected"))
+  end
+
+  @tag :tmp_dir
+  test "ordinary planning keeps fixed-path bootstrap without evaluating dynamic dependency helpers",
+       %{tmp_dir: root} do
+    project!(root, "demo")
+    marker = Path.join(root, "inspected")
+
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Demo.MixProject do
+      use Mix.Project
+      def project do
+        [app: :demo, version: "0.1.0", deps: deps()]
+      end
+      defp deps do
+        File.touch!(#{inspect(marker)})
+        []
+      end
+    end
+    """)
+
+    File.write!(Path.join(root, "mix.lock"), "%{}")
+    assert [%{task: :deps_get}, %{task: :compile}] = MixWorkspace.plan(workspace(root), :compile)
+    refute File.exists?(marker)
+    File.mkdir_p!(Path.join(root, "deps"))
+    assert [%{task: :compile}] = MixWorkspace.plan(workspace(root), :compile)
+    refute File.exists?(marker)
+  end
+
+  @tag :tmp_dir
+  test "failed or expired inspection never authorizes automatic acquisition or passing evidence",
+       %{tmp_dir: root} do
+    project!(root, "demo")
+    File.write!(Path.join(root, "mix.exs"), "raise \"cannot discover\"\n", [:append])
+    config = workspace(root)
+    [%{commands: [command]}] = MixWorkspace.plan(config, :compile)
+    expired = System.monotonic_time(:millisecond) - 1
+    assert :unknown = DependencyState.acquisition_status(command, expired, true)
+
+    assert :unknown =
+             DependencyState.acquisition_status(
+               command,
+               DependencyState.deadline(:infinity),
+               true
+             )
+
+    assert [%{task: :compile, decisions: [decision]}] =
+             Impact.plan(config, :compile, [], runner: @runner).stages
+
+    assert decision.decision == :run
+    refute decision.known?
+    refute decision.covered?
+  end
+
+  @tag :tmp_dir
+  test "planned acquisition is omitted if preceding work makes discovery unknown", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo", ~s([{:missing, "~> 1.0"}]))
+    File.mkdir_p!(Path.join(root, ".blitz"))
+
+    config =
+      Keyword.put(workspace(root), :tasks,
+        deps_get: [args: ["deps.get"], read_only?: true],
+        mutate: [args: ["mutate"], preflight?: false, read_only?: false],
+        compile: [args: ["compile"], read_only?: true]
+      )
+
+    mapper = fn command ->
+      script =
+        case hd(command.args) do
+          "mutate" -> "printf 'raise \"unknown project\"\n' >> mix.exs"
+          "deps.get" -> "touch .blitz/acquired"
+          "compile" -> "touch .blitz/compiled"
+        end
+
+      %{command | command: "sh", args: ["-c", script]}
+    end
+
+    source = File.read!(Path.join(root, "mix.exs"))
+
+    for force <- [false, true] do
+      File.write!(Path.join(root, "mix.exs"), source)
+      File.rm(Path.join(root, ".blitz/compiled"))
+
+      assert [%{selected: 1}, %{selected: 1, skipped: 1}] =
+               Impact.run_many!(config, [:mutate, :compile],
+                 runner: @runner,
+                 command_mapper: mapper,
+                 force: force
+               )
+
+      refute File.exists?(Path.join(root, ".blitz/acquired"))
+      assert File.exists?(Path.join(root, ".blitz/compiled"))
+      assert Path.wildcard(Path.join(root, ".blitz/state/states/*.json")) == []
+    end
+  end
+
+  @tag :tmp_dir
+  test "preflight uses the mapped target's environment and preserves project ids", %{
+    tmp_dir: root
+  } do
+    project!(root, "demo", ~s([{:missing, "~> 1.0", only: :test}]))
+    config = workspace(root)
+
+    mapper = fn command ->
+      %{
+        command
+        | env:
+            Blitz.Command.normalize_env([
+              {"MIX_ENV", "test"} | List.keydelete(command.env, "MIX_ENV", 0)
+            ])
+      }
+    end
+
+    assert [%{task: :deps_get, commands: [acquire]}, %{task: :compile}] =
+             Impact.plan(config, :compile, [], command_mapper: mapper, runner: @runner).stages
+
+    assert Map.new(acquire.env)["MIX_ENV"] == "test"
+
+    assert_raise ArgumentError, ~r/preserve project ids/, fn ->
+      Impact.plan(config, :compile, [], command_mapper: &%{&1 | id: "other"})
+    end
   end
 
   @tag :tmp_dir
@@ -759,7 +931,10 @@ defmodule Blitz.ImpactSafetyTest do
     assert {:ok, entries} = Store.latest_clean_baseline(store, workspace)
     refute Store.covered_by_baseline?(entries, ".", :test, old)
     assert File.exists?(Path.join(store.root, "results.ndjson"))
-    assert_raise ArgumentError, fn -> Store.prune!(store, keep_per_task: -1) end
+
+    assert_raise ArgumentError, fn ->
+      Store.with_lock(store, fn -> Store.prune!(store, keep_per_task: -1) end)
+    end
   end
 
   @tag :tmp_dir

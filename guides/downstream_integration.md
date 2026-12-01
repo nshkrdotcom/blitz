@@ -38,19 +38,26 @@ Budget ceilings are exceptional limits, not machine-class presets.
 For workspace pipelines, call `Blitz.MixWorkspace.Impact.run_many!/3` with the
 ordered task families and explicit task options. `command_mapper` can adapt
 commands to consumer wrappers; `only_projects` can select project subsets.
-The mapper must preserve project ids and provide resource estimates for the
-actual workload. Opaque mapped commands are fenced writers unless the task
+The mapper must preserve project ids. Inferred command estimates are refreshed
+for the actual executable and argv; retain or supply explicit overrides for
+atypical workloads. `Command.resources` exposes resolved estimates and
+`Command.demand!/2` remains available. Opaque mapped commands are fenced writers unless the task
 explicitly establishes `read_only?: true`; an evidence key alone is not such
 an assertion. Conventional Mix commands retain automatic classification.
 For exact validation, use `force: true` or non-impact execution.
-Blitz performs automatic acquisition using conventional or dynamically resolved
-lockfile and dependency paths and active declarations. Preserve the optional
-configured `deps_get` task and `preflight?` control. A default acquisition
-command is available when none is configured. Set an inherited environment
+Blitz performs automatic acquisition for confirmed missing prerequisites.
+Ordinary planning uses literal configuration and filesystem checks by default;
+Impact can also resolve dynamic dependency and lockfile paths in an isolated
+child. Set `preflight?: :inspect` for ordinary tasks that explicitly need that
+dynamic discovery, or `preflight?: false` to disable preflight. Unknown
+configuration is not a reason to mutate dependencies. Preserve the optional
+configured `deps_get` task; a default is available when none is configured. Set an inherited environment
 input scope once for the workspace if appropriate; task-specific overrides
 remain optional. Do not exclude variables that affect configuration or work. Additional custom
 outputs or inputs can be declared where a task needs them; do not duplicate
-the Mix dependency graph. Use `--` before child-only flags in Impact CLI calls.
+the Mix dependency graph. Bare positional child arguments can precede `--`;
+put child-only flags (and ambiguous arguments beginning with `-`) after `--`
+in Impact CLI calls.
 Ordinary workspace runs remain non-authoritative for Impact evidence; use
 Impact for validation whose successful outcome should be reusable.
 

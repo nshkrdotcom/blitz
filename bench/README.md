@@ -34,12 +34,29 @@ actual results outside that interval. The Python wall timer includes VM startup,
 result rendering and output. Use the same output/rendering policy in both arms.
 For realistic end-to-end Mix CLI cases measure the actual task directly as well.
 
-Other fixture modes: `:workspace` (real default workspace call),
-`:workspace_plan` (plan and run with explicit `opts`), `:impact` (single Impact
-call). Supply `workspace`, `task`, optional `args` and `opts`. Keep configuration
-appropriate to the tested source's documented interface. Match command identity,
-prerequisites and proof, not just scenario names; separate unsupported contracts
-and invalid skips from comparable performance data. No adapters in product code.
+All modes accept an optional `opts` keyword list (default `[]`). Other
+structures are rejected before execution. Workspace and Impact fixtures supply
+`workspace`, `task` and optional `args`.
+
+| Mode | Invocation | Option contract |
+| --- | --- | --- |
+| `:raw` | `Blitz.run!/2` | Runner options; runner defaults (including fail-fast off). |
+| `:workspace` | `Blitz.MixWorkspace.run!/3` | Default workspace behavior, including fail-fast on. Nonempty `opts` are rejected; use `:workspace_plan` for explicit runner options. |
+| `:workspace_plan` | `Blitz.MixWorkspace.plan/3` then `Blitz.run!/2` | Runner options applied to execution; fail-fast defaults to true, but an explicit false is honored. |
+| `:impact` | `Blitz.MixWorkspace.Impact.run!/4` | Impact invocation options, including supported nested `runner:` options. |
+
+Explicit planning is not identical to invoking the workspace API with runner
+options. `plan/3` does not receive those options: for example, a shorter
+execution timeout does not shorten explicitly requested inspected preflight,
+and runner output options do not determine the environment used during that
+planning. It uses the tested revision's normal planning defaults. Do not
+present the two modes as equivalent when these differences matter. The default
+workspace call remains usable on released Blitz without a newer API.
+
+Keep configuration appropriate to the tested source's documented interface.
+Match command identity, prerequisites and proof, not just scenario names;
+separate unsupported contracts and invalid skips from comparable performance
+data. No adapters in product code.
 
 For memory measurement add `--pss-interval 0.05` before `--`, run independent
 samples, and retain the entire series. Use paired alternating order, at least

@@ -3,6 +3,10 @@
 [fixture] = System.argv()
 {config, _} = Code.eval_file(fixture)
 opts = Map.get(config, :opts, [])
+
+unless Keyword.keyword?(opts),
+  do: raise(ArgumentError, "benchmark fixture :opts must be a keyword list")
+
 args = Map.get(config, :args, [])
 start = System.monotonic_time(:microsecond)
 
@@ -17,10 +21,15 @@ result =
       Blitz.run!(stages, opts)
 
     :workspace ->
+      if opts != [],
+        do: raise(ArgumentError, ":workspace measures default execution; use :workspace_plan for runner options")
+
       Blitz.MixWorkspace.run!(config.workspace, config.task, args)
 
     :workspace_plan ->
-      config.workspace |> Blitz.MixWorkspace.plan(config.task, args) |> Blitz.run!(opts)
+      config.workspace
+      |> Blitz.MixWorkspace.plan(config.task, args)
+      |> Blitz.run!(Keyword.put_new(opts, :fail_fast?, true))
 
     :impact ->
       Blitz.MixWorkspace.Impact.run!(config.workspace, config.task, args, opts)

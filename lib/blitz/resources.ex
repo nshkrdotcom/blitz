@@ -33,16 +33,17 @@ defmodule Blitz.Resources do
     memory_groups = Enum.filter(groups, &visible_memory_controller?/1)
     ceiling = minimum([physical_mib(memory_groups, linux?), ceilings[:memory_mib]])
     headroom = available_mib(memory_groups, linux?)
+    available = if is_integer(headroom), do: headroom
 
     %{
       cpu: cpu,
       cpu_millis: max(1, floor(cpu * 1000)),
-      memory_mib: minimum([ceiling, headroom]),
+      memory_mib: if(headroom == :unknown, do: nil, else: minimum([ceiling, available])),
       memory_ceiling: ceiling,
       groups: memory_groups,
       linux?: linux?,
-      observed?: not is_nil(headroom),
-      telemetry_required?: memory_groups != []
+      observed?: is_integer(headroom),
+      telemetry_required?: headroom == :unknown
     }
   end
 
@@ -222,12 +223,23 @@ defmodule Blitz.Resources do
           end
       end)
 
-    if is_integer(host) and :unknown not in headroom,
-      do: reserve(minimum([host | headroom]))
+    combine_headroom(host, headroom)
   end
 
   defp available_mib(_, false) do
     if :os.type() == {:unix, :darwin}, do: darwin_memory()
+  end
+
+  # An unlimited controller supplies no bound. A missing optional host
+  # sample is different from an unreadable or lost finite controller.
+  @doc false
+  def combine_headroom(host, limits) do
+    cond do
+      :unknown in limits -> :unknown
+      is_integer(host) -> reserve(minimum([host | limits]))
+      Enum.any?(limits, &is_integer/1) -> :unknown
+      true -> nil
+    end
   end
 
   defp darwin_memory do
@@ -295,6 +307,8 @@ defmodule Blitz.Resources do
   end
 
   @doc false
+  def admission_headroom(_budget, _reserved, _active, _observed, :unknown), do: 0
+
   def admission_headroom(budget, _reserved, active, observed?, nil) do
     cond do
       observed? or budget.telemetry_required? -> 0

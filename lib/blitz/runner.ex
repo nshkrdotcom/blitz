@@ -93,7 +93,7 @@ defmodule Blitz.Runner do
       end)
       |> Enum.with_index()
       |> Enum.map_reduce(%{}, fn {{stage, command}, index}, previous ->
-        demand = Command.demand!(command.command, command.args, command.resources)
+        demand = command.resources
 
         {%{
            stage: stage,
@@ -291,7 +291,7 @@ defmodule Blitz.Runner do
 
   defp admission_memory(state, :unobserved) do
     headroom = Resources.headroom(state.budget)
-    state = %{state | observed?: state.observed? or not is_nil(headroom)}
+    state = %{state | observed?: state.observed? or is_integer(headroom)}
 
     available =
       Resources.admission_headroom(

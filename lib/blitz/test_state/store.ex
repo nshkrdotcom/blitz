@@ -16,8 +16,8 @@ defmodule Blitz.TestState.Store do
   @type t :: %__MODULE__{
           root: String.t(),
           retention: :compact | :audit,
-          keep_per_task: non_neg_integer(),
-          keep_manifests: non_neg_integer()
+          keep_per_task: non_neg_integer() | :infinity,
+          keep_manifests: non_neg_integer() | :infinity
         }
 
   def new(workspace_root, opts \\ []) do
@@ -226,34 +226,48 @@ defmodule Blitz.TestState.Store do
     ensure_store!(store)
     compact_audit!(store)
 
-    record_paths(store)
-    |> Enum.flat_map(&prunable_pass(&1, keep_states))
-    |> Enum.group_by(fn {_, project, task, _} -> {project, task} end)
-    |> Enum.each(fn {_, records} ->
-      records
-      |> Enum.sort_by(fn {path, _, _, timestamp} -> {timestamp, path} end, :desc)
-      |> Enum.drop(per_task)
-      |> Enum.each(fn {path, _, _, _} -> remove!(path) end)
-    end)
+    # Callers hold with_lock/2. This temporary set describes only valid
+    # records surviving this maintenance operation, after successful deletes.
+    # Execution-time coverage continues to read the authoritative disk record.
+    retained =
+      record_paths(store)
+      |> Enum.flat_map(&prunable_pass(&1, keep_states))
+      |> Enum.group_by(fn {_, project, task, _} -> {project, task} end)
+      |> Enum.reduce(MapSet.new(), fn {_, records}, retained ->
+        {keep, discard} =
+          records
+          |> Enum.sort_by(fn {path, _, _, timestamp} -> {timestamp, path} end, :desc)
+          |> split_retained(per_task)
+
+        Enum.each(discard, fn {path, _, _, _} -> remove!(path) end)
+
+        Enum.reduce(keep, retained, fn {path, _, _, _}, acc ->
+          MapSet.put(acc, Path.basename(path, ".json"))
+        end)
+      end)
 
     Path.wildcard(Path.join(store.root, "manifests/*.json"))
-    |> Enum.flat_map(&prunable_manifest(store, &1, keep_pipelines))
+    |> Enum.flat_map(&prunable_manifest(store, &1, keep_pipelines, retained))
     |> Enum.sort_by(fn {path, timestamp} -> {timestamp, path} end, :desc)
-    |> Enum.drop(manifests)
+    |> split_retained(manifests)
+    |> elem(1)
     |> Enum.each(fn {path, _} -> remove!(path) end)
 
-    prune_baseline!(store)
+    prune_baseline!(store, retained)
     :ok
   end
 
   defp retention_limit!(opts, key, default) do
     value = Keyword.get(opts, key, default)
 
-    unless is_integer(value) and value >= 0,
-      do: raise(ArgumentError, "#{key} must be a nonnegative integer")
+    unless value == :infinity or (is_integer(value) and value >= 0),
+      do: raise(ArgumentError, "#{key} must be a nonnegative integer or :infinity")
 
     value
   end
+
+  defp split_retained(records, :infinity), do: {records, []}
+  defp split_retained(records, limit), do: Enum.split(records, limit)
 
   defp prunable_pass(path, keep) do
     digest = Path.basename(path, ".json")
@@ -268,13 +282,13 @@ defmodule Blitz.TestState.Store do
     end
   end
 
-  defp prunable_manifest(store, path, keep) do
+  defp prunable_manifest(store, path, keep, retained) do
     digest = Path.basename(path, ".json")
 
     case pipeline_manifest(store, digest) do
       {:ok, %{recorded_at_us: timestamp, task_state_hashes: hashes}} ->
         if (is_nil(keep) or MapSet.member?(keep, digest)) and
-             Enum.all?(hashes, &covered?(store, &1)) do
+             Enum.all?(hashes, &MapSet.member?(retained, &1)) do
           [{path, timestamp}]
         else
           remove!(path)
@@ -287,14 +301,14 @@ defmodule Blitz.TestState.Store do
     end
   end
 
-  defp prune_baseline!(store) do
+  defp prune_baseline!(store, retained) do
     path = Path.join(store.root, "baseline.json")
 
     case read_json(path) do
       %{"status" => "passed", "entries" => entries} = baseline when is_list(entries) ->
         entries =
           Enum.filter(entries, fn
-            %{"task_state_hash" => digest} -> covered?(store, digest)
+            %{"task_state_hash" => digest} -> MapSet.member?(retained, digest)
             _ -> false
           end)
 

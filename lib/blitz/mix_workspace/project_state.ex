@@ -262,20 +262,23 @@ defmodule Blitz.MixWorkspace.ProjectState do
         if task not in [:format, :credo] do
           material = materialized_inputs(observation, task, store)
 
-          {nodes, graph, known?, materialized?} =
+          {nodes, graph, known?, declarations} =
             closure(
               workspace,
               [{command.cd, command, {:ok, observation}, state, true}],
               %{},
               %{},
               true,
-              true,
-              observation,
+              [],
               task,
               store,
               project_paths,
               deadline
             )
+
+          # All path nodes share the consuming project's resolution. Walk its
+          # locked package closure once, not once per local dependency.
+          materialized? = is_list(declarations) and materialized?(declarations, observation)
 
           lock_identity =
             if task == :deps_get and
@@ -309,8 +312,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
     end
   end
 
-  defp closure(_, [], nodes, graph, known?, materialized?, _, _, _, _, _),
-    do: {nodes, graph, known?, materialized?}
+  defp closure(_, [], nodes, graph, known?, declarations, _, _, _, _),
+    do: {nodes, graph, known?, declarations}
 
   defp closure(
          workspace,
@@ -318,8 +321,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
          nodes,
          graph,
          known?,
-         materialized?,
-         resolution,
+         declarations,
          task,
          store,
          project_paths,
@@ -341,8 +343,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
         nodes,
         graph,
         known?,
-        materialized?,
-        resolution,
+        declarations,
         task,
         store,
         project_paths,
@@ -352,9 +353,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
       case discovery || DependencyState.observe_until(path, command, deadline) do
         {:ok, observed} ->
           children = for dep <- observed.declarations, dep.path, do: dep
-          # A path dependency is resolved by the consuming project's lock
-          # and deps directory, not an unrelated checkout's own lockfile.
-          complete? = materialized?(observed.declarations, resolution)
+          declarations = if is_list(declarations), do: observed.declarations ++ declarations
           state = initial_state || FileFingerprint.project(path, ".", store.root)
           node = dependency_node(state, observed, task, selected?)
           project = Path.relative_to(path, workspace.root)
@@ -378,8 +377,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
             Map.put(nodes, key, node),
             graph,
             known? and state.known?,
-            materialized? and complete?,
-            resolution,
+            declarations,
             task,
             store,
             project_paths,
@@ -393,8 +391,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
             Map.put(nodes, key, :unknown),
             graph,
             false,
-            false,
-            resolution,
+            nil,
             task,
             store,
             project_paths,
@@ -418,7 +415,9 @@ defmodule Blitz.MixWorkspace.ProjectState do
   end
 
   defp materialized?(deps, resolution) do
-    paths_present? = Enum.all?(deps, &(is_nil(&1.path) or File.dir?(&1.path)))
+    paths_present? =
+      deps |> Enum.map(& &1.path) |> Enum.uniq() |> Enum.all?(&(is_nil(&1) or File.dir?(&1)))
+
     names = for dep <- deps, is_nil(dep.path), do: dep.app
     required = DependencyState.required_packages(names, resolution.lock)
 

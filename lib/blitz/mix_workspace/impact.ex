@@ -103,14 +103,13 @@ defmodule Blitz.MixWorkspace.Impact do
 
       stages =
         workspace
-        |> MixWorkspace.plan_until(task, args, deadline, selected, opts[:runner] || [])
+        |> MixWorkspace.plan_until(task, args, deadline, selected,
+          runner: opts[:runner] || [],
+          inspect?: true,
+          command_mapper: options[:command_mapper]
+        )
         |> Enum.map(fn stage ->
-          commands = Enum.map(stage.commands, &map_command(&1, options))
-
-          Map.merge(stage, %{
-            commands: commands,
-            preflight?: stage.task == :deps_get and task != :deps_get
-          })
+          Map.put(stage, :preflight?, stage.task == :deps_get and task != :deps_get)
         end)
         |> Enum.reject(&(&1.commands == []))
 
@@ -141,13 +140,6 @@ defmodule Blitz.MixWorkspace.Impact do
 
   defp normalize_task_spec({task, args, opts})
        when is_atom(task) and is_list(args) and is_list(opts), do: {task, args, opts}
-
-  defp map_command(command, opts) do
-    case opts[:command_mapper] do
-      nil -> command
-      mapper when is_function(mapper, 1) -> Blitz.Command.new(mapper.(command))
-    end
-  end
 
   defp validate_store!(workspace, store) do
     roots = [
@@ -208,19 +200,31 @@ defmodule Blitz.MixWorkspace.Impact do
   defp decision(plan, stage, command, deadline \\ nil, diagnostics? \\ false) do
     deadline = deadline || planning_deadline(plan.opts)
 
-    if stage.preflight? and plan.opts[:force] != true and
-         not MixWorkspace.needs_acquisition?(
-           Map.fetch!(plan.targets, command.id),
-           deadline,
-           plan.opts[:runner] || []
-         ) do
-      # Materialization is sufficient to omit an automatic acquisition; it
-      # is not passing validation evidence and cannot satisfy a manifest.
+    acquisition =
+      if stage.preflight? do
+        MixWorkspace.acquisition_status(
+          Map.fetch!(plan.targets, command.id),
+          deadline,
+          plan.opts[:runner] || [],
+          true
+        )
+      else
+        :needed
+      end
+
+    if stage.preflight? and
+         (acquisition == :unknown or (acquisition == :ready and plan.opts[:force] != true)) do
+      # Unknown discovery cannot authorize an automatic mutation. Neither
+      # this omission nor a materialized directory is passing evidence.
       %{
         command: command,
         task: stage.task,
         decision: :skip,
-        reason: "dependencies already materialized",
+        reason:
+          if(acquisition == :ready,
+            do: "dependencies already materialized",
+            else: "dependency state unknown; no proven acquisition needed"
+          ),
         coverage_source: :preflight,
         task_state_hash: Hash.hash("preflight", {command.id, command.args, command.env}),
         workspace_state_hash: plan.workspace_state_hash,
@@ -231,8 +235,8 @@ defmodule Blitz.MixWorkspace.Impact do
         impacted?: false,
         baseline_available?: not is_nil(plan.baseline),
         baseline_covered?: false,
-        known?: true,
-        materialized?: true,
+        known?: acquisition == :ready,
+        materialized?: acquisition == :ready,
         outputs?: true,
         reusable?: false,
         semantics: {:acquisition, :deps_get},
@@ -329,15 +333,14 @@ defmodule Blitz.MixWorkspace.Impact do
       plans
       |> Enum.with_index()
       |> Enum.map(fn {_plan, index} ->
-        selected = for {^index, {:executed, result, _}} <- outcomes, do: result
-        admission = for {^index, %Result{} = result} <- outcomes, do: result
+        records = for {^index, {:executed, _, record}} <- outcomes, do: record
         skips = for {^index, {:skip, _, _}} <- outcomes, do: :skip
 
         summary = %{
-          selected: length(selected) + length(admission),
+          selected: length(records),
           skipped: length(skips),
-          total: length(selected) + length(admission) + length(skips),
-          executed_results: selected ++ admission
+          total: length(records) + length(skips),
+          executed_results: records
         }
 
         print_summary!(summary)
@@ -411,7 +414,7 @@ defmodule Blitz.MixWorkspace.Impact do
     outcomes = Enum.reverse(entries, outcomes)
 
     if error do
-      if executed?(outcomes), do: Store.prune!(store)
+      Store.prune!(store)
       raise error
     end
 

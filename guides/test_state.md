@@ -39,11 +39,16 @@ artifacts in the owned store. Pruning keeps the 32 most recently published
 passing exact states per project/task and 64 valid pipeline manifests by
 default, removes nonpassing/malformed records and trims invalid baseline
 references. Automatic pruning runs once after an invocation records work
-(including recorded failures) or publishes a manifest. Exact warm reads do
-not scan the full store by default. Explicit limits apply even to a warm
+(including recorded failures), a failed batch that may have revoked evidence,
+or manifest publication. Exact warm reads do not scan the full store by
+default. Within exclusive pruning, each candidate pass is read once; manifest
+and baseline references are checked against the temporary set of surviving
+valid passes. Ordinary coverage checks remain authoritative disk reads. Explicit limits apply even to a warm
 invocation. Set `keep_per_task` and `keep_manifests` as Impact API options,
 or `--keep-per-task` and `--keep-manifests` on the Impact CLI. Zero discards
-the corresponding retained index. Manual pruning is also available:
+the corresponding retained index. Set either limit to `:infinity` in the API
+or `infinity` on the CLI to keep all valid history for that index. Manual
+pruning is also available:
 
 ```sh
 mix blitz.test_state.prune

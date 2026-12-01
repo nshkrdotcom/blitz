@@ -71,8 +71,11 @@ and report progress every ten seconds. For quiet automation use
 
 No worker counts are required. The scheduler detects CPU availability and
 memory headroom, accounts for all stages together, and fills compatible work
-as reservations are released. Default demands are derived from the executable and its current arguments.
-Fractional CPU demands and quotas are supported.
+as reservations are released. `Command.resources` contains resolved CPU, memory
+and priority estimates; `Command.demand!/2` resolves executable defaults and
+`Command.demand!/3` also accepts argv for task-specific estimates. Inferred
+estimates are recalculated for mapped commands, while explicit overrides remain
+in effect. Fractional CPU demands and quotas are supported.
 For atypical workloads, declare estimates, not host-specific concurrency:
 
 ```elixir
@@ -113,9 +116,13 @@ blitz_workspace: [
 ```
 
 Run `mix blitz.workspace test`. Project specs can include sibling checkouts.
-Workspace planning automatically schedules dependency acquisition for missing
-materialization (including dynamically configured projects), isolates deps
-and build paths, and sets `MIX_ENV`
+Ordinary workspace planning reads literal configuration and filesystem state
+without evaluating project code. It schedules acquisition for known missing
+materialization, including the conventional fixed-path lockfile/bootstrap case.
+For nonconventional dynamic paths, `preflight?: :inspect` explicitly enables
+bounded isolated discovery; `preflight?: false` disables preflight. Failed or
+expired discovery never authorizes acquisition by itself. Workspace execution
+isolates deps and build paths, sets `MIX_ENV`
 explicitly, and clears `HEX_API_KEY` by default (`isolation.hex_home` is opt-in). Task `env` accepts a function of the project/task
 context or an MFA for explicit additional environment values. Task names are
 atoms in configuration. The scheduler never chooses dependency sources.
@@ -140,8 +147,9 @@ Use `mix blitz.workspace test --blitz-cpu 1.5 -- --seed 0` to set a runner
 ceiling without rewriting child arguments. The new evidence store starts at
 `.blitz/state`; older evidence data is not read or migrated. Compact history
 is pruned after recorded work or manifest publication, with configurable
-limits (32 passes per project/task and 64 manifests by default). Manual
-`mix blitz.test_state.prune` remains available. Workspace or task `env_inputs`
+limits (32 passes per project/task and 64 manifests by default). Set either
+limit to `:infinity` (CLI `infinity`) to retain all valid history for that index.
+Manual `mix blitz.test_state.prune` remains available. Workspace or task `env_inputs`
 can explicitly scope inherited environment identity (for example
 `{:except, ["CI_JOB_ID"]}`) without changing the child environment. The default
 hashes the complete effective environment.
