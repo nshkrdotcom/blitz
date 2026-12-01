@@ -130,6 +130,39 @@ defmodule Blitz.LocalLockTest do
     assert Observation.read(opts, :fact, fn -> :unexpected end) == {:new, :cached}
   end
 
+  test "terminal leaf reuse is limited to the current verification and mutation scope", %{
+    table: table
+  } do
+    opts = [observation_cache: table]
+    leaf = {:file_content, "/scope/file", :signature}
+    tree = {:project, "/scope", []}
+    first = Keyword.put(opts, :fresh_observation?, make_ref())
+    second = Keyword.put(opts, :fresh_observation?, make_ref())
+
+    assert Observation.read(opts, leaf, fn -> :old end) == {:old, :read}
+    assert Observation.read(first, leaf, fn -> :first end) == {:first, :read}
+
+    for value <- [:one, :two] do
+      assert Observation.read_composite(first, tree, fn read_opts ->
+               assert Observation.read(read_opts, leaf, fn -> flunk("repeated leaf") end) ==
+                        {:first, :cached}
+
+               value
+             end) == {value, :read}
+    end
+
+    assert Observation.read(second, leaf, fn -> :second end) == {:second, :read}
+    assert Observation.read(first, leaf, fn -> :refreshed end) == {:refreshed, :read}
+    assert :ok = Observation.invalidate(opts, ["/scope"])
+    assert Observation.read(first, leaf, fn -> :mutated end) == {:mutated, :read}
+
+    assert Observation.read(first, leaf, fn -> flunk("current leaf lost") end) ==
+             {:mutated, :cached}
+
+    assert Observation.read(opts, leaf, fn -> flunk("current publication lost") end) ==
+             {:mutated, :cached}
+  end
+
   test "a refresh withdraws the prior publication and a killed refresh cannot restore it", %{
     table: table
   } do

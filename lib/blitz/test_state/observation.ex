@@ -3,110 +3,95 @@ defmodule Blitz.TestState.Observation do
   alias Blitz.LocalLock
 
   def invalidate(opts, roots \\ :all) do
-    if table = opts[:observation_cache], do: invalidate_roots(table, roots)
+    if table = opts[:observation_cache] do
+      LocalLock.with_lock(table, {__MODULE__, :mutation_revisions}, fn ->
+        :ets.insert(table, {:mutation_revisions, advance(revisions(table), roots)})
+      end)
+    end
+
     :ok
   end
 
-  defp invalidate_roots(table, :all), do: publish_epochs(table, [:opaque_epoch])
-  defp invalidate_roots(_table, []), do: :ok
+  # Keep mutation state in one row, independent of the number of cached
+  # facts. Publication is serialized, and readers see one complete revision.
+  defp revisions(table), do: :ets.lookup_element(table, :mutation_revisions, 2, {nil, %{}})
 
-  defp invalidate_roots(table, roots) do
-    keys = Enum.flat_map(roots, &scope_keys(&1, :root_epoch, :subtree_epoch))
-    publish_epochs(table, keys)
+  defp advance(_previous, :all), do: {make_ref(), %{}}
+
+  defp advance({opaque, current}, roots) do
+    revision = make_ref()
+    {opaque, Enum.reduce(roots, current, &Map.put(&2, Path.expand(&1), revision))}
   end
 
-  # One atomic write publishes the mutation and every affected index entry.
-  # Unique tokens cannot revert to an earlier generation, even when mutations
-  # from different workers overlap or finish in a different order.
-  defp publish_epochs(table, keys) do
-    token = make_ref()
-    :ets.insert(table, Enum.map(Enum.uniq([:mutation_epoch | keys]), &{&1, token}))
-  end
+  # A verification's unique reference admits only leaf reads made within
+  # that verification. A plain true still forces every read. Composite
+  # inventories must be rebuilt even when their leaves are current.
+  def read(opts, identity, fun),
+    do: read_fact(opts, identity, fn _ -> fun.() end, opts[:fresh_observation?])
 
-  def read(opts, identity, fun), do: read_composite(opts, identity, fn _ -> fun.() end)
+  def read_composite(opts, identity, fun),
+    do: read_fact(opts, identity, fun, opts[:fresh_observation?] not in [nil, false])
 
-  def read_composite(opts, identity, fun) do
+  defp read_fact(opts, identity, fun, freshness) do
     case opts[:observation_cache] do
       nil ->
         {fun.(opts), :read}
 
       table ->
-        read_published(table, {:input_fact, identity}, identity, opts, fun)
+        read_published(table, identity, opts, fun, freshness)
     end
   end
 
-  defp read_published(table, key, identity, opts, fun) do
-    case cached(table, key, identity, opts) do
+  defp read_published(table, identity, opts, fun, freshness) do
+    key = {:input_fact, identity}
+
+    case cached(table, key, identity, freshness) do
       {:ok, value} ->
         {value, :cached}
 
       :miss ->
         LocalLock.with_lock(table, {__MODULE__, key}, fn ->
-          cached_or_refresh(table, key, identity, opts, fun)
+          cached_or_refresh(table, key, identity, opts, fun, freshness)
         end)
     end
   end
 
   # Published facts need no ticket. Refreshes remove the previous publication
   # before reading, so a concurrent miss joins the same serialized refresh.
-  defp cached(table, key, identity, opts) do
-    case {:ets.lookup(table, key), opts[:fresh_observation?]} do
-      {[{^key, before, value}], fresh?} when fresh? in [nil, false] ->
-        if current?(table, identity, before), do: {:ok, value}, else: :miss
+  defp cached(table, key, identity, freshness) do
+    case :ets.lookup(table, key) do
+      [{^key, before, scope, value}]
+      when freshness in [nil, false] or (is_reference(freshness) and freshness == scope) ->
+        if epochs(table, identity) == before, do: {:ok, value}, else: :miss
 
       _other ->
         :miss
     end
   end
 
-  defp cached_or_refresh(table, key, identity, opts, fun) do
-    case cached(table, key, identity, opts) do
+  defp cached_or_refresh(table, key, identity, opts, fun, freshness) do
+    case cached(table, key, identity, freshness) do
       {:ok, value} -> {value, :cached}
-      :miss -> refresh(table, key, identity, opts, fun)
+      :miss -> refresh(table, key, identity, opts, fun, freshness)
     end
   end
 
-  defp refresh(table, key, identity, opts, fun) do
+  defp refresh(table, key, identity, opts, fun, freshness) do
     :ets.delete(table, key)
-    before = stamp(table, identity)
+    before = epochs(table, identity)
     value = fun.(opts)
-    if current?(table, identity, before), do: :ets.insert(table, {key, before, value})
+    if epochs(table, identity) == before, do: :ets.insert(table, {key, before, freshness, value})
     {value, :read}
   end
 
-  defp stamp(table, identity) do
-    generation = epoch(table, :mutation_epoch)
-    {generation, if(generation, do: scoped_epochs(table, identity), else: [])}
-  end
+  defp epochs(table, identity) do
+    paths = fact_paths(identity)
+    {opaque, revisions} = revisions(table)
 
-  defp current?(table, identity, {generation, scope}) do
-    generation == epoch(table, :mutation_epoch) or scope == scoped_epochs(table, identity)
-  end
+    roots =
+      Map.filter(revisions, fn {root, _revision} -> Enum.any?(paths, &overlap?(&1, root)) end)
 
-  # A mutation at an ancestor affects a path; a mutation at a descendant
-  # affects its containing tree. The two indexes answer both with point
-  # lookups, independent of how many unrelated roots have been mutated.
-  defp scoped_epochs(table, identity) do
-    keys =
-      identity
-      |> fact_paths()
-      |> Enum.flat_map(&scope_keys(&1, :subtree_epoch, :root_epoch))
-
-    for key <- Enum.uniq([:opaque_epoch | keys]), token = epoch(table, key), do: {key, token}
-  end
-
-  defp epoch(table, key), do: :ets.lookup_element(table, key, 2, nil)
-
-  defp scope_keys(path, own, ancestor) do
-    path = Path.expand(path)
-    [{own, path} | Enum.map(ancestors(path), &{ancestor, &1})]
-  end
-
-  defp ancestors(path) do
-    case Path.dirname(path) do
-      ^path -> [path]
-      parent -> [path | ancestors(parent)]
-    end
+    {opaque, roots}
   end
 
   defp fact_paths({:file_content, path, _signature}), do: [path]
@@ -132,6 +117,12 @@ defmodule Blitz.TestState.Observation do
   defp absolute_paths(value) when is_list(value), do: Enum.flat_map(value, &absolute_paths/1)
   defp absolute_paths(value) when is_map(value), do: value |> Map.to_list() |> absolute_paths()
   defp absolute_paths(_), do: []
+
+  defp overlap?("/", _path), do: true
+  defp overlap?(_path, "/"), do: true
+
+  defp overlap?(a, b),
+    do: a == b or String.starts_with?(a, b <> "/") or String.starts_with?(b, a <> "/")
 
   def immutable(opts, identity, fun) do
     case opts[:memo] do
