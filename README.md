@@ -11,6 +11,49 @@ Blitz has one scheduler for independent commands, per-project pipelines,
 and impact-aware CI. It is not a distributed job system, build cache, or release
 qualification engine.
 
+## Performance compared with v0.5.0
+
+Matched local benchmarks show **30.8% less operation time for 100 short
+commands under default admission and 34.4% less under an explicit budget**.
+Ordinary Mix compilation and pinned dependency acquisition remain broadly
+comparable. Impact's stronger evidence verification has a measurable cost.
+
+| Workload | v0.5.0 | v0.6.0 | Paired change |
+| --- | ---: | ---: | ---: |
+| 100 commands, default | 105.1 ms | 72.9 ms | -30.8% |
+| 100 commands, explicit budget | 190.8 ms | 123.2 ms | -34.4% |
+| Ordinary workspace, default | 776.8 ms | 762.6 ms | -1.8% |
+| Ordinary workspace, explicit budget | 1,126.2 ms | 1,136.2 ms | -0.4% |
+| Pinned Git acquisition | 714.5 ms | 723.5 ms | +3.9% |
+| Literal Impact, cold | 809.5 ms | 848.9 ms | +6.5% |
+| Literal Impact, warm | 9.3 ms | 51.5 ms | +465.6% |
+| Literal Impact, dirty | 456.5 ms | 460.5 ms | +0.3% |
+| Literal Impact, forced | 823.4 ms | 818.7 ms | +4.7% |
+| Literal Impact, A-B-A | 8.7 ms | 51.9 ms | +471.6% |
+| Dynamic Impact, cold | 830.5 ms | 1,663.0 ms | +105.4% |
+| Dynamic Impact, warm | 8.0 ms | 606.2 ms | +7614.7% |
+| Dynamic Impact, dirty | 457.2 ms | 804.8 ms | +75.5% |
+| Dynamic Impact, forced | 823.7 ms | 1,665.0 ms | +102.3% |
+| Dynamic Impact, A-B-A | 8.5 ms | 606.7 ms | +6647.3% |
+
+Median operation times from seven alternating matched pairs per scenario
+(98 measured runs). Paired changes are the median of individual candidate/release
+time ratios, not the ratio of the displayed medians; negative means less time.
+Small differences should not be interpreted as established speedups.
+
+Unlike v0.5.0's clean-manifest shortcut, v0.6.0 freshly verifies command
+identity, inputs, materialization, outputs and exact passing evidence before
+skipping. Nonliteral Mix configuration requires fresh isolated evaluation.
+The dynamic fixture has one project with a computed version expression;
+its results illustrate that inspection cost, not a universal dynamic-workspace
+performance estimate.
+
+Measured on Linux x86_64 (WSL2), Elixir 1.20.5 / OTP 29.1.2, four BEAM
+schedulers, without GNU group supervision. Each compared workload performed
+the expected real work. These are operation timings, not whole-process or
+memory improvement claims. See [Benchmarking](guides/benchmarking.md) for
+exact revisions, whole-process measurements and reproduction.
+
 ## Install
 
 ```elixir

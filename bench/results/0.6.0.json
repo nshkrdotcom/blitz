@@ -1,0 +1,472 @@
+{
+  "baseline": "42394bd21764d507253a57b7815bc6df2a547053",
+  "candidate": "b1406baee572fd6f20990b8f95b1c303362df5f8",
+  "pairs": 7,
+  "scenarios": {
+    "raw_default": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "raw",
+          "release_ms": 105.123,
+          "candidate_ms": 72.928,
+          "paired_change_percent": -30.846903014695915,
+          "release_samples_ms": [
+            101.75,
+            105.123,
+            103.294,
+            105.481,
+            136.455,
+            105.18,
+            103.566
+          ],
+          "candidate_samples_ms": [
+            69.786,
+            74.311,
+            71.431,
+            75.158,
+            76.668,
+            72.928,
+            68.135
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 0.5152525379962754,
+          "cpu_seconds": 0.9319189999999999
+        },
+        "candidate": {
+          "wall_seconds": 0.46509473901824094,
+          "cpu_seconds": 0.949646
+        }
+      }
+    },
+    "raw_budget": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "raw",
+          "release_ms": 190.759,
+          "candidate_ms": 123.166,
+          "paired_change_percent": -34.43561904151854,
+          "release_samples_ms": [
+            187.338,
+            190.759,
+            190.858,
+            185.09,
+            184.543,
+            201.756,
+            204.131
+          ],
+          "candidate_samples_ms": [
+            122.827,
+            120.189,
+            130.053,
+            124.232,
+            123.166,
+            127.632,
+            120.206
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 0.5653484349895734,
+          "cpu_seconds": 0.8918249999999999
+        },
+        "candidate": {
+          "wall_seconds": 0.5151919000199996,
+          "cpu_seconds": 0.9007519999999999
+        }
+      }
+    },
+    "ordinary_default": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "workspace",
+          "release_ms": 776.758,
+          "candidate_ms": 762.595,
+          "paired_change_percent": -1.8233478123173552,
+          "release_samples_ms": [
+            810.635,
+            776.758,
+            774.087,
+            725.784,
+            714.917,
+            786.977,
+            825.268
+          ],
+          "candidate_samples_ms": [
+            754.973,
+            762.595,
+            846.885,
+            745.407,
+            755.535,
+            764.797,
+            802.515
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 1.1671329450036865,
+          "cpu_seconds": 0.828463
+        },
+        "candidate": {
+          "wall_seconds": 1.1675023190036882,
+          "cpu_seconds": 0.8575219999999999
+        }
+      }
+    },
+    "ordinary_budget": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "workspace",
+          "release_ms": 1126.188,
+          "candidate_ms": 1136.151,
+          "paired_change_percent": -0.3653919239061332,
+          "release_samples_ms": [
+            1063.496,
+            1123.625,
+            1105.372,
+            1211.084,
+            1175.35,
+            1126.188,
+            1247.151
+          ],
+          "candidate_samples_ms": [
+            1095.503,
+            1165.34,
+            1113.579,
+            1194.031,
+            1136.151,
+            1122.073,
+            1164.304
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 1.5688270670070779,
+          "cpu_seconds": 0.850784
+        },
+        "candidate": {
+          "wall_seconds": 1.5683357449888717,
+          "cpu_seconds": 0.853632
+        }
+      }
+    },
+    "acquisition": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "acquisition",
+          "release_ms": 714.457,
+          "candidate_ms": 723.474,
+          "paired_change_percent": 3.9108765757842168,
+          "release_samples_ms": [
+            682.2,
+            725.578,
+            692.166,
+            698.643,
+            715.944,
+            815.816,
+            714.457
+          ],
+          "candidate_samples_ms": [
+            708.88,
+            717.171,
+            723.474,
+            689.175,
+            749.514,
+            762.258,
+            744.987
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 1.1172733470157254,
+          "cpu_seconds": 0.832625
+        },
+        "candidate": {
+          "wall_seconds": 1.118218158982927,
+          "cpu_seconds": 0.852352
+        }
+      }
+    },
+    "impact": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "cold",
+          "release_ms": 809.5,
+          "candidate_ms": 848.856,
+          "paired_change_percent": 6.536998147004325,
+          "release_samples_ms": [
+            809.5,
+            788.169,
+            855.677,
+            802.377,
+            764.873,
+            841.95,
+            854.028
+          ],
+          "candidate_samples_ms": [
+            862.417,
+            848.856,
+            855.101,
+            826.495,
+            827.026,
+            951.402,
+            835.952
+          ]
+        },
+        {
+          "phase": "warm",
+          "release_ms": 9.258,
+          "candidate_ms": 51.479,
+          "paired_change_percent": 465.6061088132358,
+          "release_samples_ms": [
+            9.429,
+            8.041,
+            9.258,
+            9.408,
+            7.115,
+            8.127,
+            10.263
+          ],
+          "candidate_samples_ms": [
+            53.331,
+            53.117,
+            51.479,
+            44.354,
+            43.777,
+            55.382,
+            50.312
+          ]
+        },
+        {
+          "phase": "dirty",
+          "release_ms": 456.531,
+          "candidate_ms": 460.52,
+          "paired_change_percent": 0.2535993666724856,
+          "release_samples_ms": [
+            456.531,
+            435.003,
+            519.14,
+            447.162,
+            427.674,
+            464.088,
+            510.164
+          ],
+          "candidate_samples_ms": [
+            476.505,
+            435.204,
+            462.952,
+            448.296,
+            432.095,
+            535.826,
+            460.52
+          ]
+        },
+        {
+          "phase": "forced",
+          "release_ms": 823.372,
+          "candidate_ms": 818.723,
+          "paired_change_percent": 4.69447588696239,
+          "release_samples_ms": [
+            823.372,
+            777.393,
+            883.503,
+            785.658,
+            770.763,
+            863.542,
+            863.962
+          ],
+          "candidate_samples_ms": [
+            862.025,
+            818.723,
+            813.822,
+            789.145,
+            832.034,
+            916.826,
+            771.561
+          ]
+        },
+        {
+          "phase": "aba",
+          "release_ms": 8.656,
+          "candidate_ms": 51.916,
+          "paired_change_percent": 471.62350918663367,
+          "release_samples_ms": [
+            9.307,
+            8.509,
+            8.656,
+            8.638,
+            8.004,
+            9.224,
+            9.412
+          ],
+          "candidate_samples_ms": [
+            53.201,
+            48.357,
+            51.916,
+            46.44,
+            52.156,
+            53.312,
+            45.311
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 2.520739578001667,
+          "cpu_seconds": 1.124849
+        },
+        "candidate": {
+          "wall_seconds": 2.6208849039976485,
+          "cpu_seconds": 1.3924640000000001
+        }
+      }
+    },
+    "impact_dynamic": {
+      "valid_pairs": 7,
+      "phases": [
+        {
+          "phase": "cold",
+          "release_ms": 830.46,
+          "candidate_ms": 1663.036,
+          "paired_change_percent": 105.37068474832414,
+          "release_samples_ms": [
+            810.849,
+            839.342,
+            840.564,
+            834.348,
+            804.646,
+            830.46,
+            821.265
+          ],
+          "candidate_samples_ms": [
+            1899.859,
+            1663.036,
+            1600.98,
+            1659.298,
+            1652.507,
+            1814.803,
+            1732.001
+          ]
+        },
+        {
+          "phase": "warm",
+          "release_ms": 8.033,
+          "candidate_ms": 606.221,
+          "paired_change_percent": 7614.749999999999,
+          "release_samples_ms": [
+            8.185,
+            8.033,
+            8.383,
+            8.0,
+            7.859,
+            8.994,
+            7.714
+          ],
+          "candidate_samples_ms": [
+            656.735,
+            573.625,
+            551.49,
+            617.18,
+            614.083,
+            606.221,
+            604.586
+          ]
+        },
+        {
+          "phase": "dirty",
+          "release_ms": 457.19,
+          "candidate_ms": 804.82,
+          "paired_change_percent": 75.46652007437153,
+          "release_samples_ms": [
+            464.81,
+            440.884,
+            466.4,
+            471.148,
+            433.587,
+            455.63,
+            457.19
+          ],
+          "candidate_samples_ms": [
+            856.314,
+            814.116,
+            722.52,
+            826.707,
+            804.82,
+            761.504,
+            784.14
+          ]
+        },
+        {
+          "phase": "forced",
+          "release_ms": 823.714,
+          "candidate_ms": 1665.012,
+          "paired_change_percent": 102.30274099991013,
+          "release_samples_ms": [
+            823.714,
+            856.965,
+            818.783,
+            812.262,
+            823.915,
+            765.569,
+            828.418
+          ],
+          "candidate_samples_ms": [
+            1666.396,
+            1651.452,
+            1584.887,
+            1665.012,
+            1677.738,
+            1741.849,
+            1636.88
+          ]
+        },
+        {
+          "phase": "aba",
+          "release_ms": 8.47,
+          "candidate_ms": 606.735,
+          "paired_change_percent": 6647.296340023612,
+          "release_samples_ms": [
+            9.593,
+            10.224,
+            8.47,
+            7.84,
+            7.954,
+            9.825,
+            7.141
+          ],
+          "candidate_samples_ms": [
+            644.739,
+            637.734,
+            571.496,
+            626.113,
+            577.504,
+            605.125,
+            606.735
+          ]
+        }
+      ],
+      "process": {
+        "release": {
+          "wall_seconds": 2.57085585599998,
+          "cpu_seconds": 1.165014
+        },
+        "candidate": {
+          "wall_seconds": 5.779994527983945,
+          "cpu_seconds": 1.493407
+        }
+      }
+    }
+  }
+}
