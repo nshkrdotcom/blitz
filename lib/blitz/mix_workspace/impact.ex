@@ -254,11 +254,7 @@ defmodule Blitz.MixWorkspace.Impact do
         outputs?: true,
         reusable?: false,
         semantics: {:acquisition, :deps_get},
-        command_hash:
-          Hash.hash(
-            "command",
-            {command.command, command.args, command.cd, command.env, command.requires}
-          )
+        command_hash: command_family(command)
       }
     else
       input = observe(plan, stage, command, deadline, diagnostics?)
@@ -291,12 +287,16 @@ defmodule Blitz.MixWorkspace.Impact do
       impacted?: changed?,
       baseline_covered?: covered? and baseline?,
       baseline_available?: not is_nil(baseline),
-      command_hash:
-        Hash.hash(
-          "command",
-          {command.command, command.args, command.cd, command.env, command.requires}
-        )
+      command_hash: command_family(command)
     })
+  end
+
+  # If inputs are unknown, invalidate the matching invocation family even
+  # when equivalent child environments were expressed differently. Exact
+  # verified records still distinguish every effective input.
+  defp command_family(command) do
+    cwd = MixWorkspace.canonical_path(Path.expand(command.cd || File.cwd!()))
+    Hash.hash("command family", {command.command, command.args, cwd})
   end
 
   defp project_impact(plan, task, command, graph) do
@@ -442,7 +442,15 @@ defmodule Blitz.MixWorkspace.Impact do
     outcomes = Enum.reverse(entries, outcomes)
 
     if error do
-      Store.prune!(store)
+      # Admission-only failures never enter execute_observed/5. A worker
+      # crash may have revoked evidence before reporting its result.
+      if executed?(outcomes) or prune_requested?(opts) or
+           Enum.any?(outcomes, fn
+             {_, %Result{failure_kind: :worker_crash}} -> true
+             _ -> false
+           end),
+         do: Store.prune!(store)
+
       raise error
     end
 

@@ -25,7 +25,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
          deps_path: config.deps_path,
          lockfile: config.lockfile,
          lock: lock,
-         aliases: config.aliases
+         aliases: config.aliases,
+         input_paths: config.input_paths
        }}
     end
   rescue
@@ -69,14 +70,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
     with {:ok, names, _visited} <-
            requirements(config.deps, command, deadline, inspect?, MapSet.new([key]), []) do
-      if Enum.any?(required_packages(names, lock), &missing_package?(&1, lock, config.deps_path)),
-        do: :needed,
-        else: :ready
+      package_status(names, lock, config.deps_path, command, deadline)
     end
-  end
-
-  defp missing_package?(name, lock, deps_path) do
-    not Map.has_key?(lock, name) or not File.dir?(Path.join(deps_path, name))
   end
 
   defp missing_directory(root, command) do
@@ -123,8 +118,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end)
   end
 
-  defp dependency_requirements(%{path: nil, app: app}, _, _, _, seen, names),
-    do: {:ok, [app | names], seen}
+  defp dependency_requirements(%{path: nil} = dep, _, _, _, seen, names),
+    do: {:ok, [dep | names], seen}
 
   defp dependency_requirements(dep, command, deadline, inspect?, seen, names) do
     key = {Blitz.MixWorkspace.canonical_path(dep.path), dep.env}
@@ -144,28 +139,97 @@ defmodule Blitz.MixWorkspace.DependencyState do
     end
   end
 
-  def required_packages(names, lock), do: packages(names, lock, %{}) |> Map.keys()
+  # Use the same package materialization check for planning and evidence.
+  # Hex lock metadata supplies child names; Git lock tuples do not. Inspect
+  # only reachable Git checkouts using the existing literal configuration
+  # path, never launch an extra VM for each checkout. Unsupported closure
+  # is unknown, not an empty successful dependency graph.
+  def package_status(deps, lock, deps_path, command, deadline) do
+    packages(deps, lock, deps_path, command, deadline, MapSet.new(), :ready)
+  end
 
-  defp packages([], _lock, seen), do: seen
+  defp packages([], _, _, _, _, _, status), do: status
+  defp packages(_, _, _, _, _, _, :needed), do: :needed
 
-  defp packages([name | rest], lock, seen) do
-    if Map.has_key?(seen, name) do
-      packages(rest, lock, seen)
+  defp packages([dep | rest], lock, deps_path, command, deadline, seen, status) do
+    key = {dep.app, dep.env}
+
+    if MapSet.member?(seen, key) do
+      packages(rest, lock, deps_path, command, deadline, seen, status)
     else
-      packages(locked_children(lock[name], lock) ++ rest, lock, Map.put(seen, name, true))
+      path = Path.join(deps_path, dep.app)
+      {next, found} = package_children(lock[dep.app], path, dep, lock, command, deadline)
+      status = if found == :ready, do: status, else: found
+      packages(next ++ rest, lock, deps_path, command, deadline, MapSet.put(seen, key), status)
     end
   end
 
-  # An optional locked dependency is active only if it is selected in the lock.
-  defp locked_children({:hex, _, _, _, _, deps, _, _}, lock) when is_list(deps) do
-    for {app, _, opts} <- deps,
-        name = to_string(app),
-        not Keyword.get(opts, :optional, false) or Map.has_key?(lock, name) do
-      name
+  defp package_children(nil, _, _, _, _, _), do: {[], :needed}
+
+  defp package_children(entry, path, dep, lock, command, deadline) do
+    case File.ls(path) do
+      {:ok, []} -> {[], :needed}
+      {:ok, _} -> locked_children(entry, path, dep, lock, command, deadline)
+      {:error, :enoent} -> {[], :needed}
+      {:error, _} -> {[], :unknown}
     end
   end
 
-  defp locked_children(_, _), do: []
+  # An optional locked dependency is active only if selected in the lock.
+  defp locked_children({:hex, _, _, _, _, deps, _, _}, _, dep, lock, _, _)
+       when is_list(deps) do
+    children =
+      for {app, _, opts} <- deps,
+          name = to_string(app),
+          not Keyword.get(opts, :optional, false) or Map.has_key?(lock, name) do
+        %{app: name, env: dep.env, path: nil}
+      end
+
+    {children, :ready}
+  end
+
+  defp locked_children({:git, _, revision, opts}, path, dep, lock, command, deadline) do
+    child = %{
+      command
+      | cd: path,
+        env: List.keystore(command.env, "MIX_ENV", 0, {"MIX_ENV", dep.env})
+    }
+
+    with true <- File.exists?(Path.join(path, ".git")),
+         git when is_binary(git) <- ProcessExecution.resolve_executable("git", child),
+         {head, 0} <-
+           System.cmd(git, ["rev-parse", "HEAD"],
+             cd: path,
+             env: child.env,
+             stderr_to_stdout: true
+           ) do
+      if String.trim(head) != revision do
+        {[], :needed}
+      else
+        git_children(git, path, child, opts, deadline, lock)
+      end
+    else
+      _ -> {[], :unknown}
+    end
+  end
+
+  defp locked_children(_, _, _, _, _, _), do: {[], :unknown}
+
+  defp git_children(git, path, child, opts, deadline, lock) do
+    with false <- Enum.any?([:submodules, :sparse, :subdir], &Keyword.get(opts, &1)),
+         {_, 0} <-
+           System.cmd(git, ["diff", "--quiet", "HEAD", "--"],
+             cd: path,
+             env: child.env,
+             stderr_to_stdout: true
+           ),
+         {:ok, config} <- configuration(path, child, deadline, false),
+         true <- Enum.all?(config.deps, &is_nil(&1.path)) do
+      {Enum.reject(config.deps, &(&1.optional? and not Map.has_key?(lock, &1.app))), :ready}
+    else
+      _ -> {[], :unknown}
+    end
+  end
 
   defp configuration(root, command, deadline, inspect? \\ true) do
     if supported_context?(root, command),
@@ -416,9 +480,33 @@ defmodule Blitz.MixWorkspace.DependencyState do
         |> Enum.map(&dep_entry(&1, root, env)),
       deps_path: deps_path(root, command, Keyword.get(config, :deps_path, "deps")),
       lockfile: Path.expand(Keyword.get(config, :lockfile, "mix.lock"), root),
-      aliases: config |> Keyword.get(:aliases, []) |> Keyword.keys() |> Enum.map(&to_string/1)
+      aliases: config |> Keyword.get(:aliases, []) |> Keyword.keys() |> Enum.map(&to_string/1),
+      input_paths: input_paths(config)
     }
   end
+
+  # Only actual nondefault paths extend the established task profiles.
+  # The inspector returns this same small data contract, not arbitrary terms.
+  defp input_paths(config) do
+    %{
+      "source" =>
+        List.wrap(config[:elixirc_paths]) ++
+          List.wrap(config[:erlc_paths]) ++
+          List.wrap(config[:erlc_include_path]),
+      "config" => List.wrap(config[:config_path]),
+      "test" => List.wrap(config[:test_paths]),
+      "docs" => docs_paths(config[:docs])
+    }
+  end
+
+  defp docs_paths(docs) when is_list(docs) do
+    Enum.map(List.wrap(docs[:extras]), fn
+      {path, _} -> to_string(path)
+      path -> path
+    end)
+  end
+
+  defp docs_paths(_), do: []
 
   defp normalize_dep({app, opts}) when is_list(opts), do: {app, nil, opts}
   defp normalize_dep({app, req}), do: {app, req, []}
@@ -433,6 +521,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       app: to_string(app),
       path: if(path, do: Path.expand(to_string(path), root)),
       env: to_string(dep_env),
+      optional?: opts[:optional] == true,
       declaration: inspect({app, requirement, opts}, limit: :infinity, printable_limit: :infinity)
     }
   end
@@ -546,10 +635,23 @@ defmodule Blitz.MixWorkspace.DependencyState do
           app: to_string(app),
           path: if(path, do: Path.expand(to_string(path), root)),
           env: to_string(dep_env),
+          optional: opts[:optional] == true,
           declaration: inspect({app, req, opts}, limit: :infinity, printable_limit: :infinity)
         }
       end
+    docs = config[:docs] || []
+    extra_docs = if is_list(docs), do: Enum.map(List.wrap(docs[:extras]), fn
+      {path, _} -> to_string(path)
+      path -> path
+    end), else: []
     data = %{
+      input_paths: %{
+        source: List.wrap(config[:elixirc_paths]) ++ List.wrap(config[:erlc_paths]) ++
+          List.wrap(config[:erlc_include_path]),
+        config: List.wrap(config[:config_path]),
+        test: List.wrap(config[:test_paths]),
+        docs: extra_docs
+      },
       deps: deps,
       deps_path: Mix.Project.deps_path(),
       lockfile: Path.expand(Keyword.get(config, :lockfile, "mix.lock"), root),
@@ -571,6 +673,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
       )
 
     File.mkdir!(tmp)
+    File.chmod!(tmp, 0o700)
     response = Path.join(tmp, "response.json")
 
     try do
@@ -584,7 +687,8 @@ defmodule Blitz.MixWorkspace.DependencyState do
               "deps" => deps,
               "deps_path" => deps_path,
               "lockfile" => lockfile,
-              "aliases" => aliases
+              "aliases" => aliases,
+              "input_paths" => input_paths
             }}
            when is_list(deps) and is_binary(deps_path) and
                   is_binary(lockfile) and is_list(aliases) <- JSON.decode(bytes) do
@@ -595,15 +699,17 @@ defmodule Blitz.MixWorkspace.DependencyState do
                                  "app" => app,
                                  "path" => path,
                                  "env" => env,
+                                 "optional" => optional,
                                  "declaration" => declaration
                                }
                                when is_binary(app) and (is_nil(path) or is_binary(path)) and
                                       is_binary(env) and is_binary(declaration) ->
-               %{app: app, path: path, env: env, declaration: declaration}
+               %{app: app, path: path, env: env, optional?: optional, declaration: declaration}
              end),
            deps_path: deps_path,
            lockfile: lockfile,
-           aliases: Enum.map(aliases, fn name when is_binary(name) -> name end)
+           aliases: Enum.map(aliases, fn name when is_binary(name) -> name end),
+           input_paths: input_paths
          }}
       else
         _ -> :unknown
@@ -624,23 +730,23 @@ defmodule Blitz.MixWorkspace.DependencyState do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining > 0 do
+      args = [
+        "-e",
+        @inspect_project,
+        "--",
+        response,
+        Integer.to_string(remaining),
+        Integer.to_string(@max_response_bytes),
+        scope | command.args
+      ]
+
       port =
-        Port.open({:spawn_executable, executable}, [
+        ProcessExecution.open_noninteractive(executable, args, [
           :binary,
           :exit_status,
           :use_stdio,
           :in,
           :stderr_to_stdout,
-          {:args,
-           [
-             "-e",
-             @inspect_project,
-             "--",
-             response,
-             Integer.to_string(remaining),
-             Integer.to_string(@max_response_bytes),
-             scope | command.args
-           ]},
           {:cd, root},
           {:env, env}
         ])

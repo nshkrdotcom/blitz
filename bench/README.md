@@ -7,7 +7,13 @@ Optional Linux PSS sampling walks the process tree and reads `smaps_rollup`;
 this is a sampled lower-bound view, not cgroup-wide peak accounting. Reparented
 or very short-lived processes can be missed. CPU time is reaped child rusage.
 Record incomplete samples and do not compare sampled wall time with unsampled
-wall time. Check exit statuses, logs and process cleanup separately.
+wall time. Check exit statuses, logs and process cleanup separately. Each
+workload starts with null stdin and its own POSIX session. The independent
+`--timeout` watchdog defaults to 300 seconds and accepts a finite positive
+value. A watchdog failure records `timed_out: true`, the actual child status
+and returns 124 from the harness; it is not a valid timing sample. Detached
+or reparented workloads are not guaranteed to be contained. Use equal
+watchdog/stdin policy in both arms.
 
 `workload.exs` accepts one trusted external Elixir fixture file returning a map.
 Keep its sibling `workload_runner.exs` with it: the script delegates to the same
@@ -56,6 +62,10 @@ present the two modes as equivalent when these differences matter. The default
 workspace call remains usable on released Blitz without a newer API.
 
 Keep configuration appropriate to the tested source's documented interface.
+The driver rejects unknown Impact option keys and rejects nested runner and
+new history-limit options on the released workspace API, rather than claiming
+that released Impact honors them. Check actual invocation semantics for the
+selected revision (including dry-run and force); do not compare unlike work.
 Match command identity, prerequisites and proof, not just scenario names;
 separate unsupported contracts and invalid skips from comparable performance
 data. No adapters in product code.

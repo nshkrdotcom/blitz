@@ -83,6 +83,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without bypassing unreadable finite limits or lost required telemetry.
 - Validate benchmark fixture options, reject nonempty options in default
   workspace mode and align explicit planning's execution fail-fast default.
+  Bound the external measurement watchdog and keep its stdin noninteractive.
+- Redirect Unix command and inspector stdin through a fixed exec redirection.
+  Bound optional supervision probes and preserve queued output on timeout.
+- Normalize nested Git scope and changed-file coordinates, observe ignored
+  conventional inputs and configured source/test/config paths, and check
+  reachable pinned Git package closure before treating it as materialized.
+  Scope unknown-state revocation to a conservative command family.
+- Isolate private test fixtures outside the checkout, split independent
+  discovery/lifecycle cases, reduce pure output child-VM launches, and use
+  bounded fixture watchdogs and real peer-closure assertions where supported.
   Document planning differences instead of silently dropping options.
 - Run every ExUnit case asynchronously. Isolate tests needing VM-global
   settings in child BEAMs, reuse explicit benchmark fixture execution, and

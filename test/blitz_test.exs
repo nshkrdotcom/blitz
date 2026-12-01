@@ -1,5 +1,10 @@
 defmodule BlitzTest do
   use ExUnit.Case, async: true
+
+  setup context do
+    Blitz.TestSupport.Fixture.setup_dir(context)
+  end
+
   import ExUnit.CaptureIO
 
   alias Blitz.{Command, Error, OutputBuffer, Result}
@@ -33,8 +38,8 @@ defmodule BlitzTest do
     command =
       Command.new(
         id: "quiet",
-        command: System.find_executable("elixir"),
-        args: ["-e", ~s|IO.puts("retained")|]
+        command: "sh",
+        args: ["-c", "printf 'retained\n'"]
       )
 
     output =
@@ -48,15 +53,15 @@ defmodule BlitzTest do
     assert output == ""
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "can retain complete child output in a durable command log", %{tmp_dir: root} do
     output_path = Path.join(root, "nested/command.log")
 
     command =
       Command.new(
         id: "durable",
-        command: System.find_executable("elixir"),
-        args: ["-e", ~s|IO.puts("stdout"); IO.puts(:stderr, "stderr")|],
+        command: "sh",
+        args: ["-c", "printf 'stdout\n'; printf 'stderr\n' >&2"],
         output_path: output_path
       )
 
@@ -74,19 +79,19 @@ defmodule BlitzTest do
   end
 
   test "returns a structured error when commands fail" do
-    elixir = System.find_executable("elixir")
+    shell = System.find_executable("sh")
     cwd = System.tmp_dir!()
 
     commands = [
       Blitz.command(
         id: "ok",
-        command: elixir,
-        args: ["-e", ~s|IO.puts("ok")|]
+        command: shell,
+        args: ["-c", "printf 'ok\n'"]
       ),
       Blitz.command(
         id: "boom",
-        command: elixir,
-        args: ["-e", ~s|IO.puts("first"); IO.puts("second"); System.halt(3)|],
+        command: shell,
+        args: ["-c", "printf 'first\nsecond\n'; exit 3"],
         cd: cwd
       )
     ]
@@ -97,7 +102,7 @@ defmodule BlitzTest do
 
       assert [failure] = error.failures
       assert failure.id == "boom"
-      assert failure.command == elixir
+      assert failure.command == shell
       assert failure.cd == cwd
       assert failure.exit_code == 3
       assert failure.failure_kind == :exit
@@ -109,7 +114,7 @@ defmodule BlitzTest do
       assert message =~ "\n\n  boom\n"
       assert message =~ "exit: 3"
       assert message =~ "cwd: #{cwd}"
-      assert message =~ "cmd: #{elixir}"
+      assert message =~ "cmd: #{shell}"
       assert message =~ "duration: "
       assert message =~ "output tail:"
       assert message =~ "first"
@@ -118,13 +123,13 @@ defmodule BlitzTest do
   end
 
   test "raises on failure in bang variant" do
-    elixir = System.find_executable("elixir")
+    shell = System.find_executable("sh")
 
     command =
       Blitz.command(
         id: "boom",
-        command: elixir,
-        args: ["-e", ~s|System.halt(4)|]
+        command: shell,
+        args: ["-c", "exit 4"]
       )
 
     error =
@@ -134,21 +139,22 @@ defmodule BlitzTest do
 
     assert Exception.message(error) =~ "parallel command run failed:"
     assert Exception.message(error) =~ "exit: 4"
-    assert Exception.message(error) =~ "cmd: #{elixir}"
+    assert Exception.message(error) =~ "cmd: #{shell}"
   end
 
   test "keeps only a bounded output tail for failures" do
-    elixir = System.find_executable("elixir")
+    shell = System.find_executable("sh")
 
     command =
       Blitz.command(
         id: "tail",
-        command: elixir,
+        command: shell,
         args: [
-          "-e",
+          "-c",
           ~S"""
-          Enum.each(1..60, fn number -> IO.puts("line #{number}") end)
-          System.halt(9)
+          n=1
+          while [ "$n" -le 60 ]; do printf 'line %s\n' "$n"; n=$((n+1)); done
+          exit 9
           """
         ]
       )

@@ -38,7 +38,7 @@ defmodule Blitz.TestSupport.CommandGate do
     [port, label] = System.argv()
     {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, String.to_integer(port), [:binary, active: false])
     IO.puts(label)
-    :gen_tcp.recv(socket, 0)
+    :gen_tcp.recv(socket, 0, 30_000)
     """
 
     command =
@@ -66,10 +66,19 @@ defmodule Blitz.TestSupport.CommandGate do
   end
 
   def run({gate, _device}, fun) do
-    Task.async(fn ->
-      Process.group_leader(self(), gate)
-      fun.()
+    task =
+      Task.async(fn ->
+        Process.group_leader(self(), gate)
+        fun.()
+      end)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      ref = Process.monitor(task.pid)
+      if Process.alive?(task.pid), do: Process.exit(task.pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, _, _}, @watchdog
     end)
+
+    task
   end
 
   def starts(gate, labels) do
@@ -144,6 +153,8 @@ defmodule Blitz.TestSupport.CommandGate do
 
     receive do
       {:io_reply, ^ref, reply} -> reply
+    after
+      @watchdog -> {:error, :timeout}
     end
   end
 

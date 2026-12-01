@@ -1,6 +1,10 @@
 defmodule Blitz.TestStateTest do
   use ExUnit.Case, async: true
 
+  setup context do
+    Blitz.TestSupport.Fixture.setup_dir(context)
+  end
+
   import ExUnit.CaptureIO
 
   alias Blitz.Command
@@ -98,7 +102,7 @@ defmodule Blitz.TestStateTest do
     end)
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "pruning retains only surviving valid references and preserves audit history", %{
     tmp_dir: root
   } do
@@ -239,7 +243,7 @@ defmodule Blitz.TestStateTest do
     assert File.read!(Path.join(store.root, "commits/abc123.ndjson")) == commit_audit
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "unlimited retention and deterministic ties preserve independent histories", %{
     tmp_dir: root
   } do
@@ -298,7 +302,7 @@ defmodule Blitz.TestStateTest do
            ]
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "pruning does not continue with an assumed retention set after deletion failure", %{
     tmp_dir: root
   } do
@@ -526,12 +530,18 @@ defmodule Blitz.TestStateTest do
       end
 
       assert [%{selected: 1, skipped: 0, total: 1}] =
-               Impact.run_many!(workspace, [{:compile, []}], command_mapper: mapper)
+               Impact.run_many!(workspace, [{:compile, []}],
+                 command_mapper: mapper,
+                 runner: [announce?: false, emit_output?: false]
+               )
 
       assert_received {:mapped, "."}
 
       assert [%{selected: 0, skipped: 1, total: 1, fast_skipped?: true}] =
-               Impact.run_many!(workspace, [{:compile, []}], command_mapper: mapper)
+               Impact.run_many!(workspace, [{:compile, []}],
+                 command_mapper: mapper,
+                 runner: [announce?: false, emit_output?: false]
+               )
 
       assert_received {:mapped, "."}
     end)
@@ -556,7 +566,10 @@ defmodule Blitz.TestStateTest do
       Gate.with_gate(fn gate ->
         task =
           Gate.run(gate, fn ->
-            Impact.run_many!(workspace, [{:compile, []}, {:test, []}], command_mapper: mapper)
+            Impact.run_many!(workspace, [{:compile, []}, {:test, []}],
+              command_mapper: mapper,
+              runner: [announce?: false, emit_output?: false]
+            )
           end)
 
         %{"compile_." => root_compile, "compile_apps/alpha" => alpha_compile} =
@@ -633,17 +646,28 @@ defmodule Blitz.TestStateTest do
       mapper = recording_command_mapper(log_path)
       task_specs = ci_task_specs_with_root_test_split()
 
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
+      seed_clean_baseline!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
+
       File.rm!(log_path)
 
       File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
 
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
+      Impact.run_many!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
 
       assert read_executions(log_path) == [%{task: "docs", project: "apps/demo"}]
 
       File.rm!(log_path)
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
+
+      Impact.run_many!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
 
       assert read_executions(log_path) == []
     end)
@@ -661,12 +685,19 @@ defmodule Blitz.TestStateTest do
       mapper = recording_command_mapper(log_path)
       task_specs = ci_task_specs_with_root_test_split()
 
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
+      seed_clean_baseline!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
+
       File.rm!(log_path)
 
       File.write!(Path.join(root, "apps/demo/README.md"), "# Demo\n\nAfter\n")
 
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
+      Impact.run_many!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
 
       assert read_executions(log_path) == [%{task: "docs", project: "apps/demo"}]
     end)
@@ -754,7 +785,11 @@ defmodule Blitz.TestStateTest do
       mapper = recording_command_mapper(log_path)
       task_specs = ci_task_specs_with_root_test_split()
 
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
+      seed_clean_baseline!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
+
       File.rm!(log_path)
 
       File.write!(Path.join(root, "apps/alpha/lib/apps_alpha.ex"), """
@@ -763,7 +798,10 @@ defmodule Blitz.TestStateTest do
       end
       """)
 
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
+      Impact.run_many!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
 
       executions = read_executions(log_path)
 
@@ -848,7 +886,11 @@ defmodule Blitz.TestStateTest do
       mapper = recording_command_mapper(log_path)
       task_specs = ci_task_specs_with_root_test_split()
 
-      seed_clean_baseline!(workspace, task_specs, command_mapper: mapper)
+      seed_clean_baseline!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
+
       File.rm!(log_path)
 
       File.write!(
@@ -856,7 +898,10 @@ defmodule Blitz.TestStateTest do
         mix_project_source("apps/alpha", "[]", "0.1.1")
       )
 
-      Impact.run_many!(workspace, task_specs, command_mapper: mapper)
+      Impact.run_many!(workspace, task_specs,
+        command_mapper: mapper,
+        runner: [announce?: false, emit_output?: false]
+      )
 
       executions = read_executions(log_path)
 
@@ -1176,19 +1221,55 @@ defmodule Blitz.TestStateTest do
     ]
   end
 
-  defp with_tmp_workspace(fun) do
-    root =
-      System.tmp_dir!()
-      |> Path.join("blitz_test_state_#{System.pid()}_#{System.unique_integer([:positive])}")
+  @tag :private_dir
+  test "Git hints and changed paths respect tracked and ignored nested scopes", %{tmp_dir: root} do
+    alias Blitz.TestState.Git
+    tracked = Path.join(root, "tracked")
+    ignored = Path.join(root, "ignored")
+    File.mkdir_p!(tracked)
+    File.mkdir_p!(ignored)
+    File.write!(Path.join(root, ".gitignore"), "ignored/\n")
+    File.write!(Path.join(tracked, "old.ex"), "old")
+    File.write!(Path.join(ignored, "mix.exs"), "# ignored project")
+    git!(root, ["init"])
+    git!(root, ["add", "."])
 
-    File.mkdir!(root)
+    git!(root, [
+      "-c",
+      "user.name=Blitz",
+      "-c",
+      "user.email=blitz@example.test",
+      "commit",
+      "-m",
+      "initial"
+    ])
 
-    try do
-      fun.(root)
-    after
-      File.rm_rf!(root)
-    end
+    base = git!(root, ["rev-parse", "HEAD"]) |> String.trim()
+
+    assert %{repo?: true, dirty?: false} = Git.metadata(tracked)
+    assert %{repo?: false, commit: nil} = Git.metadata(ignored)
+    assert :unknown = Git.changed_files(ignored)
+    File.rm!(Path.join(tracked, "old.ex"))
+    File.write!(Path.join(tracked, "new.ex"), "new")
+    assert {:ok, ["new.ex", "old.ex"]} = Git.changed_files(tracked)
+    git!(root, ["add", "-A"])
+
+    git!(root, [
+      "-c",
+      "user.name=Blitz",
+      "-c",
+      "user.email=blitz@example.test",
+      "commit",
+      "-m",
+      "changed"
+    ])
+
+    assert {:ok, ["new.ex", "old.ex"]} = Git.changed_files(tracked, base: base, head: "HEAD")
+    git!(ignored, ["init"])
+    assert %{repo?: true} = Git.metadata(ignored)
   end
+
+  defp with_tmp_workspace(fun), do: Blitz.TestSupport.Fixture.with_dir(fun)
 
   defp create_mix_project!(workspace_root, relative_path, opts \\ []) do
     project_root =
@@ -1251,7 +1332,11 @@ defmodule Blitz.TestStateTest do
   end
 
   defp seed_clean_baseline!(workspace, task_specs \\ ci_task_specs(), opts \\ []) do
-    opts = Keyword.put_new(opts, :command_mapper, &noop_command/1)
+    opts =
+      opts
+      |> Keyword.put_new(:command_mapper, &noop_command/1)
+      |> Keyword.put_new(:runner, announce?: false, emit_output?: false)
+
     Impact.run_many!(workspace, task_specs, opts)
   end
 
@@ -1337,11 +1422,7 @@ defmodule Blitz.TestStateTest do
     git!(root, ["commit", "-m", "initial"])
   end
 
-  defp git!(root, args) do
-    {output, status} = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
-    assert status == 0, output
-    output
-  end
+  defp git!(root, args), do: Blitz.TestSupport.Fixture.git!(root, args)
 
   defp module_name(relative_path) do
     relative_path

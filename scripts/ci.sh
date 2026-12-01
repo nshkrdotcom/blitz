@@ -5,6 +5,7 @@ asdf current
 elixir --version
 mix format --check-formatted
 mix compile --warnings-as-errors
+MIX_ENV=test mix compile --warnings-as-errors
 mix test --warnings-as-errors
 mix credo --strict
 mix dialyzer

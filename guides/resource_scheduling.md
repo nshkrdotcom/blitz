@@ -91,7 +91,14 @@ separate sessions or process groups can escape group cleanup. Do not use Blitz
 as a sandbox or service supervisor; ordinary build/test commands should finish
 their own subprocesses. Without the optional GNU tools, unlimited commands
 execute directly through an OTP port. Closing that port is not a guarantee
-of OS-process termination. An unexpected worker death stops new admission for
+of OS-process termination. On Unix both commands and Mix inspectors start
+with stdin redirected to `/dev/null` by a fixed `/bin/sh` exec redirection;
+argv is passed as separate arguments, never interpolated into shell code.
+This is a POSIX-host contract, not a verified Windows EOF guarantee. The
+system shell can normalize environment entries (notably PWD and names that
+are not shell identifiers), and exec-format errors can appear as child exits.
+Ordinary named environment overrides and removals are still passed to the port.
+An unexpected worker death stops new admission for
 the invocation because its external workload may have survived.
 
 Blitz prints machine capacity, labeled starts and finishes, and elapsed progress
@@ -99,6 +106,12 @@ at ten-second intervals. Quiet options disable the corresponding output; an
 optional per-command file retains original combined stdout/stderr bytes. Memory
 output retains the last 50 lines and truncates overlong individual lines. This
 bounds retained diagnostics, not all in-flight port messages or IO buffers.
+Use a distinct output path for each overlapping command; shared paths are not
+coordinated. A blocked output sink can delay BEAM-side deadline handling;
+queued output is drained after termination, but this is not an I/O deadline.
+Optional GNU tool probes and signaling attempts are bounded; a failed signal
+is not proof of external process termination. Resource telemetry describes
+visible host/cgroup limits, not hidden ancestors or enforced per-job quotas.
 
 ## Performance and scope
 

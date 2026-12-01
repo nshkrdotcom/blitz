@@ -45,3 +45,8 @@ semantics when exercising the optional
 inherited-environment scope. Keep memory admission conservative when telemetry
 is uncertain; measure idle waits and utilization rather than relaxing safety
 simply to obtain a better benchmark.
+
+Use identical null-input and watchdog policy in both measured arms. Retain
+raw per-run JSON/logs, exact command and work/skip assertions, toolchain and
+fixture identity. Treat a harness timeout, different effective environment or
+unsupported released option as a failed comparison, not a speed result.

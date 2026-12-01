@@ -421,7 +421,7 @@ defmodule Blitz.MixWorkspaceTest do
       )
 
       {output, 0} =
-        System.cmd(
+        Blitz.TestSupport.IsolatedVM.command(
           "mix",
           [
             "run",
@@ -477,19 +477,7 @@ defmodule Blitz.MixWorkspaceTest do
     ]
   end
 
-  defp with_tmp_workspace(fun) do
-    root =
-      System.tmp_dir!()
-      |> Path.join("blitz_workspace_#{System.pid()}_#{System.unique_integer([:positive])}")
-
-    File.mkdir!(root)
-
-    try do
-      fun.(root)
-    after
-      File.rm_rf!(root)
-    end
-  end
+  defp with_tmp_workspace(fun), do: Blitz.TestSupport.Fixture.with_dir(fun)
 
   defp create_mix_project!(workspace_root, relative_path, opts \\ []) do
     project_root =

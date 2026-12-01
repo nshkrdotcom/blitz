@@ -8,13 +8,7 @@ defmodule Blitz.ImpactTest do
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
   setup do
-    base =
-      Path.join(
-        System.tmp_dir!(),
-        "blitz-impact-#{System.pid()}-#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir!(base)
+    base = Blitz.TestSupport.Fixture.create_dir!()
 
     root = Path.join(base, "workspace")
     for path <- ["a", "b", "../external", "../leaf"], do: project(root, path)

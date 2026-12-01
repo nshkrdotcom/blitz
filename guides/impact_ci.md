@@ -123,15 +123,35 @@ may keep only the fields needed for evidence. `only_projects` and
 - Dependency-sensitive tasks include transitive local dependency sources and
   resolved materialized dependency contents. Paths outside the configured
   workspace are also observed, not silently omitted.
-- Formatter and Credo source profiles stay local; lock and materialized tooling
-  inputs are included. Declare any custom imported/plugin source inputs not
-  represented by the conventional profile.
+- Conventional compiler, test and configuration trees include ignored files
+  that Mix can consume. Discovered nondefault source/test/config paths and
+  docs extras extend the relevant profiles. Additional imports outside those
+  paths and arbitrary task-specific scripts still need explicit inputs.
+- Literal formatter globs and data-only Credo selectors extend their profiles;
+  configured tooling can include path-dependency code. Unresolved dynamic
+  selectors, alternate config flags and formatter subdirectories do not prove
+  reusable evidence. Declare additional external custom check/plugin inputs.
+- Reachable pinned Git Mix packages use literal declaration and checkout
+  checks, including their transitive locked children. A proven missing or
+  wrong pin can trigger acquisition; dirty, unsupported or unresolved closure
+  cannot prove materialization. This is not a universal SCM validity verifier.
 
 Root workspace invalidators and source-selection overlays participate in the
 identity. `impact_policy` supports `workspace_invalidators`,
 `aggregate_docs_projects` and acquisition lockfile behavior. Base/head and
 explicit changed files describe impact, but exact current evidence is the
-skip authority, not the Git diff alone.
+skip authority, not the Git diff alone. Git diff paths are workspace-relative;
+ignored nested projects cannot inherit a clean-manifest hint from an enclosing
+repository that does not represent them. A tracked nested scope still works.
+A real manifest mismatch can require a new ready observation; terminal proof
+remains independent.
+
+Impact stops at a failed batch boundary even when nested runner `fail_fast?`
+is false; false permits independent commands inside that batch. Distinct
+mapped IDs sharing a writable cwd/build/deps location must still be safe to
+overlap. The store lock is cooperative, not workspace-wide process isolation.
+Inspected dry-runs execute trusted project configuration in a child and may
+therefore have project-code side effects; they do not execute planned tasks.
 
 ## Optional task contracts
 

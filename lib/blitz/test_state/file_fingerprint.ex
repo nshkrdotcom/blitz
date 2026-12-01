@@ -7,7 +7,7 @@ defmodule Blitz.TestState.FileFingerprint do
 
   # Read each source file once per observation; the task profiles share the
   # same content digests rather than rereading each file for every category.
-  def project(root, project_path, store \\ nil) do
+  def project(root, project_path, store \\ nil, configured \\ %{}) do
     directory = Blitz.MixWorkspace.canonical_path(Path.expand(project_path, root))
     store = if store, do: Blitz.MixWorkspace.canonical_path(store)
     {files, listed?} = project_files(directory, store)
@@ -20,23 +20,66 @@ defmodule Blitz.TestState.FileFingerprint do
       Map.put_new_lazy(entries, "mix.lock", fn -> entry(Path.join(directory, "mix.lock")) end)
 
     {after_files, after_listed?} = project_files(directory, store)
+    extra = configured_inputs(directory, store, configured)
 
     %{
       project_path: project_path,
+      entries: entries,
       known?:
         listed? and after_listed? and files == after_files and
-          Enum.all?(entries, fn {_, value} -> known?(value) end),
-      files_hash: hash_entries(entries, fn _ -> true end),
-      source_hash: hash_entries(entries, &source_file?/1),
-      test_hash: hash_entries(entries, &test_file?/1),
-      docs_hash: hash_entries(entries, &docs_file?/1),
-      format_hash: hash_entries(entries, &format_file?/1),
-      credo_hash: hash_entries(entries, &credo_file?/1),
-      config_hash: hash_entries(entries, &config_file?/1),
+          Enum.all?(entries, fn {_, value} -> known?(value) end) and
+          Enum.all?(Map.values(extra), fn paths -> Enum.all?(paths, &known?(elem(&1, 1))) end),
+      files_hash: Hash.hash("project files", {hash_entries(entries, fn _ -> true end), extra}),
+      source_hash: profile_hash(entries, &source_file?/1, extra["source"]),
+      test_hash: profile_hash(entries, &test_file?/1, extra["test"]),
+      docs_hash: profile_hash(entries, &docs_file?/1, extra["docs"]),
+      format_hash: profile_hash(entries, &format_file?/1, extra["source"] ++ extra["test"]),
+      credo_hash: profile_hash(entries, &credo_file?/1, extra["source"] ++ extra["test"]),
+      config_hash: profile_hash(entries, &config_file?/1, extra["config"]),
       mix_exs_hash: Hash.hash("mix.exs", entries["mix.exs"]),
       mix_lock_hash: Hash.hash("mix.lock", entries["mix.lock"])
     }
   end
+
+  defp configured_inputs(directory, store, configured) do
+    defaults = %{
+      "source" => ["lib", "src", "include"],
+      "test" => ["test"],
+      "config" => ["config/config.exs"],
+      "docs" => []
+    }
+
+    Map.new(defaults, fn {profile, conventional} ->
+      paths = Map.get(configured, profile, [])
+      paths = if profile == "config", do: config_paths(paths, directory), else: paths
+      conventional = Enum.map(conventional, &Path.expand(&1, directory))
+
+      extra =
+        paths
+        |> Enum.map(&Path.expand(&1, directory))
+        |> Enum.uniq()
+        |> Enum.reject(&(&1 in conventional))
+        |> Enum.sort()
+        |> Enum.map(&{&1, path_state(&1, store)})
+
+      {profile, extra}
+    end)
+  end
+
+  defp config_paths(paths, directory) do
+    Enum.map(paths, fn path ->
+      expanded = Path.expand(path, directory)
+      parent = Path.dirname(expanded)
+
+      if String.starts_with?(parent, directory <> "/") and
+           parent != Path.join(directory, "config"),
+         do: parent,
+         else: expanded
+    end)
+  end
+
+  defp profile_hash(entries, predicate, extra),
+    do: Hash.hash("profile", {hash_entries(entries, predicate), extra})
 
   # Explicit inputs and materialized dependencies may include generated
   # content. Only repository metadata is excluded in that case.
@@ -73,11 +116,40 @@ defmodule Blitz.TestState.FileFingerprint do
         # repository. Observe its filesystem rather than hashing an empty list.
         if File.regular?(Path.join(directory, "mix.exs")) and "mix.exs" not in files,
           do: walk(directory, "", store),
-          else: {files, true}
+          else: conventional_files(directory, store, files)
 
       :unknown ->
         walk(directory, "", store)
     end
+  end
+
+  # Git ignore rules do not define compiler/test inputs. Include ignored
+  # files inside conventional input trees, but not generated output trees
+  # or separate nested Mix projects. Preserve Git selection elsewhere.
+  defp conventional_files(root, store, files) do
+    Enum.reduce(["lib", "src", "include", "priv", "config", "test"], {files, true}, fn
+      dir, {acc, known?} ->
+        path = Path.join(root, dir)
+
+        case File.lstat(path) do
+          {:ok, %{type: :directory}} ->
+            {more, listed?} = walk_project_dir(root, dir, path, store)
+            {more ++ acc, known? and listed?}
+
+          {:ok, _} ->
+            {[dir | acc], known?}
+
+          {:error, :enoent} ->
+            {acc, known?}
+
+          {:error, _} ->
+            {acc, false}
+        end
+    end)
+    |> then(fn {paths, known?} ->
+      configs = Enum.filter([".formatter.exs", ".credo.exs"], &File.exists?(Path.join(root, &1)))
+      {Enum.sort(Enum.uniq(paths ++ configs)), known?}
+    end)
   end
 
   defp walk(root, relative, store) do
@@ -98,7 +170,8 @@ defmodule Blitz.TestState.FileFingerprint do
     child = if relative == "", do: name, else: Path.join(relative, name)
     path = Path.join(root, child)
 
-    if name in @generated or inside?(path, store) do
+    if (relative == "" and name in @generated) or name in [".git", ".blitz"] or
+         inside?(path, store) do
       {files, known?}
     else
       case File.lstat(path) do
@@ -238,14 +311,16 @@ defmodule Blitz.TestState.FileFingerprint do
   defp excluded?(path), do: Enum.any?(Path.split(path), &(&1 in @generated))
 
   defp source_file?(path),
-    do: String.starts_with?(path, ["lib/", "src/", "priv/", "config/"]) or path == "mix.exs"
+    do:
+      String.starts_with?(path, ["lib/", "src/", "include/", "priv/", "config/"]) or
+        path == "mix.exs"
 
   defp test_file?(path), do: String.starts_with?(path, "test/")
 
   defp docs_file?(path),
     do: String.ends_with?(path, ".md") or String.starts_with?(path, ["guides/", "docs/"])
 
-  defp format_file?(path), do: String.ends_with?(path, [".ex", ".exs"])
+  defp format_file?(path), do: String.ends_with?(path, [".ex", ".exs", ".eex", ".heex", ".leex"])
   defp credo_file?(path), do: String.ends_with?(path, [".ex", ".exs"])
 
   defp config_file?(path),

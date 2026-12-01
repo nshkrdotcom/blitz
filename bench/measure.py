@@ -6,9 +6,11 @@ and unsampled wall measurements. Uses only Python's standard library.
 """
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import resource
+import signal
 import subprocess
 import time
 
@@ -56,6 +58,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True,
                         help='new file stem for .json and .log')
     parser.add_argument('--cwd', type=Path, default=Path.cwd())
+    parser.add_argument('--timeout', type=float, default=300.0,
+                        help='finite workload watchdog in seconds (default 300)')
     parser.add_argument('--pss-interval', type=float, default=None,
                         help='sample Linux process-tree PSS every N seconds')
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -65,8 +69,11 @@ def main():
         command = command[1:]
     if not command:
         parser.error('supply a command after --')
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error('timeout must be finite and positive')
     if args.pss_interval is not None:
-        if args.pss_interval <= 0 or not Path('/proc/self/smaps_rollup').exists():
+        if (not math.isfinite(args.pss_interval) or args.pss_interval <= 0
+                or not Path('/proc/self/smaps_rollup').exists()):
             parser.error('PSS sampling requires Linux smaps_rollup and a positive interval')
     log_path = Path(str(args.output) + '.log')
     json_path = Path(str(args.output) + '.json')
@@ -77,26 +84,43 @@ def main():
     peak = None
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic()
+    timed_out = False
+    deadline = started + args.timeout
     with log_path.open('xb') as log:
-        with subprocess.Popen(command, cwd=args.cwd, stdout=log, stderr=subprocess.STDOUT) as child:
-            if args.pss_interval is None:
-                code = child.wait()
-            else:
+        with subprocess.Popen(command, cwd=args.cwd, stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT,
+                              start_new_session=True) as child:
+            try:
                 while child.poll() is None:
-                    t = time.monotonic() - started
-                    total, count, missing = pss_kib(child.pid)
-                    samples.append({'seconds': t, 'pss_kib': total, 'read': count, 'missing': missing})
-                    if count:
-                        peak = max(peak or 0, total)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    interval = remaining
+                    if args.pss_interval is not None:
+                        t = time.monotonic() - started
+                        total, count, missing = pss_kib(child.pid)
+                        samples.append({'seconds': t, 'pss_kib': total,
+                                        'read': count, 'missing': missing})
+                        if count:
+                            peak = max(peak or 0, total)
+                        interval = min(args.pss_interval, max(0, deadline - time.monotonic()))
                     try:
-                        child.wait(timeout=args.pss_interval)
+                        child.wait(timeout=interval)
                     except subprocess.TimeoutExpired:
                         continue
-                code = child.wait()
+            finally:
+                if child.poll() is None or timed_out:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            code = child.wait()
     elapsed = time.monotonic() - started
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     result = {'command': command, 'cwd': str(args.cwd.resolve()), 'host': list(os.uname()),
               'exit_code': code, 'wall_seconds': elapsed,
+              'stdin': 'devnull', 'timeout_seconds': args.timeout, 'timed_out': timed_out,
               'child_user_seconds': after.ru_utime - before.ru_utime,
               'child_system_seconds': after.ru_stime - before.ru_stime,
               'pss_interval': args.pss_interval, 'sampled_peak_pss_kib': peak,
@@ -105,7 +129,7 @@ def main():
         json.dump(result, handle, indent=2)
         handle.write('\n')
     print(json_path)
-    return code if code >= 0 else 128 - code
+    return 124 if timed_out else (code if code >= 0 else 128 - code)
 
 
 if __name__ == '__main__':

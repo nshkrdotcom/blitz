@@ -2,6 +2,11 @@ Code.require_file("../../bench/workload_runner.exs", __DIR__)
 
 defmodule Blitz.BenchmarkWorkloadTest do
   use ExUnit.Case, async: true
+
+  setup context do
+    Blitz.TestSupport.Fixture.setup_dir(context)
+  end
+
   import ExUnit.CaptureIO
 
   alias Blitz.Bench.Workload
@@ -9,7 +14,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
   @driver Path.expand("../../bench/workload.exs", __DIR__)
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "default workspace runs work and rejects options before work", %{tmp_dir: root} do
     config = fixture!(root, ["ok"])
 
@@ -24,7 +29,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
     assert File.read!(marker(root, "ok")) == "run\n"
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "explicit planning honors memory limits and output controls", %{tmp_dir: root} do
     config = fixture!(root, ["ok"]) |> Map.put(:mode, :workspace_plan)
     constrained = Keyword.put(@runner, :budget, cpu: 1, memory_mib: 1)
@@ -43,7 +48,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
     refute output =~ "==> ok:"
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "explicit planning defaults to fail-fast and honors false", %{tmp_dir: root} do
     config = fixture!(root, ["fail", "ok"]) |> Map.put(:mode, :workspace_plan)
 
@@ -58,7 +63,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
     assert File.read!(marker(root, "ok")) == "run\n"
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "every workload mode rejects malformed option structures before execution", %{
     tmp_dir: root
   } do
@@ -73,7 +78,18 @@ defmodule Blitz.BenchmarkWorkloadTest do
     refute File.exists?(marker(root, "ok"))
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
+  test "unknown Impact benchmark options fail before work", %{tmp_dir: root} do
+    config = fixture!(root, ["ok"]) |> Map.put(:mode, :impact)
+
+    assert_raise ArgumentError, fn ->
+      run_driver(root, %{config | opts: [not_an_option: true]})
+    end
+
+    refute File.exists?(marker(root, "ok"))
+  end
+
+  @tag :private_dir
   test "raw options and Impact invocation options reach their real execution paths", %{
     tmp_dir: root
   } do
@@ -104,7 +120,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
     assert File.read!(marker(root, "ok")) == "run\nrun\n"
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "script entry point accepts a fixture without changing the test VM argv", %{tmp_dir: root} do
     marker = Path.join(root, "entry-ran")
     fixture = Path.join(root, "entry.exs")
@@ -124,7 +140,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
     File.write!(fixture, inspect(config, limit: :infinity, printable_limit: :infinity))
     vm = Blitz.TestSupport.IsolatedVM
     original = System.argv()
-    {output, 0} = System.cmd(vm.executable(), vm.args([@driver, fixture]), stderr_to_stdout: true)
+    {output, 0} = vm.command(vm.executable(), vm.args([@driver, fixture]))
     assert output =~ "WORKLOAD_US="
     assert File.read!(marker) == "ok"
     assert System.argv() == original

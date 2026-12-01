@@ -29,7 +29,7 @@ defmodule Blitz.ProcessExecution do
     with {:unix, _} <- :os.type(),
          timeout when is_binary(timeout) <- timeout,
          kill when is_binary(kill) <- kill,
-         {version, 0} <- System.cmd(timeout, ["--version"], stderr_to_stdout: true),
+         {version, 0} <- helper_command(timeout, ["--version"]),
          true <- String.contains?(version, "GNU coreutils") do
       {timeout, kill}
     else
@@ -142,7 +142,7 @@ defmodule Blitz.ProcessExecution do
 
     try do
       {program, args} = invocation(executable, command.args, options)
-      port = Port.open({:spawn_executable, program}, port_options(command, args, options))
+      port = open_noninteractive(program, args, port_options(command, options))
       {:ok, port, buffer}
     rescue
       error ->
@@ -160,7 +160,7 @@ defmodule Blitz.ProcessExecution do
     {timeout, ["--kill-after=1s", seconds, executable | args]}
   end
 
-  defp port_options(command, args, options) do
+  defp port_options(command, options) do
     env =
       Enum.map(child_env(command, options), fn {key, value} ->
         {to_charlist(key), if(is_nil(value), do: false, else: to_charlist(value))}
@@ -172,11 +172,61 @@ defmodule Blitz.ProcessExecution do
       :use_stdio,
       :in,
       :stderr_to_stdout,
-      {:args, args},
       {:env, env}
     ]
 
     if command.cd, do: [{:cd, Path.absname(command.cd)} | opts], else: opts
+  end
+
+  # A read-only OTP port does not redirect fd 0 on Unix. A bidirectional
+  # port would instead leave an open input pipe. Use a fixed POSIX exec
+  # redirection; the resolved executable and each argument remain separate.
+  # The shell replaces itself, including when the executable is GNU timeout.
+  @doc false
+  def open_noninteractive(program, args, opts) do
+    {program, args} =
+      case :os.type() do
+        {:unix, _} -> {"/bin/sh", ["-c", ~S(exec "$@" </dev/null), "blitz", program | args]}
+        _ -> {program, args}
+      end
+
+    Port.open({:spawn_executable, program}, [{:args, args} | opts])
+  end
+
+  # Optional tool detection and signaling must not wait indefinitely on a
+  # broken PATH helper. Only small diagnostic output is needed here.
+  defp helper_command(program, args) do
+    port =
+      open_noninteractive(program, args, [
+        :binary,
+        :exit_status,
+        :use_stdio,
+        :in,
+        :stderr_to_stdout
+      ])
+
+    try do
+      helper_result(port, now() + 2_000, "")
+    after
+      close_port(port)
+    end
+  end
+
+  defp helper_result(port, deadline, output) do
+    remaining = max(deadline - now(), 0)
+
+    receive do
+      {^port, {:data, bytes}} when byte_size(output) + byte_size(bytes) <= 65_536 ->
+        if remaining > 0, do: helper_result(port, deadline, output <> bytes), else: :unknown
+
+      {^port, {:exit_status, status}} ->
+        {output, status}
+
+      {^port, {:data, _}} ->
+        :unknown
+    after
+      remaining -> :unknown
+    end
   end
 
   # Preserve Mix's interactive ANSI presentation without replacing the requested
@@ -200,7 +250,15 @@ defmodule Blitz.ProcessExecution do
 
     try do
       {status, buffer} = collect(port, buffer, deadline)
-      if status == :timeout, do: terminate(port, options.group)
+
+      buffer =
+        if status == :timeout do
+          terminate(port, options.group)
+          drain_output(port, buffer)
+        else
+          buffer
+        end
+
       tail = buffer |> OutputBuffer.flush() |> OutputBuffer.tail()
 
       case status do
@@ -277,13 +335,13 @@ defmodule Blitz.ProcessExecution do
   defp kill_group(kill, pid) do
     # Signal only the isolated group established by GNU timeout. If the
     # wrapper has not established its group yet, stop its direct PID as well.
-    case System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true) do
+    case helper_command(kill, ["-KILL", "--", "-#{pid}"]) do
       {_, 0} ->
         :ok
 
       _ ->
-        _ = System.cmd(kill, ["-KILL", "--", "#{pid}"], stderr_to_stdout: true)
-        _ = System.cmd(kill, ["-KILL", "--", "-#{pid}"], stderr_to_stdout: true)
+        _ = helper_command(kill, ["-KILL", "--", "#{pid}"])
+        _ = helper_command(kill, ["-KILL", "--", "-#{pid}"])
         :ok
     end
   rescue

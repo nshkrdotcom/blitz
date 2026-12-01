@@ -98,10 +98,18 @@ defmodule Blitz.MixWorkspace.ProjectState do
         :writer -> :unknown
       end
 
-    state = FileFingerprint.project(root, ".", context.store.root)
+    configured =
+      case discovery do
+        {:ok, observed} -> observed.input_paths
+        :unknown -> %{}
+      end
+
+    state = FileFingerprint.project(root, ".", context.store.root, configured)
+
+    {profile_inputs, tooling_deps?} = tooling_inputs(command, profile, state, context.store)
 
     {dependency, graph, dependency_known?, materialized?} =
-      dependencies(context, command, profile, state, discovery)
+      dependencies(context, command, profile, state, discovery, tooling_deps?)
 
     inputs = additional_inputs(context.workspace, command, config, context.store)
     tools = toolchain(command, env)
@@ -116,6 +124,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
         context.project_paths
       )
 
+    project_inputs = task_inputs(state, profile)
+
     identity = %{
       project: command.id,
       task: task,
@@ -125,21 +135,22 @@ defmodule Blitz.MixWorkspace.ProjectState do
       requires: command.requires,
       required_outputs: config.required_outputs,
       semantics: {semantics, config.evidence, config.env_inputs},
-      project_inputs: task_inputs(state, profile),
+      project_inputs: project_inputs,
       dependency_inputs: dependency,
       additional_inputs: inputs,
+      tooling_inputs: profile_inputs,
       aggregate_docs: aggregate,
       tools: tools
     }
 
     known? =
       state.known? and dependency_known? and known_inputs?(inputs) and
-        known_inputs?(aggregate) and tools != :unknown
+        known_inputs?(aggregate) and material_known?(profile_inputs) and tools != :unknown
 
     %{
       hash: Hash.hash("task inputs", identity),
       project_task_hash:
-        Hash.hash("project task", {task_inputs(state, profile), dependency, inputs, aggregate}),
+        Hash.hash("project task", {project_inputs, dependency, inputs, profile_inputs, aggregate}),
       env_hash: identity.env,
       graph: graph,
       known?: known?,
@@ -226,11 +237,12 @@ defmodule Blitz.MixWorkspace.ProjectState do
     Map.new(Enum.uniq(required ++ present), &{&1, Map.get(env, &1)})
   end
 
-  defp dependencies(_context, _command, _task, _state, :unknown),
+  defp dependencies(_context, _command, _task, _state, :unknown, _),
     do: {:unknown, %{}, false, false}
 
-  # Format and Credo use their task profiles without traversing path dependencies.
-  defp dependencies(context, _command, task, _state, {:ok, observed})
+  # Conventional local format/Credo tasks do not depend on all path sources.
+  # Configured tooling may import code from those dependencies.
+  defp dependencies(context, command, task, _state, {:ok, observed}, false)
        when task in [:format, :credo] do
     material = materialized_inputs(observed, task, context.store)
 
@@ -239,10 +251,11 @@ defmodule Blitz.MixWorkspace.ProjectState do
        declarations: observed.declarations,
        lock: observed.lock,
        materialized: material
-     }, %{}, material_known?(material), materialized?(observed.declarations, observed)}
+     }, %{}, material_known?(material),
+     materialized?(observed.declarations, observed, command, context.deadline)}
   end
 
-  defp dependencies(context, command, task, state, {:ok, observed}) do
+  defp dependencies(context, command, task, state, {:ok, observed}, _tooling_deps?) do
     material = materialized_inputs(observed, task, context.store)
     first = {command.cd, command, {:ok, observed}, state, true}
 
@@ -250,7 +263,9 @@ defmodule Blitz.MixWorkspace.ProjectState do
       closure([first], {%{}, %{}, true, []}, task, context)
 
     # All path nodes share the consuming project's locked package resolution.
-    materialized? = is_list(declarations) and materialized?(declarations, observed)
+    materialized? =
+      is_list(declarations) and materialized?(declarations, observed, command, context.deadline)
+
     policy = context.opts[:impact_policy] || []
 
     lock_identity =
@@ -298,7 +313,11 @@ defmodule Blitz.MixWorkspace.ProjectState do
       {:ok, observed} ->
         children = for dep <- observed.declarations, dep.path, do: dep
         declarations = if is_list(declarations), do: observed.declarations ++ declarations
-        state = initial_state || FileFingerprint.project(path, ".", context.store.root)
+
+        state =
+          initial_state ||
+            FileFingerprint.project(path, ".", context.store.root, observed.input_paths)
+
         node = dependency_node(state, observed, task, selected?)
         project = Path.relative_to(path, root)
         edges = Enum.map(children, &Path.relative_to(&1.path, root))
@@ -330,17 +349,20 @@ defmodule Blitz.MixWorkspace.ProjectState do
      observed.deps_path, observed.lockfile}
   end
 
-  defp materialized?(deps, resolution) do
+  defp materialized?(deps, resolution, command, deadline) do
     paths_present? =
       deps |> Enum.map(& &1.path) |> Enum.uniq() |> Enum.all?(&(is_nil(&1) or File.dir?(&1)))
 
-    names = for dep <- deps, is_nil(dep.path), do: dep.app
-    required = DependencyState.required_packages(names, resolution.lock)
+    packages = Enum.filter(deps, &is_nil(&1.path))
 
     paths_present? and
-      Enum.all?(required, fn name ->
-        Map.has_key?(resolution.lock, name) and File.dir?(Path.join(resolution.deps_path, name))
-      end)
+      DependencyState.package_status(
+        packages,
+        resolution.lock,
+        resolution.deps_path,
+        command,
+        deadline
+      ) == :ready
   end
 
   defp materialized_inputs(_resolution, :deps_get, _store), do: []
@@ -379,6 +401,118 @@ defmodule Blitz.MixWorkspace.ProjectState do
   defp task_inputs(state, :deps_get), do: Map.take(state, [:mix_exs_hash, :config_hash])
   defp task_inputs(state, _), do: Map.take(state, [:files_hash, :mix_exs_hash, :mix_lock_hash])
 
+  defp tooling_inputs(command, :format, state, store) do
+    path = Path.join(command.cd, ".formatter.exs")
+
+    if Enum.any?(command.args, &String.starts_with?(&1, ["--dot-formatter", "--stdin-filename"])) do
+      unknown_tooling(path)
+    else
+      case File.read(path) do
+        {:error, :enoent} ->
+          {glob_inputs(command.cd, formatter_args(command), state, store), false}
+
+        {:ok, source} ->
+          formatter_inputs(command, state, store, source)
+
+        {:error, _} ->
+          unknown_tooling(path)
+      end
+    end
+  end
+
+  defp tooling_inputs(command, :credo, state, store) do
+    path = Path.join(command.cd, ".credo.exs")
+
+    if Enum.any?(command.args, &String.starts_with?(&1, "--config-file")) do
+      unknown_tooling(path)
+    else
+      case File.read(path) do
+        {:error, :enoent} -> {[], false}
+        {:ok, source} -> credo_inputs(command, state, store, source)
+        {:error, _} -> unknown_tooling(path)
+      end
+    end
+  end
+
+  defp tooling_inputs(_, _, _, _), do: {[], false}
+
+  defp unknown_tooling(path), do: {[{path, {:unknown, :tooling_inputs}}], true}
+
+  defp formatter_inputs(command, state, store, source) do
+    with {:ok, config} when is_list(config) <- Code.string_to_quoted(source, emit_warnings: false),
+         true <- Keyword.keyword?(config),
+         [] <- Keyword.get(config, :subdirectories, []),
+         patterns when is_list(patterns) <- Keyword.get(config, :inputs, []),
+         true <- Enum.all?(patterns, &is_binary/1) do
+      inputs = glob_inputs(command.cd, patterns ++ formatter_args(command), state, store)
+      {inputs, Keyword.has_key?(config, :plugins) or Keyword.has_key?(config, :import_deps)}
+    else
+      _ -> unknown_tooling(".formatter.exs")
+    end
+  end
+
+  defp formatter_args(command) do
+    if Path.basename(command.command) == "mix" do
+      command.args |> Enum.drop(1) |> Enum.reject(&String.starts_with?(&1, "-"))
+    else
+      []
+    end
+  end
+
+  # Read data-only Credo configurations without evaluating custom checks.
+  # Module aliases are data here. Dynamic selectors remain unverified.
+  defp credo_inputs(command, state, store, source) do
+    with {:ok, ast} <- Code.string_to_quoted(source, emit_warnings: false),
+         literal =
+           Macro.prewalk(ast, fn
+             {:__aliases__, _, parts} -> Enum.map_join(parts, ".", &to_string/1)
+             node -> node
+           end),
+         true <- Macro.quoted_literal?(literal) do
+      {_, patterns} =
+        Macro.prewalk(literal, [], fn
+          {key, values} = node, acc when key in [:included, :requires] and is_list(values) ->
+            {node, values ++ acc}
+
+          node, acc ->
+            {node, acc}
+        end)
+
+      if Enum.all?(patterns, &is_binary/1),
+        do: {glob_inputs(command.cd, patterns, state, store), true},
+        else: unknown_tooling(".credo.exs")
+    else
+      _ -> unknown_tooling(".credo.exs")
+    end
+  end
+
+  defp glob_inputs(root, patterns, state, store) do
+    paths = glob_paths(root, patterns)
+
+    inputs =
+      Enum.map(paths, fn path ->
+        relative = Path.relative_to(path, root)
+
+        value =
+          Map.get_lazy(state.entries, relative, fn ->
+            FileFingerprint.path_state(path, store.root)
+          end)
+
+        {path, value}
+      end)
+
+    if paths == glob_paths(root, patterns),
+      do: inputs,
+      else: [{root, {:unknown, :tooling_inputs_changed}}]
+  end
+
+  defp glob_paths(root, patterns) do
+    patterns
+    |> Enum.flat_map(&Path.wildcard(Path.expand(&1, root), match_dot: true))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
   defp additional_inputs(workspace, command, config, store) do
     paths =
       Enum.map(workspace.inputs, &Path.expand(&1, workspace.root)) ++
@@ -412,6 +546,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
         do: [command.command, "elixir", "erl"],
         else: [command.command]
 
+    names = if match?({:unix, _}, :os.type()), do: Enum.uniq(["/bin/sh" | names]), else: names
     paths = Enum.map(names, &ProcessExecution.resolve_executable(&1, command))
 
     if Enum.any?(paths, &is_nil/1) do

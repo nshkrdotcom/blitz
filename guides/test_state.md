@@ -79,8 +79,13 @@ child environment values/removals and conventional toolchain, loader and locale
 variables remain included. This never changes the actual child environment.
 
 Before/after observations detect observable changes, not all possible
-change-and-restore races. Git-ignored custom inputs and generated outputs are
-not automatically all task inputs. Required paths must exist for skip and
+change-and-restore races. Git-ignored conventional sources and discovered
+custom input paths are observed; arbitrary additional or generated inputs
+still need a truthful explicit contract. If exact inputs are unknown during
+an actual attempt, revocation uses the same project, logical task, executable,
+argv and canonical cwd family, including across equivalent explicit and
+inherited environments. This may conservatively discard multiple passes of
+that family; unrelated argv/project/task histories remain intact. Required paths must exist for skip and
 publication, and materialization checks are not a cryptographic package
 provenance verifier. Keep normal Mix dependency acquisition configured and
 use explicit inputs/outputs for nonconventional state. Unknown inputs prevent

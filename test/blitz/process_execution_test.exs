@@ -1,6 +1,10 @@
 defmodule Blitz.ProcessExecutionTest do
   use ExUnit.Case, async: true
 
+  setup context do
+    Blitz.TestSupport.Fixture.setup_dir(context)
+  end
+
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @opts [announce?: false, emit_output?: false, budget: [cpu: 1]]
@@ -19,13 +23,15 @@ defmodule Blitz.ProcessExecutionTest do
   end
 
   test "commands receive EOF on stdin" do
+    Blitz.TestSupport.IsolatedVM.run!(~S"""
     command = Blitz.command(id: "stdin", command: "sh", args: ["-c", "read line; exit $?"])
 
     assert {:error, %Blitz.Error{}, [[%{exit_code: 1}]]} =
-             Blitz.run([%{commands: [command]}], @opts)
+             Blitz.run([%{commands: [command]}], announce?: false, emit_output?: false)
+    """)
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "reports invalid native invocation inputs at startup", %{tmp_dir: root} do
     commands = [
       Blitz.command(id: "missing", command: Path.join(root, "missing"), cd: root),
@@ -57,7 +63,7 @@ defmodule Blitz.ProcessExecutionTest do
     |> Enum.each(fn {:ok, _} -> :ok end)
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "resolves executable relative to child PATH and preserves argv and environment", %{
     tmp_dir: root
   } do
@@ -86,7 +92,7 @@ defmodule Blitz.ProcessExecutionTest do
     assert result.args == ["a b", "--", "*"]
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "missing prerequisites fail before external execution", %{tmp_dir: root} do
     marker = Path.join(root, "marker")
 
@@ -104,7 +110,7 @@ defmodule Blitz.ProcessExecutionTest do
     refute File.exists?(marker)
   end
 
-  @tag :tmp_dir
+  @tag :private_dir
   test "large partial output is bounded in the tail but preserved in the log", %{tmp_dir: root} do
     log = Path.join(root, "output.log")
 
@@ -167,6 +173,54 @@ defmodule Blitz.ProcessExecutionTest do
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
+  end
+
+  @tag skip: not Blitz.ProcessExecution.group_tools_available?()
+  test "supervised worker death closes the real peer before fixture teardown" do
+    Gate.with_blocked_command(fn command, listener ->
+      Gate.with_gate(fn gate ->
+        task =
+          Gate.run(gate, fn ->
+            Blitz.run([%{commands: [command]}], budget: [cpu: 1], timeout: 60_000)
+          end)
+
+        %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+
+        Gate.with_connection(listener, fn socket ->
+          Process.exit(worker, :kill)
+          assert {:error, %Blitz.Error{}, [[%{failure_kind: :worker_crash}]]} = Gate.await(task)
+          assert {:error, :closed} = :gen_tcp.recv(socket, 0, 10_000)
+        end)
+      end)
+    end)
+  end
+
+  @tag :private_dir
+  test "ordinary execution survives absent and noisy coordinator supervision tools", %{
+    tmp_dir: root
+  } do
+    timeout = Path.join(root, "timeout")
+
+    File.write!(
+      timeout,
+      "#!/bin/sh\nexec \"#{System.find_executable("head")}\" -c 100000 /dev/zero\n"
+    )
+
+    File.chmod!(timeout, 0o700)
+    File.ln_s!(System.find_executable("kill"), Path.join(root, "kill"))
+
+    Blitz.TestSupport.IsolatedVM.run!(
+      ~S"""
+      command = Blitz.command(id: "ordinary", command: "/bin/sh", args: ["-c", "true"])
+      for path <- [Path.join(root, "absent"), root] do
+        System.put_env("PATH", path)
+        refute Blitz.ProcessExecution.group_tools_available?()
+        assert {:ok, [[%{exit_code: 0}]]} = Blitz.run([%{commands: [command]}], announce?: false)
+        assert_raise ArgumentError, fn -> Blitz.run([%{commands: [command]}], timeout: 1000) end
+      end
+      """,
+      root: root
+    )
   end
 
   defp with_active_command(fun) do
