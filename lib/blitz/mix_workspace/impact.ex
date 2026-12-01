@@ -23,11 +23,8 @@ defmodule Blitz.MixWorkspace.Impact do
       context.projects ++
         Map.keys(workspace.dependencies) ++ Enum.flat_map(workspace.dependencies, &elem(&1, 1))
 
-    if Enum.any?(roots, fn path ->
-         path = MixWorkspace.canonical_path(Path.expand(path, workspace.root))
-         path == store.root or String.starts_with?(path, store.root <> "/")
-       end),
-       do: raise(ArgumentError, "evidence store cannot contain a project or dependency root")
+    if Enum.any?(roots, &under_store?(&1, workspace.root, store.root)),
+      do: raise(ArgumentError, "evidence store cannot contain a project or dependency root")
 
     steps = steps(workspace, specs, opts)
 
@@ -38,6 +35,11 @@ defmodule Blitz.MixWorkspace.Impact do
     end
   end
 
+  defp under_store?(path, root, store) do
+    resolved = MixWorkspace.canonical_path(Path.expand(path, root))
+    resolved == store or String.starts_with?(resolved, store <> "/")
+  end
+
   @doc "Advisory decisions at the currently observable state; never write evidence or launch commands."
   def plan(config, task, args \\ [], opts \\ []),
     do: run!(config, task, args, Keyword.put(opts, :dry_run, true))
@@ -45,10 +47,7 @@ defmodule Blitz.MixWorkspace.Impact do
   defp options!(opts) do
     opts = Keyword.validate!(opts, @task_options ++ [:dry_run, :store_dir, :runner])
 
-    Enum.each([:force, :dry_run, :explain], fn key ->
-      unless is_boolean(Keyword.get(opts, key, false)),
-        do: raise(ArgumentError, "#{key} must be boolean")
-    end)
+    boolean_option!(opts, :dry_run)
 
     _ = Runner.options!(Keyword.get(opts, :runner, []))
     validate_task_options!(opts)
@@ -56,10 +55,8 @@ defmodule Blitz.MixWorkspace.Impact do
   end
 
   defp validate_task_options!(opts) do
-    Enum.each([:force, :explain], fn key ->
-      unless is_boolean(Keyword.get(opts, key, false)),
-        do: raise(ArgumentError, "#{key} must be boolean")
-    end)
+    boolean_option!(opts, :force)
+    boolean_option!(opts, :explain)
 
     mapper = opts[:command_mapper]
     key = opts[:semantic_key]
@@ -76,6 +73,11 @@ defmodule Blitz.MixWorkspace.Impact do
       do: raise(ArgumentError, "only_projects must contain project paths")
 
     opts
+  end
+
+  defp boolean_option!(opts, key) do
+    unless is_boolean(Keyword.get(opts, key, false)),
+      do: raise(ArgumentError, "#{key} must be boolean")
   end
 
   defp steps(workspace, specs, opts) do
@@ -209,17 +211,19 @@ defmodule Blitz.MixWorkspace.Impact do
     # invalidate that task's pass. Successful active workers already finalized.
     paired = Enum.zip(steps, grouped)
 
-    Enum.each(paired, fn {step, outcomes} ->
-      if step.read_only? do
-        for %Result{failure_kind: kind} = result <- outcomes, not is_nil(kind) do
-          Store.revoke!(store, result.id, step.task)
-        end
-      end
-    end)
+    Enum.each(paired, &revoke_failed(&1, store))
 
     if error, do: raise(error)
     Enum.map(paired, fn {step, outcomes} -> {step, outcomes} end)
   end
+
+  defp revoke_failed({%{read_only?: true, task: task}, outcomes}, store) do
+    for %Result{failure_kind: kind, id: id} <- outcomes, not is_nil(kind) do
+      Store.revoke!(store, id, task)
+    end
+  end
+
+  defp revoke_failed(_, _), do: :ok
 
   defp check_skip(step, command, context, store) do
     decision = decision(step, command, context, store)
@@ -269,41 +273,39 @@ defmodule Blitz.MixWorkspace.Impact do
         {:run, :missing_required_outputs}
 
       true ->
-        # A cold miss needs no pre-admission hash. Only an existing current pass
-        # justifies input observation for skip eligibility.
-        case Store.current_pass(store, command.id, step.task) do
-          nil ->
-            {:run, :no_current_pass}
-
-          digest ->
-            case observe(step, command, context) do
-              {:ok, ^digest} -> {:skip, :current_pass}
-              {:ok, _} -> {:run, :inputs_changed}
-              {:unknown, reason} -> {:run, reason}
-            end
-        end
+        current_pass_decision(step, command, context, store)
     end
   end
+
+  # A cold miss needs no pre-admission input observation.
+  defp current_pass_decision(step, command, context, store) do
+    case Store.current_pass(store, command.id, step.task) do
+      nil -> {:run, :no_current_pass}
+      digest -> compare_pass(observe(step, command, context), digest)
+    end
+  end
+
+  defp compare_pass({:ok, digest}, digest), do: {:skip, :current_pass}
+  defp compare_pass({:ok, _}, _), do: {:run, :inputs_changed}
+  defp compare_pass({:unknown, reason}, _), do: {:run, reason}
 
   defp dry_run(steps, context, store) do
     {pairs, _} =
       Enum.map_reduce(steps, false, fn step, mutated? ->
-        outcomes =
-          Enum.map(step.commands, fn command ->
-            decision =
-              if mutated?,
-                do: {:run, :preceding_writer},
-                else: decision(step, command, context, store)
-
-            explain(step, command, decision, true)
-            {action, reason} = decision
-            {:planned, command.id, action, reason}
-          end)
-
+        outcomes = Enum.map(step.commands, &plan_command(step, &1, context, store, mutated?))
         {{step, outcomes}, mutated? or (not step.read_only? and step.commands != [])}
       end)
 
     summaries(pairs)
+  end
+
+  defp plan_command(step, command, context, store, mutated?) do
+    decision =
+      if mutated?, do: {:run, :preceding_writer}, else: decision(step, command, context, store)
+
+    explain(step, command, decision, true)
+    {action, reason} = decision
+    {:planned, command.id, action, reason}
   end
 
   defp explain(step, command, decision, always? \\ false) do

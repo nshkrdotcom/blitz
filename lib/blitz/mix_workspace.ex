@@ -224,11 +224,7 @@ defmodule Blitz.MixWorkspace do
     args = Enum.map(Map.fetch!(config, :args), &to_string/1)
     if args == [], do: Mix.raise("tasks.#{name} needs Mix task arguments")
 
-    unless is_nil(evidence) or (is_binary(evidence) and evidence != "" and read_only?),
-      do: Mix.raise("evidence requires a nonempty semantic key and read_only?: true")
-
-    unless is_nil(acquire) or (is_atom(acquire) and acquire != name),
-      do: Mix.raise("acquire must name a different configured task")
+    validate_task_contract!(name, evidence, read_only?, acquire)
 
     resources = Map.new(Map.get(config, :resources, %{}))
     _ = Command.demand!("mix", args, resources)
@@ -246,6 +242,14 @@ defmodule Blitz.MixWorkspace do
       inputs: path_list!(Map.get(config, :inputs, []), "task inputs"),
       required_outputs: path_list!(Map.get(config, :required_outputs, []), "required_outputs")
     }
+  end
+
+  defp validate_task_contract!(name, evidence, read_only?, acquire) do
+    unless is_nil(evidence) or (is_binary(evidence) and evidence != "" and read_only?),
+      do: Mix.raise("evidence requires a nonempty semantic key and read_only?: true")
+
+    unless is_nil(acquire) or (is_atom(acquire) and acquire != name),
+      do: Mix.raise("acquire must name a different configured task")
   end
 
   defp normalize_isolation!(config) do

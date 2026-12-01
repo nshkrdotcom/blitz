@@ -65,29 +65,19 @@ defmodule Blitz.TestState.Store do
   def busy?(store), do: File.exists?(lock_path(store))
 
   def current_pass(store, project, task) do
-    if not recognized?(store) or not records_safe?(store) or
-         (is_nil(store.owner) and busy?(store)) do
-      nil
+    with true <- recognized?(store) and records_safe?(store) and readable?(store),
+         path = record_path(store, project, task),
+         {:ok, %{type: :regular, size: 72}} <- File.lstat(path),
+         {:ok, <<"passed ", digest::binary-size(64), "\n">>} <-
+           File.open(path, [:read, :binary], &IO.binread(&1, 73)),
+         true <- readable?(store) and Regex.match?(~r/\A[0-9a-f]{64}\z/, digest) do
+      digest
     else
-      path = record_path(store, project, task)
-
-      case File.lstat(path) do
-        {:ok, %{type: :regular, size: 72}} ->
-          case File.open(path, [:read, :binary], &IO.binread(&1, 73)) do
-            {:ok, <<"passed ", digest::binary-size(64), "\n">>} ->
-              if (store.owner != nil or not busy?(store)) and
-                   Regex.match?(~r/\A[0-9a-f]{64}\z/, digest),
-                 do: digest
-
-            _ ->
-              nil
-          end
-
-        _ ->
-          nil
-      end
+      _ -> nil
     end
   end
+
+  defp readable?(store), do: store.owner != nil or not busy?(store)
 
   def revoke!(store, project, task) do
     assert_owner!(store)

@@ -41,7 +41,7 @@ defmodule Blitz.TestState.Inputs do
     root = canonical(command.cd, context.workspace.root)
     env = effective_env(command)
 
-    with {:ok, closure} <- closure(context.graph, [root], MapSet.new()),
+    with {:ok, closure} <- closure(context.graph, [root], %{}),
          [] <- Command.missing_requirements(command),
          {:ok, projects} <- project_hashes(context, closure),
          {:ok, workspace} <- workspace_hashes(context),
@@ -75,14 +75,14 @@ defmodule Blitz.TestState.Inputs do
     end)
   end
 
-  defp closure(_, [], seen), do: {:ok, seen |> MapSet.to_list() |> Enum.sort()}
+  defp closure(_, [], seen), do: {:ok, seen |> Map.keys() |> Enum.sort()}
 
   defp closure(graph, [root | rest], seen) do
-    if MapSet.member?(seen, root) do
+    if is_map_key(seen, root) do
       closure(graph, rest, seen)
     else
       case Map.fetch(graph, root) do
-        {:ok, deps} -> closure(graph, deps ++ rest, MapSet.put(seen, root))
+        {:ok, deps} -> closure(graph, deps ++ rest, Map.put(seen, root, true))
         :error -> {:unknown, {:undeclared_dependency_node, root}}
       end
     end
@@ -114,19 +114,18 @@ defmodule Blitz.TestState.Inputs do
   end
 
   defp explicit_hashes(paths, root, store) do
-    collect(paths, fn path ->
-      resolved = canonical(path, root)
+    collect(paths, &explicit_hash(&1, canonical(&1, root), store))
+  end
 
-      if resolved == store or String.starts_with?(resolved, store <> "/") do
-        {:unknown, {:evidence_cannot_be_input, path}}
-      else
-        # Explicit roots may be under deps/_build/doc. Do not silently exclude
-        # their contents; the declared path is the consumer's input contract.
-        with {:ok, digest} <- tree(resolved, MapSet.new([store]), false) do
-          {:ok, {path, resolved, digest}}
-        end
+  defp explicit_hash(path, resolved, store) do
+    if resolved == store or String.starts_with?(resolved, store <> "/") do
+      {:unknown, {:evidence_cannot_be_input, path}}
+    else
+      # Explicit roots may be generated. Include their declared content.
+      with {:ok, digest} <- tree(resolved, MapSet.new([store]), false) do
+        {:ok, {path, resolved, digest}}
       end
-    end)
+    end
   end
 
   defp effective_env(command) do
@@ -137,31 +136,32 @@ defmodule Blitz.TestState.Inputs do
   end
 
   defp toolchain(command, env) do
-    executable = ProcessExecution.resolve_executable(command.command, command)
+    case ProcessExecution.resolve_executable(command.command, command) do
+      nil -> {:unknown, :executable_unavailable}
+      executable -> toolchain_files(command, env, executable)
+    end
+  end
 
-    if executable do
-      # No child VM or invocation of `mix`/`elixir` to identify it. Observe
-      # executable bytes and conventional asdf selection files. The explicit
-      # semantic key/inputs must cover any opaque shim or installation state.
-      names = if Path.basename(command.command) == "mix", do: ~w(elixir erl asdf), else: []
-      paths = [executable | Enum.map(names, &ProcessExecution.resolve_executable(&1, command))]
-      paths = paths |> Enum.reject(&is_nil/1) |> Enum.uniq()
-      name = Map.get(env, "ASDF_DEFAULT_TOOL_VERSIONS_FILENAME", ".tool-versions")
-      selection = ancestor_files(command.cd, name) ++ home_files(env, command.cd, name)
+  defp toolchain_files(command, env, executable) do
+    # Observe executable bytes and conventional asdf selections without a
+    # child VM. The declaration must cover opaque shim or installation state.
+    names = if Path.basename(command.command) == "mix", do: ~w(elixir erl asdf), else: []
+    paths = [executable | Enum.map(names, &ProcessExecution.resolve_executable(&1, command))]
+    paths = paths |> Enum.reject(&is_nil/1) |> Enum.uniq()
+    name = Map.get(env, "ASDF_DEFAULT_TOOL_VERSIONS_FILENAME", ".tool-versions")
+    selection = ancestor_files(command.cd, name) ++ home_files(env, command.cd, name)
 
-      with {:ok, executables} <-
-             collect(paths, fn path ->
-               resolved = MixWorkspace.canonical_path(path)
+    with {:ok, executables} <- collect(paths, &executable_hash/1),
+         {:ok, files} <- collect(Enum.uniq(selection), &optional_tree(&1, MapSet.new())) do
+      {:ok, {System.version(), :erlang.system_info(:otp_release), executables, files}}
+    end
+  end
 
-               with {:ok, digest} <- tree(resolved, MapSet.new(), false) do
-                 {:ok, {path, resolved, digest}}
-               end
-             end),
-           {:ok, files} <- collect(Enum.uniq(selection), &optional_tree(&1, MapSet.new())) do
-        {:ok, {System.version(), :erlang.system_info(:otp_release), executables, files}}
-      end
-    else
-      {:unknown, :executable_unavailable}
+  defp executable_hash(path) do
+    resolved = MixWorkspace.canonical_path(path)
+
+    with {:ok, digest} <- tree(resolved, MapSet.new(), false) do
+      {:ok, {path, resolved, digest}}
     end
   end
 
@@ -213,17 +213,18 @@ defmodule Blitz.TestState.Inputs do
 
   defp hash_directory(path, stat, excluded, generated?) do
     with {:ok, names} <- directory_names(path, excluded, generated?),
-         {:ok, entries} <-
-           collect(names, fn name ->
-             with {:ok, digest} <- tree(Path.join(path, name), excluded, false) do
-               {:ok, {name, digest}}
-             end
-           end),
+         {:ok, entries} <- collect(names, &directory_entry(path, &1, excluded)),
          {:ok, ^names} <- directory_names(path, excluded, generated?) do
       {:ok, Hash.digest({:directory, stat.mode, entries})}
     else
       {:unknown, _} = unknown -> unknown
       _ -> {:unknown, {:directory_changed, path}}
+    end
+  end
+
+  defp directory_entry(path, name, excluded) do
+    with {:ok, digest} <- tree(Path.join(path, name), excluded, false) do
+      {:ok, {name, digest}}
     end
   end
 
