@@ -36,12 +36,13 @@ the actual lockfile, dependency directory, active declarations and path closure.
 Only confirmed missing materialization schedules automatic acquisition.
 Unknown discovery prevents evidence reuse but does not itself schedule
 `deps.get`. Ordinary planning retains the fixed-path lockfile/bootstrap
-heuristic without evaluating dynamic dependency helpers. Nonconventional
+heuristic without evaluating dynamic dependency helpers, including fixed
+paths exposed through literal attributes and data-only helpers. Nonconventional
 ordinary configuration may need inspected preflight or an explicit acquisition
 task. An unconfigured acquisition task defaults to `mix deps.get`. Preflight
-checks use the mapped target's cwd and effective environment; its explicit
-environment takes precedence over acquisition defaults before the acquisition
-command itself is mapped. Preflight is planned before execution; an existing
+checks use the mapped target's cwd and effective environment. Each original
+command is mapped once; automatic acquisition then shares the target's mapped
+ID, cwd and explicit environment, retaining acquisition-only keys. Preflight is planned before execution; an existing
 planned acquisition is rechecked at readiness. Unknown state omits automatic acquisition even in a
 forced run. Known materialized state skips acquisition unless explicitly
 forced. Explicitly configured acquisition tasks can still run or be forced. If a previous task introduces wholly new dependencies,

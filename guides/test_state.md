@@ -35,10 +35,11 @@ longer active. The lock is intentionally not a PID-tracking or recovery service.
 Compact mode keeps exact outcome records without append streams. Audit mode
 (`--retention audit`) adds complete outcome metadata, including captured
 failure tails and optional per-commit logs. Compact invocation removes audit
-artifacts in the owned store. Pruning keeps the 32 most recently published
-passing exact states per project/task and 64 valid pipeline manifests by
-default, removes nonpassing/malformed records and trims invalid baseline
-references. Automatic pruning runs once after an invocation records work
+artifacts in the owned store. Pruning keeps all valid passing exact states
+and pipeline manifests by default, removes nonpassing/malformed records and
+trims invalid baseline references. Finite limits keep the most recently
+published states per project/task and manifests; unlimited retention skips
+ordering and grouping work that is only needed for finite limits. Automatic pruning runs once after an invocation records work
 (including recorded failures), a failed batch that may have revoked evidence,
 or manifest publication. Exact warm reads do not scan the full store by
 default. Within exclusive pruning, each candidate pass is read once; manifest

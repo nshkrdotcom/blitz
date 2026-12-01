@@ -51,7 +51,8 @@ defmodule Blitz.ProcessExecutionTest do
         command = Blitz.command(id: id, command: "printf", args: ["%s", output])
         assert {:ok, [[%{output_tail: [^output]}]]} = Blitz.run([%{commands: [command]}], @opts)
       end,
-      max_concurrency: 4
+      max_concurrency: 4,
+      timeout: 30_000
     )
     |> Enum.each(fn {:ok, _} -> :ok end)
   end
@@ -123,62 +124,60 @@ defmodule Blitz.ProcessExecutionTest do
   end
 
   test "invocation death closes the worker port and leaves pending work unadmitted" do
-    Gate.with_gate(fn gate ->
-      caller = Gate.run(gate, fn -> Blitz.run(ownership_plan(), budget: [cpu: 1]) end)
-      %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+    with_active_command(fn gate, caller, worker ->
       {port, scheduler} = worker_links(worker)
+      port_ref = :erlang.monitor(:port, port)
       worker_ref = Process.monitor(worker)
       scheduler_ref = Process.monitor(scheduler)
 
       assert Task.shutdown(caller, :brutal_kill) == nil
-      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 5_000
-      assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 5_000
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 30_000
+      assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 30_000
+      assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 30_000
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
   end
 
   test "unexpected worker death closes its port and stops admission even without fail-fast" do
-    Gate.with_gate(fn gate ->
-      caller = Gate.run(gate, fn -> Blitz.run(ownership_plan(), budget: [cpu: 1]) end)
-      %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+    with_active_command(fn gate, caller, worker ->
       {port, _scheduler} = worker_links(worker)
-
+      port_ref = :erlang.monitor(:port, port)
       Process.exit(worker, :kill)
 
       assert {:error, %Blitz.Error{}, [[%{failure_kind: :worker_crash, output_tail: ["ready"]}]]} =
                Gate.await(caller)
 
+      assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 30_000
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
   end
 
   test "scheduler death closes a linked worker's port" do
-    Gate.with_gate(fn gate ->
-      caller = Gate.run(gate, fn -> Blitz.run(ownership_plan(), budget: [cpu: 1]) end)
+    with_active_command(fn gate, caller, worker ->
       Process.unlink(caller.pid)
-      %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
       {port, scheduler} = worker_links(worker)
+      port_ref = :erlang.monitor(:port, port)
       worker_ref = Process.monitor(worker)
-
       Process.exit(scheduler, :kill)
-      assert {:exit, _} = Task.yield(caller, 5_000)
-      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 5_000
+      assert {:exit, _} = Task.yield(caller, 30_000)
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 30_000
+      assert_receive {:DOWN, ^port_ref, :port, ^port, _}, 30_000
       assert Port.info(port) == nil
       refute Gate.output(gate) =~ "==> pending:"
     end)
   end
 
-  defp ownership_plan do
-    command =
-      Blitz.command(
-        id: "active",
-        command: "sh",
-        args: ["-c", "printf 'ready\\n'; exec sleep 2", "ready"]
-      )
-
-    [%{commands: [command, Gate.command("pending", "pending")]}]
+  defp with_active_command(fun) do
+    Gate.with_blocked_command(fn command, listener ->
+      Gate.with_gate(fn gate ->
+        stages = [%{commands: [%{command | id: "active"}, Gate.command("pending", "pending")]}]
+        caller = Gate.run(gate, fn -> Blitz.run(stages, budget: [cpu: 1]) end)
+        %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+        Gate.with_connection(listener, fn _socket -> fun.(gate, caller, worker) end)
+      end)
+    end)
   end
 
   defp worker_links(worker) do

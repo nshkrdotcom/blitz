@@ -86,12 +86,15 @@ defmodule Blitz.MixWorkspace do
   def plan_until(workspace, task, args, deadline, projects, opts \\ []) do
     task_config = task!(workspace, task)
 
-    commands =
+    mapped =
       Enum.map(projects, fn project ->
-        workspace
-        |> build_command(project, task, task_config, args)
-        |> map_command(opts[:command_mapper])
+        command = workspace |> build_command(project, task, task_config, args)
+        {project, map_command(command, opts[:command_mapper])}
       end)
+
+    commands = Enum.map(mapped, &elem(&1, 1))
+    ids = Enum.map(commands, & &1.id)
+    if ids != Enum.uniq(ids), do: raise(ArgumentError, "duplicate mapped command id in stage")
 
     preflight =
       if task_config.preflight? do
@@ -99,7 +102,7 @@ defmodule Blitz.MixWorkspace do
 
         preflight(
           workspace,
-          commands,
+          mapped,
           deadline,
           opts[:runner] || [],
           inspect?,
@@ -322,28 +325,25 @@ defmodule Blitz.MixWorkspace do
 
   defp map_command(command, nil), do: command
 
-  defp map_command(command, mapper) when is_function(mapper, 1) do
-    mapped = Command.new(mapper.(command))
+  defp map_command(command, mapper) when is_function(mapper, 1),
+    do: Command.new(mapper.(command))
 
-    if mapped.id != command.id,
-      do: raise(ArgumentError, "command_mapper must preserve project ids")
-
+  defp preflight(workspace, mapped, deadline, runner, inspect?, mapper) do
     mapped
-  end
-
-  defp preflight(workspace, commands, deadline, runner, inspect?, mapper) do
-    commands
-    |> Enum.filter(&(acquisition_status(&1, deadline, runner, inspect?) == :needed))
-    |> Enum.map(fn target ->
+    |> Enum.filter(fn {_project, target} ->
+      acquisition_status(target, deadline, runner, inspect?) == :needed
+    end)
+    |> Enum.map(fn {project, target} ->
       acquire =
-        build_command(workspace, target.id, :deps_get, task_config(workspace, :deps_get), [])
+        workspace
+        |> build_command(project, :deps_get, task_config(workspace, :deps_get), [])
+        |> map_command(mapper)
 
-      # Dynamic dependency configuration may read any explicit target override,
-      # not just MIX_ENV. Keep acquisition-only keys, with target values winning.
+      # Map each original command once. Automatic acquisition must use the
+      # target's actual context and scheduler identity, not transform it again.
+      # Keep acquisition-only environment keys; target overrides/removals win.
       env = Map.merge(Map.new(acquire.env), Map.new(target.env))
-
-      %{acquire | cd: target.cd, env: Command.normalize_env(env)}
-      |> map_command(mapper)
+      %{acquire | id: target.id, cd: target.cd, env: Command.normalize_env(env)}
     end)
   end
 

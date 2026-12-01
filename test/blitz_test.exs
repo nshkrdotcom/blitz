@@ -1,11 +1,12 @@
 defmodule BlitzTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
   import ExUnit.CaptureIO
 
   alias Blitz.{Command, Error, OutputBuffer, Result}
   alias Blitz.TestSupport.CommandGate, as: Gate
 
   @capacity Blitz.Resources.detect()
+  @group_tools Blitz.ProcessExecution.group_tools_available?()
 
   @tag :scheduler_regression
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 256
@@ -47,11 +48,9 @@ defmodule BlitzTest do
     assert output == ""
   end
 
-  test "can retain complete child output in a durable command log" do
-    root = Path.join(System.tmp_dir!(), "blitz-output-#{System.unique_integer([:positive])}")
+  @tag :tmp_dir
+  test "can retain complete child output in a durable command log", %{tmp_dir: root} do
     output_path = Path.join(root, "nested/command.log")
-
-    on_exit(fn -> File.rm_rf!(root) end)
 
     command =
       Command.new(
@@ -332,32 +331,35 @@ defmodule BlitzTest do
   end
 
   @tag :scheduler_regression
+  @tag skip: not @group_tools
   test "reports timed out workers distinctly from command exits" do
-    if Blitz.ProcessExecution.group_tools_available?() do
-      command = Blitz.command(id: "blocked", command: "sh", args: ["-c", "sleep 30"])
-
+    Gate.with_blocked_command(fn command, _listener ->
       assert {:error, %Error{} = error, [[failure]]} =
-               Blitz.run([%{commands: [command]}], timeout: 250, announce?: false)
+               Blitz.run([%{commands: [command]}],
+                 timeout: 250,
+                 announce?: false,
+                 emit_output?: false
+               )
 
       assert failure.failure_kind == :timeout
       assert failure.exit_code == nil
       assert failure.duration_ms >= 0
       assert Exception.message(error) =~ "reason: timeout after 250ms"
-    end
+    end)
   end
 
   @tag :scheduler_regression
+  @tag skip: not @group_tools
   test "reports staged worker timeouts without launching pending commands" do
-    if Blitz.ProcessExecution.group_tools_available?() do
-      command = Blitz.command(id: "a", command: "sh", args: ["-c", "sleep 30"])
-      stages = [%{commands: [command]}, %{commands: [Gate.command("a", "a2")]}]
+    Gate.with_blocked_command(fn command, _listener ->
+      stages = [%{commands: [%{command | id: "a"}]}, %{commands: [Gate.command("a", "a2")]}]
 
       assert {:error, %Error{} = error, [[result], []]} =
-               Blitz.run(stages, timeout: 250, announce?: false)
+               Blitz.run(stages, timeout: 250, announce?: false, emit_output?: false)
 
       assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
-      assert result.output_tail == []
-    end
+      assert result.failure_kind == :timeout
+    end)
   end
 
   @tag :scheduler_regression

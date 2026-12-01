@@ -4,8 +4,8 @@ defmodule Blitz.TestState.Store do
   alias Blitz.TestState.Hash
 
   @marker "blitz task evidence\n"
-  @keep_per_task 32
-  @keep_manifests 64
+  @keep_per_task :infinity
+  @keep_manifests :infinity
   defstruct [
     :root,
     retention: :compact,
@@ -232,26 +232,12 @@ defmodule Blitz.TestState.Store do
     retained =
       record_paths(store)
       |> Enum.flat_map(&prunable_pass(&1, keep_states))
-      |> Enum.group_by(fn {_, project, task, _} -> {project, task} end)
-      |> Enum.reduce(MapSet.new(), fn {_, records}, retained ->
-        {keep, discard} =
-          records
-          |> Enum.sort_by(fn {path, _, _, timestamp} -> {timestamp, path} end, :desc)
-          |> split_retained(per_task)
-
-        Enum.each(discard, fn {path, _, _, _} -> remove!(path) end)
-
-        Enum.reduce(keep, retained, fn {path, _, _, _}, acc ->
-          MapSet.put(acc, Path.basename(path, ".json"))
-        end)
-      end)
+      |> retain_passes(per_task)
+      |> MapSet.new(fn {path, _, _, _} -> Path.basename(path, ".json") end)
 
     Path.wildcard(Path.join(store.root, "manifests/*.json"))
     |> Enum.flat_map(&prunable_manifest(store, &1, keep_pipelines, retained))
-    |> Enum.sort_by(fn {path, timestamp} -> {timestamp, path} end, :desc)
-    |> split_retained(manifests)
-    |> elem(1)
-    |> Enum.each(fn {path, _} -> remove!(path) end)
+    |> retain_records(manifests, fn {path, timestamp} -> {timestamp, path} end)
 
     prune_baseline!(store, retained)
     :ok
@@ -266,8 +252,23 @@ defmodule Blitz.TestState.Store do
     value
   end
 
-  defp split_retained(records, :infinity), do: {records, []}
-  defp split_retained(records, limit), do: Enum.split(records, limit)
+  defp retain_passes(records, :infinity), do: records
+
+  defp retain_passes(records, limit) do
+    records
+    |> Enum.group_by(fn {_, project, task, _} -> {project, task} end)
+    |> Enum.flat_map(fn {_, group} ->
+      retain_records(group, limit, fn {path, _, _, timestamp} -> {timestamp, path} end)
+    end)
+  end
+
+  defp retain_records(records, :infinity, _order), do: records
+
+  defp retain_records(records, limit, order) do
+    {keep, discard} = records |> Enum.sort_by(order, :desc) |> Enum.split(limit)
+    Enum.each(discard, fn record -> remove!(elem(record, 0)) end)
+    keep
+  end
 
   defp prunable_pass(path, keep) do
     digest = Path.basename(path, ".json")

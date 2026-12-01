@@ -1,9 +1,10 @@
 defmodule Blitz.MixWorkspaceTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
 
   alias Blitz.MixWorkspace
+  alias Blitz.TestSupport.IsolatedVM
 
   test "discovers projects in configured stable order" do
     with_tmp_workspace(fn root ->
@@ -269,24 +270,16 @@ defmodule Blitz.MixWorkspaceTest do
           ]
         )
 
-      previous = System.get_env("MIX_ENV")
-      System.put_env("MIX_ENV", "dev")
-
-      on_exit(fn ->
-        if is_nil(previous),
-          do: System.delete_env("MIX_ENV"),
-          else: System.put_env("MIX_ENV", previous)
-      end)
-
-      [%{commands: [command]}] = MixWorkspace.plan(workspace, :probe_env)
-
-      assert {:ok, [[result]]} =
-               Blitz.run([%{commands: [command]}], announce?: false, emit_output?: false)
-
-      assert "ENV=prod" in result.output_tail
-
-      assert Map.new(command.env)["MIX_BUILD_PATH"] ==
-               Path.join([root, "apps/demo", "_build/prod"])
+      IsolatedVM.run!(
+        ~S"""
+        assert System.get_env("MIX_ENV") == "dev"
+        [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :probe_env)
+        assert {:ok, [[result]]} =
+                 Blitz.run([%{commands: [command]}], announce?: false, emit_output?: false)
+        assert "ENV=prod" in result.output_tail
+        assert Map.new(command.env)["MIX_BUILD_PATH"] == Path.join([root, "apps/demo", "_build/prod"])
+        """,
+        [workspace: workspace, root: root], env: [{"MIX_ENV", "dev"}])
     end)
   end
 
@@ -316,13 +309,15 @@ defmodule Blitz.MixWorkspaceTest do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
 
-      with_ansi(true, fn ->
-        output = capture_io(fn -> assert :ok = MixWorkspace.run!(workspace, :test, []) end)
-
+      IsolatedVM.run!(
+        ~S"""
+        Application.put_env(:elixir, :ansi_enabled, true)
+        output = capture_io(fn -> assert :ok = Blitz.MixWorkspace.run!(workspace, :test, []) end)
         assert output =~ "==> .: mix test\n"
         assert output =~ ". | \e[33mansi probe\e[0m"
         assert output =~ ". | \e[32m."
-      end)
+        """,
+        [workspace: workspace], env: [{"ELIXIR_ERL_OPTIONS", nil}])
     end)
   end
 
@@ -330,24 +325,25 @@ defmodule Blitz.MixWorkspaceTest do
   test "retains inherited ANSI in streamed mix output, result tails and logs" do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
-      [%{commands: [command]}] = MixWorkspace.plan(workspace, :test)
-      output_path = Path.join(root, "command.log")
-      command = %{command | output_path: output_path}
 
-      with_ansi(true, fn ->
-        output =
-          capture_io(fn ->
-            assert [[result]] = Blitz.run!([%{commands: [command]}], prefix_output?: false)
-            assert result.command == "mix"
-            assert result.args == ["test"]
-            assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
-          end)
-
+      IsolatedVM.run!(
+        ~S"""
+        Application.put_env(:elixir, :ansi_enabled, true)
+        [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :test)
+        output_path = Path.join(root, "command.log")
+        command = %{command | output_path: output_path}
+        output = capture_io(fn ->
+          assert [[result]] = Blitz.run!([%{commands: [command]}], prefix_output?: false)
+          assert result.command == "mix"
+          assert result.args == ["test"]
+          assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
+        end)
         assert output =~ "\e[33mansi probe\e[0m"
         assert output =~ "\e[32m."
         assert File.read!(output_path) =~ "\e[33mansi probe\e[0m"
         assert File.read!(output_path) =~ "\e[32m."
-      end)
+        """,
+        [workspace: workspace, root: root], env: [{"ELIXIR_ERL_OPTIONS", nil}])
     end)
   end
 
@@ -356,29 +352,25 @@ defmodule Blitz.MixWorkspaceTest do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
 
-      cases = [{false, [], true}, {true, ["--no-color"], true}, {true, [], false}]
-
-      for {ansi?, args, emit?} <- cases do
-        [%{commands: [command]}] = MixWorkspace.plan(workspace, :test, args)
-
-        with_ansi(ansi?, fn ->
-          output =
-            capture_io(fn ->
-              assert [[result]] =
-                       Blitz.run!([%{commands: [command]}], announce?: false, emit_output?: emit?)
-
-              assert "ansi probe" in result.output_tail
-              refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
-            end)
-
+      IsolatedVM.run!(
+        ~S"""
+        for {ansi?, args, emit?} <- [{false, [], true}, {true, ["--no-color"], true}, {true, [], false}] do
+          Application.put_env(:elixir, :ansi_enabled, ansi?)
+          [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :test, args)
+          output = capture_io(fn ->
+            assert [[result]] = Blitz.run!([%{commands: [command]}], announce?: false, emit_output?: emit?)
+            assert "ansi probe" in result.output_tail
+            refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
+          end)
           if emit? do
             assert output =~ ". | ansi probe"
             refute output =~ "\e["
           else
             assert output == ""
           end
-        end)
-      end
+        end
+        """,
+        [workspace: workspace], env: [{"ELIXIR_ERL_OPTIONS", nil}])
     end)
   end
 
@@ -476,17 +468,6 @@ defmodule Blitz.MixWorkspaceTest do
     )
   end
 
-  defp with_ansi(enabled?, fun) do
-    previous = IO.ANSI.enabled?()
-    Application.put_env(:elixir, :ansi_enabled, enabled?)
-
-    try do
-      fun.()
-    after
-      Application.put_env(:elixir, :ansi_enabled, previous)
-    end
-  end
-
   defp test_database_env(%{project_path: project_path}) do
     [
       {"PGDATABASE",
@@ -497,10 +478,9 @@ defmodule Blitz.MixWorkspaceTest do
   defp with_tmp_workspace(fun) do
     root =
       System.tmp_dir!()
-      |> Path.join("blitz_workspace_#{System.unique_integer([:positive])}")
+      |> Path.join("blitz_workspace_#{System.pid()}_#{System.unique_integer([:positive])}")
 
-    File.rm_rf!(root)
-    File.mkdir_p!(root)
+    File.mkdir!(root)
 
     try do
       fun.(root)

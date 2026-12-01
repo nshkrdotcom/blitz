@@ -29,6 +29,42 @@ defmodule Blitz.TestSupport.CommandGate do
     )
   end
 
+  def with_blocked_command(fun) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    vm = Blitz.TestSupport.IsolatedVM
+
+    source = ~S"""
+    [port, label] = System.argv()
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, String.to_integer(port), [:binary, active: false])
+    IO.puts(label)
+    :gen_tcp.recv(socket, 0)
+    """
+
+    command =
+      Blitz.command(
+        id: "blocked",
+        command: vm.executable(),
+        args: vm.args(["-e", source, "--", Integer.to_string(port), "ready"])
+      )
+
+    try do
+      fun.(command, listener)
+    after
+      :gen_tcp.close(listener)
+    end
+  end
+
+  def with_connection(listener, fun) do
+    {:ok, socket} = :gen_tcp.accept(listener, @watchdog)
+
+    try do
+      fun.(socket)
+    after
+      :gen_tcp.close(socket)
+    end
+  end
+
   def run({gate, _device}, fun) do
     Task.async(fn ->
       Process.group_leader(self(), gate)

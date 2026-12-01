@@ -21,7 +21,8 @@ Use paired alternating order, multiple independent repetitions, wall time,
 process CPU time and separately sampled process-tree memory. Preserve individual
 measurements, commands, proof and host conditions. Compare against the released
 implementation, not only the immediately previous development revision. See
-`bench/README.md` for a neutral external measurement harness. Default workspace
+`bench/README.md` for a neutral external measurement harness; keep both
+`workload.exs` and its sibling `workload_runner.exs` together. Default workspace
 fixtures reject explicit runner options; explicit planning applies options to
 execution, not `plan/3`, and defaults to fail-fast. Record which mode is used.
 Run correctness

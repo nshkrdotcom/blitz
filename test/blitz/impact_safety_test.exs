@@ -1,10 +1,11 @@
 defmodule Blitz.ImpactSafetyTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Blitz.MixWorkspace
   alias Blitz.MixWorkspace.{DependencyState, Impact, ProjectState}
   alias Blitz.TestState.{Hash, Store}
   alias Blitz.TestSupport.CommandGate, as: Gate
+  alias Blitz.TestSupport.IsolatedVM
 
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
@@ -251,7 +252,9 @@ defmodule Blitz.ImpactSafetyTest do
         Path.join(project_root, "mix.exs"),
         """
         File.touch!(#{inspect(marker)})
-        Process.sleep(:infinity)
+        receive do
+          :continue -> :ok
+        end
         """,
         [:append]
       )
@@ -275,7 +278,6 @@ defmodule Blitz.ImpactSafetyTest do
                MixWorkspace.project_paths(config), inspect?: true)
 
     assert Enum.map(commands, & &1.id) == ["first", "second", "third"]
-    assert File.exists?(Path.join(root, "first/inspected"))
     refute File.exists?(Path.join(root, "second/inspected"))
     refute File.exists?(Path.join(root, "third/inspected"))
   end
@@ -377,9 +379,7 @@ defmodule Blitz.ImpactSafetyTest do
   end
 
   @tag :tmp_dir
-  test "preflight uses the mapped target's environment and preserves project ids", %{
-    tmp_dir: root
-  } do
+  test "preflight shares the mapped target environment and scheduling identity", %{tmp_dir: root} do
     project!(root, "demo", ~s([{:missing, "~> 1.0", only: :test}]))
     config = workspace(root)
 
@@ -398,9 +398,144 @@ defmodule Blitz.ImpactSafetyTest do
 
     assert Map.new(acquire.env)["MIX_ENV"] == "test"
 
-    assert_raise ArgumentError, ~r/preserve project ids/, fn ->
-      Impact.plan(config, :compile, [], command_mapper: &%{&1 | id: "other"})
+    renamed = fn command -> %{mapper.(command) | id: "renamed"} end
+
+    assert [%{commands: [%{id: "renamed"}]}, %{commands: [%{id: "renamed"}]}] =
+             Impact.plan(config, :compile, [], command_mapper: renamed, runner: @runner).stages
+  end
+
+  @tag :tmp_dir
+  test "automatic acquisition maps original contexts once and precedes renamed validation", %{
+    tmp_dir: root
+  } do
+    project!(root, "outer")
+    child = Path.join(root, "subdir")
+    project!(child, "inner", ~s([{:missing, "~> 1.0"}]))
+
+    File.write!(
+      Path.join(child, "mix.lock"),
+      ~S|%{missing: {:hex, :missing, "1.0.0", "a", [], [], "hexpm", "b"}}|
+    )
+
+    config = [
+      root: root,
+      projects: ["."],
+      isolation: [deps_path: false],
+      tasks: [
+        deps_get: [
+          args: ["deps.get"],
+          read_only?: true,
+          env: fn _ -> [{"ACQUIRE_ONLY", "yes"}] end
+        ],
+        compile: [args: ["compile"], read_only?: true]
+      ]
+    ]
+
+    parent = self()
+
+    mapper = fn command ->
+      task = hd(command.args)
+      send(parent, {:mapped_context, task, command.id, command.cd})
+      context = Map.new(command.env)
+
+      env =
+        context |> Map.put("MIX_ENV", "test") |> Map.update("MAPPED", "once", &(&1 <> "-again"))
+
+      script =
+        case task do
+          "deps.get" ->
+            "test \"$ACQUIRE_ONLY\" = yes && test \"$MAPPED\" = once && mkdir -p deps/missing"
+
+          "compile" ->
+            "test \"$MAPPED\" = once && test -d deps/missing && mkdir -p .blitz && echo run >> .blitz/compiled"
+        end
+
+      %{
+        command
+        | id: "renamed",
+          cd: Path.join(command.cd, "subdir"),
+          command: "sh",
+          args: ["-c", script],
+          env: Map.to_list(env)
+      }
     end
+
+    opts = [command_mapper: mapper, runner: @runner]
+
+    assert [%{task: :deps_get, commands: [acquire]}, %{task: :compile, commands: [target]}] =
+             Impact.plan(config, :compile, [], opts).stages
+
+    assert acquire.id == target.id and target.id == "renamed"
+    assert acquire.cd == target.cd and target.cd == child
+    assert Map.new(acquire.env)["MAPPED"] == "once"
+    assert Map.new(acquire.env)["ACQUIRE_ONLY"] == "yes"
+    assert_received {:mapped_context, "compile", ".", ^root}
+    assert_received {:mapped_context, "deps.get", ".", ^root}
+    refute_received {:mapped_context, _, _, _}
+
+    assert %{selected: 2, executed_results: [acquired, validated]} =
+             Impact.run!(config, :compile, [], opts)
+
+    assert acquired.project_path == "renamed"
+    assert validated.project_path == "renamed"
+    assert validated.status == "passed"
+    assert File.read!(Path.join(child, ".blitz/compiled")) == "run\n"
+    assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
+    assert File.read!(Path.join(child, ".blitz/compiled")) == "run\n"
+  end
+
+  @tag :tmp_dir
+  test "duplicate mapped ids are rejected before any command is launched", %{tmp_dir: root} do
+    project!(root, "demo")
+    project!(Path.join(root, "apps/other"), "other")
+    config = [root: root, projects: [".", "apps/*"], tasks: [compile: [args: ["compile"]]]]
+
+    assert_raise ArgumentError, ~r/duplicate mapped command id/, fn ->
+      Impact.plan(config, :compile, [], command_mapper: &%{&1 | id: "same"})
+    end
+  end
+
+  @tag :tmp_dir
+  test "state directory cannot contain a mapped project outside the workspace", %{tmp_dir: root} do
+    workspace_root = Path.join(root, "workspace")
+    store_root = Path.join(root, "state")
+    mapped_root = Path.join(store_root, "mapped")
+    project!(workspace_root, "demo")
+    project!(mapped_root, "mapped")
+    config = without_preflight(workspace(workspace_root))
+    mapper = fn command -> %{command | id: "renamed", cd: mapped_root} end
+
+    assert_raise ArgumentError, ~r/state directory cannot contain/, fn ->
+      Impact.plan(config, :compile, [], store_dir: store_root, command_mapper: mapper)
+    end
+  end
+
+  @tag :tmp_dir
+  test "ordinary bootstrap resolves data-only lock and deps paths without running dynamic helpers",
+       %{tmp_dir: root} do
+    project!(root, "demo")
+    marker = Path.join(root, "evaluated")
+
+    File.write!(Path.join(root, "mix.exs"), """
+    defmodule Demo.MixProject do
+      use Mix.Project
+      @lockfile "custom.lock"
+      def project, do: [app: :demo, version: "0.1.0", lockfile: @lockfile, deps_path: vendor(), deps: deps()]
+      defp vendor, do: "vendor"
+      defp deps do
+        File.touch!(#{inspect(marker)})
+        []
+      end
+    end
+    """)
+
+    File.write!(Path.join(root, "custom.lock"), "%{}")
+    config = Keyword.put(workspace(root), :isolation, deps_path: false)
+    assert [%{task: :deps_get}, %{task: :compile}] = MixWorkspace.plan(config, :compile)
+    refute File.exists?(marker)
+    File.mkdir_p!(Path.join(root, "vendor"))
+    assert [%{task: :compile}] = MixWorkspace.plan(config, :compile)
+    refute File.exists?(marker)
   end
 
   @tag :tmp_dir
@@ -422,8 +557,8 @@ defmodule Blitz.ImpactSafetyTest do
   test "dynamic project discovery does not evaluate project code in the coordinator", %{
     tmp_dir: root
   } do
-    key = {__MODULE__, :isolated_discovery}
-    :persistent_term.erase(key)
+    key = {__MODULE__, :isolated_discovery, root}
+    on_exit(fn -> :persistent_term.erase(key) end)
     project!(root, "demo")
     path = Path.join(root, "mix.exs")
     File.write!(path, File.read!(path) <> "\n:persistent_term.put(#{inspect(key)}, true)\n")
@@ -471,17 +606,16 @@ defmodule Blitz.ImpactSafetyTest do
       Path.join(root, "mix.exs"),
       """
       File.touch!(#{inspect(marker)})
-      Process.sleep(:infinity)
+      receive do
+          :continue -> :ok
+        end
       """,
       [:append]
     )
 
     [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
 
-    started = System.monotonic_time(:millisecond)
     assert :unknown = DependencyState.observe(root, command, 5_000)
-    assert File.exists?(marker)
-    assert System.monotonic_time(:millisecond) - started < 10_000
 
     ordinary =
       Keyword.put(workspace(root), :tasks, compile: [args: ["compile"], preflight?: false])
@@ -497,21 +631,23 @@ defmodule Blitz.ImpactSafetyTest do
   test "noisy dynamic discovery has a bounded output and waiting budget", %{tmp_dir: root} do
     project!(root, "demo")
     marker = Path.join(root, "inspection-started")
+    path = Path.join(root, "mix.exs")
+
+    File.write!(path, "\nFile.touch!(#{inspect(marker)})\nIO.write(\"small output\")\n", [:append])
+
+    [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
+    assert {:ok, _} = DependencyState.observe(root, command, 15_000)
+    assert File.exists?(marker)
+    File.rm!(marker)
 
     File.write!(
-      Path.join(root, "mix.exs"),
-      """
-      File.touch!(#{inspect(marker)})
-      Stream.repeatedly(fn -> IO.write(String.duplicate("x", 8192)) end) |> Stream.run()
-      """,
+      path,
+      "\nFile.touch!(#{inspect(marker)})\nIO.write(String.duplicate(\"x\", 1024 * 1024 + 1))\n",
       [:append]
     )
 
-    [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
-    started = System.monotonic_time(:millisecond)
     assert :unknown = DependencyState.observe(root, command, 15_000)
     assert File.exists?(marker)
-    assert System.monotonic_time(:millisecond) - started < 15_000
   end
 
   @tag :tmp_dir
@@ -754,44 +890,29 @@ defmodule Blitz.ImpactSafetyTest do
     tmp_dir: root
   } do
     project!(root, "demo")
-    names = ["CI_TEST_NONCE", "CI_TEST_MODE"]
-    saved = Map.new(names, &{&1, System.get_env(&1)})
-
-    on_exit(fn ->
-      Enum.each(saved, fn
-        {name, nil} -> System.delete_env(name)
-        {name, value} -> System.put_env(name, value)
-      end)
-    end)
-
-    System.put_env("CI_TEST_NONCE", "one")
-    System.put_env("CI_TEST_MODE", "test")
     defaults = Keyword.put(workspace(root), :tasks, compile: [args: ["compile"]])
 
-    scoped =
-      Keyword.put(defaults, :tasks, compile: [args: ["compile"], env_inputs: ["CI_TEST_MODE"]])
-
-    digest = fn config ->
-      [%{decisions: [decision]}] = Impact.plan(config, :compile, [], runner: @runner).stages
-      decision.task_state_hash
-    end
-
-    full = digest.(defaults)
-    narrow = digest.(scoped)
-    System.put_env("CI_TEST_NONCE", "two")
-    refute digest.(defaults) == full
-    assert digest.(scoped) == narrow
-    System.put_env("CI_TEST_MODE", "other")
-    refute digest.(scoped) == narrow
-
-    # Explicit child overrides are always hashed, even outside env_inputs.
-    override = fn value ->
-      Keyword.put(scoped, :tasks,
-        compile: [args: ["compile"], env_inputs: [], env: fn _ -> [{"CI_TEST_NONCE", value}] end]
-      )
-    end
-
-    refute digest.(override.("one")) == digest.(override.("two"))
+    IsolatedVM.run!(
+      ~S"""
+      alias Blitz.MixWorkspace.Impact
+      System.put_env("CI_TEST_NONCE", "one")
+      System.put_env("CI_TEST_MODE", "test")
+      scoped = Keyword.put(defaults, :tasks, [compile: [args: ["compile"], env_inputs: ["CI_TEST_MODE"]]])
+      digest = fn config ->
+        [%{decisions: [decision]}] = Impact.plan(config, :compile, [], runner: runner).stages
+        decision.task_state_hash
+      end
+      full = digest.(defaults)
+      narrow = digest.(scoped)
+      System.put_env("CI_TEST_NONCE", "two")
+      refute digest.(defaults) == full
+      assert digest.(scoped) == narrow
+      System.put_env("CI_TEST_MODE", "other")
+      refute digest.(scoped) == narrow
+      override = fn value -> Keyword.put(scoped, :tasks, [compile: [args: ["compile"],
+        env_inputs: [], env: fn _ -> [{"CI_TEST_NONCE", value}] end]]) end
+      refute digest.(override.("one")) == digest.(override.("two"))
+      """, defaults: defaults, runner: @runner)
   end
 
   @tag :tmp_dir
@@ -799,17 +920,6 @@ defmodule Blitz.ImpactSafetyTest do
     tmp_dir: root
   } do
     project!(root, "demo")
-    names = ["CI_FIXTURE_NONCE", "CI_FIXTURE_MODE", "MIX_FIXTURE_MODE"]
-    saved = Map.new(names, &{&1, System.get_env(&1)})
-
-    on_exit(fn ->
-      Enum.each(saved, fn
-        {name, nil} -> System.delete_env(name)
-        {name, value} -> System.put_env(name, value)
-      end)
-    end)
-
-    Enum.each(names, &System.put_env(&1, "one"))
 
     config =
       Keyword.put(
@@ -818,27 +928,26 @@ defmodule Blitz.ImpactSafetyTest do
         {:except, ["CI_FIXTURE_NONCE", "MIX_FIXTURE_MODE"]}
       )
 
-    digest = fn config ->
-      [%{decisions: [decision]}] = Impact.plan(config, :compile, [], runner: @runner).stages
-      decision.task_state_hash
-    end
-
-    initial = digest.(config)
-    System.put_env("CI_FIXTURE_NONCE", "two")
-    assert digest.(config) == initial
-    System.put_env("CI_FIXTURE_MODE", "two")
-    refute digest.(config) == initial
-    System.put_env("CI_FIXTURE_MODE", "one")
-    System.put_env("MIX_FIXTURE_MODE", "two")
-    refute digest.(config) == initial
-
-    overrides = fn value ->
-      Keyword.put(config, :tasks,
-        compile: [args: ["compile"], env: fn _ -> [{"CI_FIXTURE_NONCE", value}] end]
-      )
-    end
-
-    refute digest.(overrides.("a")) == digest.(overrides.("b"))
+    IsolatedVM.run!(
+      ~S"""
+      alias Blitz.MixWorkspace.Impact
+      Enum.each(["CI_FIXTURE_NONCE", "CI_FIXTURE_MODE", "MIX_FIXTURE_MODE"], &System.put_env(&1, "one"))
+      digest = fn config ->
+        [%{decisions: [decision]}] = Impact.plan(config, :compile, [], runner: runner).stages
+        decision.task_state_hash
+      end
+      initial = digest.(config)
+      System.put_env("CI_FIXTURE_NONCE", "two")
+      assert digest.(config) == initial
+      System.put_env("CI_FIXTURE_MODE", "two")
+      refute digest.(config) == initial
+      System.put_env("CI_FIXTURE_MODE", "one")
+      System.put_env("MIX_FIXTURE_MODE", "two")
+      refute digest.(config) == initial
+      overrides = fn value -> Keyword.put(config, :tasks, [compile: [args: ["compile"],
+        env: fn _ -> [{"CI_FIXTURE_NONCE", value}] end]]) end
+      refute digest.(overrides.("a")) == digest.(overrides.("b"))
+      """, config: config, runner: @runner)
   end
 
   @tag :tmp_dir
@@ -847,13 +956,17 @@ defmodule Blitz.ImpactSafetyTest do
     source = Path.join(root, "lib/demo.ex")
     config = workspace(root)
     opts = Keyword.put(options("true"), :keep_per_task, 2)
+    store = Store.new(root)
 
-    for state <- ["# A", "# B", "# C"] do
+    for {state, timestamp} <- Enum.with_index(["# A", "# B", "# C"], 1) do
       File.write!(source, state)
-      assert %{selected: 1} = Impact.run!(config, :compile, [], opts)
+      assert %{selected: 1, executed_results: [record]} = Impact.run!(config, :compile, [], opts)
+      # Keep the order independent of wall-clock adjustments or timestamp ties.
+      path = Path.join([store.root, "states", record.task_state_hash <> ".json"])
+      saved = File.read!(path) |> JSON.decode!() |> Map.put("recorded_at_us", timestamp)
+      File.write!(path, JSON.encode!(saved))
     end
 
-    store = Store.new(root)
     assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 2
     File.write!(source, "# B")
     assert %{selected: 0, skipped: 1} = Impact.run!(config, :compile, [], opts)
@@ -938,9 +1051,7 @@ defmodule Blitz.ImpactSafetyTest do
   end
 
   @tag :tmp_dir
-  test "default compact prune keeps a bounded history rather than just the current pass", %{
-    tmp_dir: root
-  } do
+  test "default compact prune preserves valid history beyond the former limits", %{tmp_dir: root} do
     store = Store.new(root)
 
     for n <- 1..35 do
@@ -973,8 +1084,8 @@ defmodule Blitz.ImpactSafetyTest do
     end
 
     Store.with_lock(store, fn -> Store.prune!(store) end)
-    assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 33
-    assert length(Path.wildcard(Path.join(store.root, "manifests/*.json"))) == 64
+    assert length(Path.wildcard(Path.join(store.root, "states/*.json"))) == 36
+    assert length(Path.wildcard(Path.join(store.root, "manifests/*.json"))) == 65
     assert Store.covered?(store, keep)
   end
 

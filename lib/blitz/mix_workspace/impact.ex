@@ -114,6 +114,10 @@ defmodule Blitz.MixWorkspace.Impact do
         |> Enum.reject(&(&1.commands == []))
 
       targets = stages |> Enum.reject(& &1.preflight?) |> Enum.flat_map(& &1.commands)
+
+      if options[:command_mapper],
+        do: validate_store_roots!(store, Enum.map(targets, &(&1.cd || File.cwd!())))
+
       targets = Map.new(targets, &{&1.id, &1})
 
       %{
@@ -147,6 +151,10 @@ defmodule Blitz.MixWorkspace.Impact do
       | Enum.map(MixWorkspace.project_paths(workspace), &Path.expand(&1, workspace.root))
     ]
 
+    validate_store_roots!(store, roots)
+  end
+
+  defp validate_store_roots!(store, roots) do
     roots = Enum.map(roots, &MixWorkspace.canonical_path/1)
     physical = MixWorkspace.canonical_path(store.root)
 
@@ -262,7 +270,9 @@ defmodule Blitz.MixWorkspace.Impact do
         Store.covered_by_baseline?(baseline, command.id, stage.task, digest)
 
     impacted = impacted_by_task(plan.project_paths, input.graph, plan.policy, plan.changed)
-    changed? = impacted?(impacted, stage.task, command.id)
+    path = Path.relative_to(Path.expand(command.cd || File.cwd!()), plan.workspace.root)
+    project = if path == command.id, do: path, else: owning_project(plan.project_paths, path)
+    changed? = impacted?(impacted, stage.task, project)
     eligible? = input.known? and input.materialized? and input.outputs? and input.reusable?
 
     {decision, reason, source} =
@@ -292,7 +302,7 @@ defmodule Blitz.MixWorkspace.Impact do
           {:skip, "exact passed task state exists", :exact_task_state}
 
         changed? ->
-          {:run, impact_reason(impacted, stage.task, command.id), :impacted}
+          {:run, impact_reason(impacted, stage.task, project), :impacted}
 
         true ->
           {:run, "missing clean baseline coverage", :missing_clean_baseline}

@@ -118,7 +118,8 @@ blitz_workspace: [
 Run `mix blitz.workspace test`. Project specs can include sibling checkouts.
 Ordinary workspace planning reads literal configuration and filesystem state
 without evaluating project code. It schedules acquisition for known missing
-materialization, including the conventional fixed-path lockfile/bootstrap case.
+materialization, including fixed-path lockfile/bootstrap cases with literal
+path attributes or data-only helpers.
 For nonconventional dynamic paths, `preflight?: :inspect` explicitly enables
 bounded isolated discovery; `preflight?: false` disables preflight. Failed or
 expired discovery never authorizes acquisition by itself. Workspace execution
@@ -147,8 +148,8 @@ Use `mix blitz.workspace test --blitz-cpu 1.5 -- --seed 0` to set a runner
 ceiling without rewriting child arguments. The new evidence store starts at
 `.blitz/state`; older evidence data is not read or migrated. Compact history
 is pruned after recorded work or manifest publication, with configurable
-limits (32 passes per project/task and 64 manifests by default). Set either
-limit to `:infinity` (CLI `infinity`) to retain all valid history for that index.
+limits. All valid historical passes and manifests are retained by default;
+set finite `keep_per_task` and `keep_manifests` limits to bound their growth.
 Manual `mix blitz.test_state.prune` remains available. Workspace or task `env_inputs`
 can explicitly scope inherited environment identity (for example
 `{:except, ["CI_JOB_ID"]}`) without changing the child environment. The default

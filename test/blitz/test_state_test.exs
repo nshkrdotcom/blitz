@@ -1,5 +1,5 @@
 defmodule Blitz.TestStateTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
 
@@ -1167,10 +1167,9 @@ defmodule Blitz.TestStateTest do
   defp with_tmp_workspace(fun) do
     root =
       System.tmp_dir!()
-      |> Path.join("blitz_test_state_#{System.unique_integer([:positive])}")
+      |> Path.join("blitz_test_state_#{System.pid()}_#{System.unique_integer([:positive])}")
 
-    File.rm_rf!(root)
-    File.mkdir_p!(root)
+    File.mkdir!(root)
 
     try do
       fun.(root)
@@ -1230,7 +1229,7 @@ defmodule Blitz.TestStateTest do
 
     File.write!(Path.join(project_root, "test/#{app_slug(relative_path)}_test.exs"), """
     defmodule #{module_name(relative_path)}Test do
-      use ExUnit.Case
+      use ExUnit.Case, async: true
 
       test "sample" do
         #{assertion}

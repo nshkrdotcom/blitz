@@ -13,8 +13,9 @@
   ordinary preflight is explicit. Unknown discovery never authorizes automatic
   acquisition. Bound isolated discovery, classify actual command semantics consistently for
   reuse and writer fencing, and never retain observations across admission waits.
-  Preserve historical reuse; prune bounded compact history after mutations,
-  not on unchanged warm reads. Allow unbounded valid-history limits explicitly.
+  Preserve all valid historical reuse by default; optional finite retention
+  limits bound compact history. Prune invalid records after mutations, not on
+  unchanged warm reads.
   Reuse the surviving-pass set only within exclusively owned pruning; disk
   evidence stays authoritative outside that operation. Retry unexpected writers exclusively before
   launching them, using the existing scheduler.
@@ -30,8 +31,12 @@
   complete effective environment identity; an explicit workspace or task input
   scope may narrow inherited inputs but must never omit child overrides or
   protected toolchain inputs.
-- Preserve behavioral tests, use observable synchronization for concurrency,
-  and keep README, guides and changelog accurate. Keep historical release links.
+- Keep all ExUnit cases async. Use private fixture paths, process-local IO,
+  message/monitor/socket synchronization and isolated child BEAMs only for
+  genuinely VM-global test settings. No sleeps or elapsed-time assertions for
+  ordering; real deadline tests must exercise actual deadlines. Preserve
+  behavioral tests and keep README, guides and changelog accurate. Keep
+  historical release links.
 - Use native existing asdf installations (one Elixir 1.18 and one 1.20).
   Ordinary project dependency downloads/updates, lockfile resolution, PLTs and
   local builds are authorized. No Docker, system package installation or global

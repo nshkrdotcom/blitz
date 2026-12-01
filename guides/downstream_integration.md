@@ -38,7 +38,12 @@ Budget ceilings are exceptional limits, not machine-class presets.
 For workspace pipelines, call `Blitz.MixWorkspace.Impact.run_many!/3` with the
 ordered task families and explicit task options. `command_mapper` can adapt
 commands to consumer wrappers; `only_projects` can select project subsets.
-The mapper must preserve project ids. Inferred command estimates are refreshed
+The mapper may rename command IDs; keep them unique within each stage and
+stable across tasks that must share predecessor ordering. Automatic acquisition
+maps its original command once, then uses the validation's mapped cwd, ID
+and environment overrides while retaining acquisition-only environment keys.
+Explicitly requested acquisition tasks keep their own mapped context.
+Inferred command estimates are refreshed
 for the actual executable and argv; retain or supply explicit overrides for
 atypical workloads. `Command.resources` exposes resolved estimates and
 `Command.demand!/2` remains available. Opaque mapped commands are fenced writers unless the task
@@ -46,7 +51,8 @@ explicitly establishes `read_only?: true`; an evidence key alone is not such
 an assertion. Conventional Mix commands retain automatic classification.
 For exact validation, use `force: true` or non-impact execution.
 Blitz performs automatic acquisition for confirmed missing prerequisites.
-Ordinary planning uses literal configuration and filesystem checks by default;
+Ordinary planning uses literal configuration and filesystem checks by default,
+including fixed paths exposed through literal attributes or data-only helpers;
 Impact can also resolve dynamic dependency and lockfile paths in an isolated
 child. Set `preflight?: :inspect` for ordinary tasks that explicitly need that
 dynamic discovery, or `preflight?: false` to disable preflight. Unknown

@@ -78,10 +78,12 @@ defmodule Blitz.MixWorkspace.DependencyState do
   end
 
   defp missing_directory(root, command) do
-    with {:ok, fields, _forms} <- fixed_project(root),
-         lockfile when is_binary(lockfile) <- Keyword.get(fields, :lockfile, "mix.lock"),
+    with {:ok, fields, forms} <- fixed_project(root),
+         lockfile when is_binary(lockfile) <-
+           fixed_path(Keyword.get(fields, :lockfile, "mix.lock"), forms, command),
          deps when is_binary(deps) <-
-           effective(command, "MIX_DEPS_PATH") || Keyword.get(fields, :deps_path, "deps"),
+           effective(command, "MIX_DEPS_PATH") ||
+             fixed_path(Keyword.get(fields, :deps_path, "deps"), forms, command),
          path = Path.expand(lockfile, root),
          true <- File.regular?(path),
          {:ok, _} <- read_lock(path),
@@ -90,6 +92,24 @@ defmodule Blitz.MixWorkspace.DependencyState do
     else
       _ -> :unknown
     end
+  end
+
+  defp fixed_path(path, _forms, _command) when is_binary(path), do: path
+
+  defp fixed_path(value, forms, command) do
+    with {:ok, functions, _attrs} <- literal_forms(forms, %{}, %{}),
+         %{project: {:def, _, attrs}} <- functions do
+      context = %{
+        env: effective(command, "MIX_ENV") || "dev",
+        target: effective(command, "MIX_TARGET") || "host"
+      }
+
+      project_value(value, {attrs, context}, functions, MapSet.new([:project]))
+    else
+      _ -> :unknown
+    end
+  rescue
+    _ -> :unknown
   end
 
   defp requirements(deps, command, deadline, inspect?, visited, names) do
@@ -287,7 +307,7 @@ defmodule Blitz.MixWorkspace.DependencyState do
   defp literal_forms([], functions, attrs), do: {:ok, functions, attrs}
 
   defp literal_forms([{:@, _, [{name, _, [value]}]} | rest], functions, attrs)
-       when name in [:version, :app, :moduledoc, :doc, :shortdoc] do
+       when name in [:version, :app, :moduledoc, :doc, :shortdoc, :lockfile, :deps_path] do
     literal_forms(rest, functions, Map.put(attrs, name, literal(value)))
   end
 

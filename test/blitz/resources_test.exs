@@ -87,7 +87,8 @@ defmodule Blitz.ResourcesTest do
   test "explicit budget options only lower the detected capacity" do
     budget = Resources.detect(cpu: 1, memory_mib: 256)
     assert budget.cpu <= 1 and budget.cpu > 0
-    assert budget.memory_mib <= 256
+    assert is_nil(budget.memory_mib) or budget.memory_mib <= 256
+    assert budget.memory_ceiling <= 256
     refute Map.has_key?(budget, :taskset)
     refute Map.has_key?(budget, :ids)
     assert_raise ArgumentError, fn -> Resources.detect(cpu: 0) end

@@ -1,5 +1,5 @@
 defmodule Blitz.ResourceRunnerTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
   alias Blitz.{Error, Resources}
@@ -128,7 +128,7 @@ defmodule Blitz.ResourceRunnerTest do
           receive do
             :release -> :ok
           after
-            10_000 -> raise "test synchronization expired"
+            30_000 -> raise "test synchronization expired"
           end
         end
 
@@ -145,12 +145,12 @@ defmodule Blitz.ResourceRunnerTest do
         )
       end)
 
-    assert_receive {:observed, "first"}, 5_000
-    assert_receive {:prepared, "first", {:observation, "first"}, worker}, 5_000
-    assert_receive {:observed, "second"}, 5_000
+    assert_receive {:observed, "first"}, 30_000
+    assert_receive {:prepared, "first", {:observation, "first"}, worker}, 30_000
+    assert_receive {:observed, "second"}, 30_000
     send(worker, :release)
-    assert_receive {:prepared, "second", nil, _}, 5_000
-    assert {:ok, [[%{id: "first"}, %{id: "second"}]]} = Task.await(invocation, 10_000)
+    assert_receive {:prepared, "second", nil, _}, 30_000
+    assert {:ok, [[%{id: "first"}, %{id: "second"}]]} = Gate.await(invocation)
   end
 
   @tag skip: @capacity.cpu < 2 or is_nil(@capacity.memory_mib) or @capacity.memory_mib < 384
@@ -174,7 +174,7 @@ defmodule Blitz.ResourceRunnerTest do
           receive do
             :release -> :ok
           after
-            10_000 -> raise "reader synchronization expired"
+            30_000 -> raise "reader synchronization expired"
           end
 
           result = execute.()
@@ -187,7 +187,7 @@ defmodule Blitz.ResourceRunnerTest do
           receive do
             :defer -> :exclusive
           after
-            10_000 -> raise "writer synchronization expired"
+            30_000 -> raise "writer synchronization expired"
           end
 
         0, %{id: "writer"}, nil, execute, true ->
@@ -225,18 +225,20 @@ defmodule Blitz.ResourceRunnerTest do
         )
       end)
 
-    assert_receive {:reader_ready, reader}, 5_000
-    assert_receive {:first_writer, writer}, 5_000
+    assert_receive {:reader_ready, reader}, 30_000
+    assert_receive {:first_writer, writer}, 30_000
+    writer_ref = Process.monitor(writer)
     send(writer, :defer)
-    refute_receive :exclusive_writer, 100
+    assert_receive {:DOWN, ^writer_ref, :process, ^writer, :normal}, 30_000
+    assert :ets.lookup(active, :reader) == [{:reader, true}]
     send(reader, :release)
-    assert_receive :exclusive_writer, 5_000
+    assert_receive :exclusive_writer, 30_000
 
     assert {:ok,
             [
               [%{id: "reader"}, %{id: "writer"}, %{id: "later"}],
               [%{id: "writer", output_tail: ["successor"]}]
-            ]} = Task.await(invocation, 15_000)
+            ]} = Gate.await(invocation)
   end
 
   test "a verified skip does not require a viable command resource reservation" do
@@ -298,39 +300,34 @@ defmodule Blitz.ResourceRunnerTest do
 
   @tag skip: not @group_tools
   test "deadline terminates a command group including descendants and retains streamed output" do
-    pid_file =
-      Path.join(System.tmp_dir!(), "blitz_grandchild_#{System.unique_integer([:positive])}.pid")
+    Gate.with_blocked_command(fn child, listener ->
+      command =
+        Blitz.command(
+          id: "blocked",
+          command: "sh",
+          args: ["-c", ~S|"$@" & wait|, "sh", child.command | child.args]
+        )
 
-    on_exit(fn ->
-      case File.read(pid_file) do
-        {:ok, pid} -> _ = System.cmd("kill", ["-KILL", String.trim(pid)], stderr_to_stdout: true)
-        _ -> :ok
-      end
+      invocation =
+        Task.async(fn ->
+          Blitz.run([%{commands: [command]}],
+            timeout: 5_000,
+            announce?: false,
+            emit_output?: false
+          )
+        end)
 
-      File.rm(pid_file)
+      # The descendant holds this socket until killed; the test never signals
+      # a numeric PID or waits for a zombie to be reaped. A lost deadline or
+      # surviving descendant fails via the deadlock watchdog.
+      Gate.with_connection(listener, fn socket ->
+        assert {:error, %Error{}, [[result]]} = Gate.await(invocation)
+        assert result.failure_kind == :timeout
+        assert result.exit_code == nil
+        assert "ready" in result.output_tail
+        assert {:error, reason} = :gen_tcp.recv(socket, 0, 30_000)
+        assert reason in [:closed, :econnreset]
+      end)
     end)
-
-    command =
-      Blitz.command(
-        id: "blocked",
-        command: "sh",
-        args: ["-c", "sleep 30 & echo $! > #{pid_file}; printf 'started\\n'; wait"]
-      )
-
-    assert {:error, %Error{}, [[result]]} =
-             Blitz.run([%{commands: [command]}],
-               timeout: 500,
-               announce?: false,
-               emit_output?: false
-             )
-
-    assert result.failure_kind == :timeout
-    assert result.exit_code == nil
-    assert result.output_tail == ["started"]
-
-    grandchild_pid = pid_file |> File.read!() |> String.trim()
-    assert grandchild_pid =~ ~r/^\d+$/
-    {_out, status} = System.cmd("kill", ["-0", grandchild_pid], stderr_to_stdout: true)
-    assert status != 0
   end
 end

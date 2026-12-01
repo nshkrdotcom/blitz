@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   actual dependency paths and transitive requirements when known. Unknown
   discovery neither authorizes acquisition nor establishes passing evidence.
   Recheck planned acquisition at readiness; use mapped target context.
+  Map original commands once each, align automatic acquisition with the mapped
+  validation, and allow unique mapped IDs without treating them as paths.
 - Read project source bytes once per observation and share content digests
   across task profiles. Deduplicate package-closure traversal within each
   observation and nested-project boundary checks within each file scan.
@@ -66,7 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digest records, optional audit streams and automatic post-write pruning. Keep
   configurable recent passing states per project/task and valid manifests;
   retain explicit pruning without scanning unchanged warm reads by default.
-  Keep an explicit unlimited-history option. Validate retained manifests and
+  Retain all valid historical states and manifests by default, avoiding
+  grouping/sorting when no finite retention limit applies. Validate retained manifests and
   baseline entries against the surviving pass set during pruning, without
   reopening pass records for each reference. Remove invalid references without
   resurrecting revoked evidence. Support
@@ -81,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Validate benchmark fixture options, reject nonempty options in default
   workspace mode and align explicit planning's execution fail-fast default.
   Document planning differences instead of silently dropping options.
+- Run every ExUnit case asynchronously. Isolate tests needing VM-global
+  settings in child BEAMs, reuse explicit benchmark fixture execution, and
+  synchronize lifecycle tests using observable readiness and monitors rather
+  than sleeps, PID polling or elapsed-time thresholds.
 
 ### Removed
 

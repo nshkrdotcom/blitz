@@ -12,9 +12,9 @@ defmodule Mix.Tasks.Blitz.TestState.Prune do
       mix blitz.test_state.prune --keep-per-task 16 --keep-manifests 32
       mix blitz.test_state.prune --store-dir /tmp/blitz-state --retention audit
 
-  Keep 32 recent passing states per project/task and 64 valid manifests by
-  default. Zero discards the corresponding retained index; infinity retains
-  all valid history for that index. Audit retention
+  Keep all valid history by default. Finite limits retain recent passing
+  states per project/task and valid manifests; zero discards the corresponding
+  index. Audit retention
   preserves audit streams; compact retention removes them.
   """
 

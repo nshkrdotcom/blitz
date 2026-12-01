@@ -1,7 +1,7 @@
+Code.require_file("../../bench/workload_runner.exs", __DIR__)
+
 defmodule Blitz.BenchmarkWorkloadTest do
-  # The driver reads System.argv/0. Exercise the actual script with isolated
-  # fixtures, restoring argv even on failure, and never overlap other tests.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   import ExUnit.CaptureIO
 
   @driver Path.expand("../../bench/workload.exs", __DIR__)
@@ -102,17 +102,36 @@ defmodule Blitz.BenchmarkWorkloadTest do
     assert File.read!(marker(root, "ok")) == "run\nrun\n"
   end
 
+  @tag :tmp_dir
+  test "script entry point accepts a fixture without changing the test VM argv", %{tmp_dir: root} do
+    marker = Path.join(root, "entry-ran")
+    fixture = Path.join(root, "entry.exs")
+
+    config = %{
+      mode: :raw,
+      opts: @runner,
+      stages: [
+        %{
+          commands: [
+            [id: "entry", command: "sh", args: ["-c", "printf ok > \"$1\"", "sh", marker]]
+          ]
+        }
+      ]
+    }
+
+    File.write!(fixture, inspect(config, limit: :infinity, printable_limit: :infinity))
+    vm = Blitz.TestSupport.IsolatedVM
+    original = System.argv()
+    {output, 0} = System.cmd(vm.executable(), vm.args([@driver, fixture]), stderr_to_stdout: true)
+    assert output =~ "WORKLOAD_US="
+    assert File.read!(marker) == "ok"
+    assert System.argv() == original
+  end
+
   defp run_driver(root, config) do
     path = Path.join(root, "fixture.exs")
     File.write!(path, inspect(config, limit: :infinity, printable_limit: :infinity))
-    original = System.argv()
-    System.argv([path])
-
-    try do
-      capture_io(fn -> Code.eval_file(@driver) end)
-    after
-      System.argv(original)
-    end
+    capture_io(fn -> Blitz.Bench.Workload.run_file!(path) end)
   end
 
   # A tiny observable executable fixture, not a production Mix substitute.

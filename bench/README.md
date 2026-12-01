@@ -10,8 +10,10 @@ Record incomplete samples and do not compare sampled wall time with unsampled
 wall time. Check exit statuses, logs and process cleanup separately.
 
 `workload.exs` accepts one trusted external Elixir fixture file returning a map.
-Compile the tested checkout before running it. Keep the driver and fixture
-files outside timed source trees when comparing multiple revisions. Example
+Keep its sibling `workload_runner.exs` with it: the script delegates to the same
+explicit-input runner used by the async tests, without changing VM-global argv.
+Compile the tested checkout before running it. Keep both driver files and the
+fixture files outside timed source trees when comparing multiple revisions. Example
 fixture for a raw command scaling case:
 
 ```elixir

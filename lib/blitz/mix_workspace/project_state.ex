@@ -17,11 +17,11 @@ defmodule Blitz.MixWorkspace.ProjectState do
         deadline \\ nil,
         diagnostics? \\ false
       ) do
-    root = Path.expand(command.cd || workspace.root)
+    root = Path.expand(command.cd || File.cwd!())
     config = MixWorkspace.task_config(workspace, task)
     runner = Map.new(Keyword.get(opts, :runner, [])) |> Map.put_new(:emit_output?, true)
-    env = effective_env(command, runner)
     command = %{command | env: ProcessExecution.child_env(command, runner), cd: root}
+    env = effective_env(command)
     deadline = deadline || DependencyState.deadline(Map.get(runner, :timeout, :infinity))
     # A command that is a writer even with an empty alias set cannot reuse
     # evidence. Avoid discovery and input hashing on its actual run; an
@@ -167,8 +167,8 @@ defmodule Blitz.MixWorkspace.ProjectState do
     }
   end
 
-  defp effective_env(command, options) do
-    Enum.reduce(ProcessExecution.child_env(command, options), System.get_env(), fn
+  defp effective_env(command) do
+    Enum.reduce(command.env, System.get_env(), fn
       {key, nil}, env -> Map.delete(env, key)
       {key, value}, env -> Map.put(env, key, value)
     end)
@@ -476,7 +476,9 @@ defmodule Blitz.MixWorkspace.ProjectState do
   end
 
   defp aggregate_docs(workspace, command, :docs, store, opts, project_paths) do
-    if command.id in Keyword.get(opts[:impact_policy] || [], :aggregate_docs_projects, []) do
+    project = Path.relative_to(command.cd, workspace.root)
+
+    if project in Keyword.get(opts[:impact_policy] || [], :aggregate_docs_projects, []) do
       Enum.map(project_paths, fn path ->
         state = FileFingerprint.project(workspace.root, path, store.root)
         {path, if(state.known?, do: state.docs_hash, else: {:unknown, :docs_inputs})}
