@@ -32,13 +32,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exclusively before launch, keeping predecessor ordering and grouped results.
   Ordinary workspace execution does not use Impact evidence.
 - Separate subprocess execution from scheduling. Resolve the executable against
-  the child's working directory and effective PATH, preserve exact argv and
-  environment removals, retain bounded output tails and complete optional logs,
+  the child's working directory and effective PATH, preserve exact argv,
+  pass environment overrides and removals to the port, retain bounded output
+  tails and complete optional logs,
   and preserve the progress heartbeat. Use child-local ANSI configuration
   rather than rewriting Mix invocations.
 - Retain conditional GNU timeout/kill support for finite deadlines and group
-  cancellation on supported hosts; ordinary execution works with native ports
-  when those tools are absent. No third-party runtime dependency is introduced.
+  cancellation on supported hosts; ordinary execution works with OTP ports
+  when those tools are absent. No third-party runtime dependency or native
+  compilation requirement is introduced.
 - Discover conventional literal Mix dependencies without evaluating project code
   in the coordinator, including data-only helpers and common literal attributes.
   Default ordinary planning to literal and filesystem preflight, including the
@@ -85,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workspace mode and align explicit planning's execution fail-fast default.
   Bound the external measurement watchdog and keep its stdin noninteractive.
 - Redirect Unix command and inspector stdin through a fixed exec redirection.
+  Document environment normalization and executable-text fallback.
   Bound optional supervision probes and preserve queued output on timeout.
 - Normalize nested Git scope and changed-file coordinates, observe ignored
   conventional inputs and configured source/test/config paths, and check

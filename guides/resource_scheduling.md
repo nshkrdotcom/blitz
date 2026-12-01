@@ -90,14 +90,26 @@ is not proof that all background descendants stopped. Programs that create
 separate sessions or process groups can escape group cleanup. Do not use Blitz
 as a sandbox or service supervisor; ordinary build/test commands should finish
 their own subprocesses. Without the optional GNU tools, unlimited commands
-execute directly through an OTP port. Closing that port is not a guarantee
+execute through an OTP port without the GNU timeout wrapper. Closing that port is not a guarantee
 of OS-process termination. On Unix both commands and Mix inspectors start
 with stdin redirected to `/dev/null` by a fixed `/bin/sh` exec redirection;
 argv is passed as separate arguments, never interpolated into shell code.
-This is a POSIX-host contract, not a verified Windows EOF guarantee. The
-system shell can normalize environment entries (notably PWD and names that
-are not shell identifiers), and exec-format errors can appear as child exits.
-Ordinary named environment overrides and removals are still passed to the port.
+This is a POSIX-host contract, not a verified Windows EOF guarantee.
+
+Blitz passes environment overrides and removals to the port. The port and
+system shell can normalize the resulting environment, including special
+variables such as `PWD` and `IFS` and names that are not shell identifiers.
+Blitz uses an empty requested `PATH` to search the working directory and a
+removed `PATH` to disable unqualified executable lookup. This does not
+guarantee that the launched process receives an empty or absent `PATH`.
+Evidence identity includes the effective environment before launch
+normalization.
+
+Executable text without a shebang may be interpreted as shell code instead
+of producing a native executable-format error. GNU timeout can also perform
+executable-format fallback. Supply OS-supported executables or scripts with
+valid shebangs; do not rely on exact native `execve` semantics.
+
 An unexpected worker death stops new admission for
 the invocation because its external workload may have survived.
 

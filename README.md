@@ -18,7 +18,8 @@ qualification engine.
 ```
 
 Requires Elixir 1.18 or later and compatible OTP. Blitz has no third-party
-runtime dependencies. Ordinary execution does not require GNU timeout or kill;
+runtime dependencies or native compilation requirements. Ordinary execution
+does not require GNU timeout or kill;
 finite execution deadlines retain their conditional GNU-tool support. Until
 publication, use a local path dependency for this source.
 
@@ -66,6 +67,12 @@ Commands take explicit argv, working directory, environment overrides, and an
 optional `output_path`. Logs stream with command labels, retain bounded tails,
 and report progress every ten seconds. For quiet automation use
 `announce?: false, emit_output?: false`.
+
+Unix commands and Mix inspectors receive EOF on stdin through a fixed shell
+exec redirection. Arguments remain separate, but exact OS environment
+and native executable-format semantics are not guaranteed. Use executables
+or scripts with valid shebangs; see
+[execution limits](guides/resource_scheduling.md#failure-and-deadlines).
 
 ## Automatic resource scheduling
 
@@ -153,7 +160,7 @@ set finite `keep_per_task` and `keep_manifests` limits to bound their growth.
 Manual `mix blitz.test_state.prune` remains available. Workspace or task `env_inputs`
 can explicitly scope inherited environment identity (for example
 `{:except, ["CI_JOB_ID"]}`) without changing the child environment. The default
-hashes the complete effective environment.
+hashes the complete effective environment before platform launch normalization.
 
 ## Breaking changes from 0.4.x
 
