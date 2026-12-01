@@ -427,7 +427,7 @@ defmodule Blitz.Scheduler do
             state
           end
 
-        apply_memory_sample(state, sample, max(0, now(state) - started), true, pressure?, time)
+        apply_memory_sample(state, sample, max(0, now(state) - started), pressure?, time)
     end
   end
 
@@ -468,7 +468,7 @@ defmodule Blitz.Scheduler do
     }
   end
 
-  defp apply_memory_sample(state, sample, elapsed, probed?, pressure?, time) do
+  defp apply_memory_sample(state, sample, elapsed, pressure?, time) do
     {state, sample} = rediscover_scope(state, sample)
 
     memory =
@@ -483,10 +483,7 @@ defmodule Blitz.Scheduler do
         last_psi_at: if(pressure?, do: time, else: state.last_psi_at)
     }
 
-    state =
-      if probed?,
-        do: update_stats(state, %{memory_probes: 1, memory_probe_ms: elapsed}),
-        else: state
+    state = update_stats(state, %{memory_probes: 1, memory_probe_ms: elapsed})
 
     state =
       if old.headroom != memory.headroom,
@@ -942,7 +939,6 @@ defmodule Blitz.Scheduler do
     |> apply_memory_sample(
       sample,
       max(0, now(state) - job.started),
-      true,
       job.pressure?,
       job.started
     )
