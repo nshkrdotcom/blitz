@@ -185,37 +185,31 @@ defmodule Blitz.TestState.Store do
   end
 
   def pipeline_manifest(store, digest) do
-    if owned?(store) and valid_digest?(digest) do
-      case read_json(manifest_path(store, digest)) do
-        %{
-          "pipeline_hash" => ^digest,
-          "status" => "passed",
-          "task_state_hashes" => hashes,
-          "total_commands" => count,
-          "recorded_at_us" => timestamp
-        }
-        when is_list(hashes) and is_integer(count) and count >= 0 and is_integer(timestamp) ->
-          if Enum.all?(hashes, &valid_digest?/1),
-            do:
-              {:ok,
-               %{
-                 pipeline_hash: digest,
-                 total_commands: count,
-                 task_state_hashes: hashes,
-                 recorded_at_us: timestamp
-               }},
-            else: :error
-
-        _ ->
-          :error
-      end
+    with true <- owned?(store) and valid_digest?(digest),
+         %{
+           "pipeline_hash" => ^digest,
+           "status" => "passed",
+           "task_state_hashes" => hashes,
+           "total_commands" => count,
+           "recorded_at_us" => timestamp
+         }
+         when is_list(hashes) and is_integer(count) and count >= 0 and is_integer(timestamp) <-
+           read_json(manifest_path(store, digest)),
+         true <- Enum.all?(hashes, &valid_digest?/1) do
+      {:ok,
+       %{
+         pipeline_hash: digest,
+         total_commands: count,
+         task_state_hashes: hashes,
+         recorded_at_us: timestamp
+       }}
     else
-      :error
+      _ -> :error
     end
   end
 
   # Prune after mutations (including manifest publication), not on exact
-  # read-only warm skips. Keep recent successful states per project/task,
+  # read-only warm skips. Keep successful states per project/task,
   # so A -> B -> A remains useful within the configured history.
   # Nonpassing records are not reusable; their history belongs in audit mode.
   def prune!(store, opts \\ []) do

@@ -8,6 +8,6 @@ mix compile --warnings-as-errors
 mix test --warnings-as-errors
 mix credo --strict
 mix dialyzer
-mix docs
+mix docs --warnings-as-errors
 mix run --no-start examples/raw.exs
 mix hex.build

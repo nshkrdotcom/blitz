@@ -171,13 +171,15 @@ defmodule Blitz.ProcessExecutionTest do
 
   defp with_active_command(fun) do
     Gate.with_blocked_command(fn command, listener ->
-      Gate.with_gate(fn gate ->
-        stages = [%{commands: [%{command | id: "active"}, Gate.command("pending", "pending")]}]
-        caller = Gate.run(gate, fn -> Blitz.run(stages, budget: [cpu: 1]) end)
-        %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
-        Gate.with_connection(listener, fn _socket -> fun.(gate, caller, worker) end)
-      end)
+      Gate.with_gate(&with_active_gate(&1, command, listener, fun))
     end)
+  end
+
+  defp with_active_gate(gate, command, listener, fun) do
+    stages = [%{commands: [%{command | id: "active"}, Gate.command("pending", "pending")]}]
+    caller = Gate.run(gate, fn -> Blitz.run(stages, budget: [cpu: 1]) end)
+    %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+    Gate.with_connection(listener, fn _socket -> fun.(gate, caller, worker) end)
   end
 
   defp worker_links(worker) do

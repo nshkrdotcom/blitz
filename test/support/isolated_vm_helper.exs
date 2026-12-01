@@ -8,7 +8,8 @@ defmodule Blitz.TestSupport.IsolatedVM do
   def executable, do: System.find_executable("elixir") || raise("elixir not on PATH")
 
   def args(args) do
-    ["--erl", "+S 2:2 +SDcpu 1 +SDio 1", "-pa", to_string(:code.lib_dir(:blitz, :ebin)) | args]
+    ebin = Blitz |> :code.which() |> Path.dirname()
+    ["--erl", "+S 2:2 +SDcpu 1 +SDio 1", "-pa", ebin | args]
   end
 
   def run!(source, bindings \\ [], options \\ []) do

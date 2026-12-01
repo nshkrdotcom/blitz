@@ -12,14 +12,20 @@ defmodule Blitz.TestState.FileFingerprint do
     store = if store, do: Blitz.MixWorkspace.canonical_path(store)
     {files, listed?} = project_files(directory, store)
     entries = Map.new(files, &{&1, entry(Path.join(directory, &1))})
-    entries = Map.put_new_lazy(entries, "mix.exs", fn -> entry(Path.join(directory, "mix.exs")) end)
-    entries = Map.put_new_lazy(entries, "mix.lock", fn -> entry(Path.join(directory, "mix.lock")) end)
+
+    entries =
+      Map.put_new_lazy(entries, "mix.exs", fn -> entry(Path.join(directory, "mix.exs")) end)
+
+    entries =
+      Map.put_new_lazy(entries, "mix.lock", fn -> entry(Path.join(directory, "mix.lock")) end)
+
     {after_files, after_listed?} = project_files(directory, store)
 
     %{
       project_path: project_path,
-      known?: listed? and after_listed? and files == after_files and
-        Enum.all?(entries, fn {_, value} -> known?(value) end),
+      known?:
+        listed? and after_listed? and files == after_files and
+          Enum.all?(entries, fn {_, value} -> known?(value) end),
       files_hash: hash_entries(entries, fn _ -> true end),
       source_hash: hash_entries(entries, &source_file?/1),
       test_hash: hash_entries(entries, &test_file?/1),
@@ -38,7 +44,11 @@ defmodule Blitz.TestState.FileFingerprint do
     store = if store, do: Blitz.MixWorkspace.canonical_path(store)
     # Resolve the parent only, retaining the final symlink itself in identity.
     path = Path.expand(path)
-    tree(Path.join(Blitz.MixWorkspace.canonical_path(Path.dirname(path)), Path.basename(path)), store)
+
+    tree(
+      Path.join(Blitz.MixWorkspace.canonical_path(Path.dirname(path)), Path.basename(path)),
+      store
+    )
   end
 
   def known?({:unknown, _}), do: false
@@ -47,9 +57,10 @@ defmodule Blitz.TestState.FileFingerprint do
   defp project_files(directory, store) do
     case Git.repo_files(directory) do
       {:ok, files} ->
-        candidates = Enum.reject(files, fn file ->
-          excluded?(file) or inside?(Path.join(directory, file), store)
-        end)
+        candidates =
+          Enum.reject(files, fn file ->
+            excluded?(file) or inside?(Path.join(directory, file), store)
+          end)
 
         nested = nested_projects(directory, candidates)
 
@@ -75,58 +86,78 @@ defmodule Blitz.TestState.FileFingerprint do
     case File.ls(directory) do
       {:ok, names} ->
         names
-        |> Enum.sort()
-        |> Enum.reduce({[], true}, fn name, {files, known?} ->
-          child = if relative == "", do: name, else: Path.join(relative, name)
-          path = Path.join(root, child)
-
-          cond do
-            name in @generated or inside?(path, store) -> {files, known?}
-            File.dir?(path) and File.regular?(Path.join(path, "mix.exs")) -> {files, known?}
-            true ->
-              case File.lstat(path) do
-                {:ok, %{type: :directory}} ->
-                  {nested, nested_known?} = walk(root, child, store)
-                  {files ++ nested, known? and nested_known?}
-
-                {:ok, _} -> {[child | files], known?}
-                {:error, _} -> {files, false}
-              end
-          end
-        end)
+        |> Enum.reduce({[], true}, &walk_entry(&1, &2, root, relative, store))
         |> then(fn {files, known?} -> {Enum.sort(files), known?} end)
 
-      {:error, _} -> {[], false}
+      {:error, _} ->
+        {[], false}
     end
   end
 
+  defp walk_entry(name, {files, known?}, root, relative, store) do
+    child = if relative == "", do: name, else: Path.join(relative, name)
+    path = Path.join(root, child)
+
+    if name in @generated or inside?(path, store) do
+      {files, known?}
+    else
+      case File.lstat(path) do
+        {:ok, %{type: :directory}} ->
+          {nested, nested_known?} = walk_project_dir(root, child, path, store)
+          {nested ++ files, known? and nested_known?}
+
+        {:ok, _} ->
+          {[child | files], known?}
+
+        {:error, _} ->
+          {files, false}
+      end
+    end
+  end
+
+  defp walk_project_dir(root, child, path, store) do
+    if File.regular?(Path.join(path, "mix.exs")),
+      do: {[], true},
+      else: walk(root, child, store)
+  end
+
   defp tree(path, store) do
-    cond do
-      inside?(path, store) -> {:unknown, :state_store_is_not_an_input}
-      true ->
-        case File.lstat(path) do
-          {:ok, %{type: :directory}} -> directory_state(path, store)
-          {:error, :enoent} -> :missing
-          {:ok, _} -> entry(path)
-          {:error, reason} -> {:unknown, reason}
-        end
+    if inside?(path, store) do
+      {:unknown, :state_store_is_not_an_input}
+    else
+      case File.lstat(path) do
+        {:ok, %{type: :directory}} -> directory_state(path, store)
+        {:error, :enoent} -> :missing
+        {:ok, _} -> entry(path)
+        {:error, reason} -> {:unknown, reason}
+      end
     end
   end
 
   defp directory_state(path, store) do
     with {:ok, names} <- File.ls(path),
          names = Enum.sort(names),
-         entries =
-           for name <- names, name != ".git", not inside?(Path.join(path, name), store),
-             do: {name, tree(Path.join(path, name), store)},
+         entries = directory_entries(path, store, names),
          {:ok, after_names} <- File.ls(path),
          true <- names == Enum.sort(after_names) do
-      if Enum.all?(entries, fn {_, value} -> known?(value) end),
-        do: {:directory, Hash.hash("directory", entries)},
-        else: {:unknown, :directory_input_unknown}
+      directory_identity(entries)
     else
       _ -> {:unknown, :directory_changed_or_unreadable}
     end
+  end
+
+  defp directory_identity(entries) do
+    if Enum.all?(entries, fn {_, value} -> known?(value) end),
+      do: {:directory, Hash.hash("directory", entries)},
+      else: {:unknown, :directory_input_unknown}
+  end
+
+  defp directory_entries(path, store, names) do
+    for name <- names,
+        name != ".git",
+        child = Path.join(path, name),
+        not inside?(child, store),
+        do: {name, tree(child, store)}
   end
 
   defp entry(path) do
@@ -174,7 +205,8 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp stable_stat(stat),
-    do: Map.take(stat, [:type, :mode, :size, :mtime, :ctime, :inode, :major_device, :minor_device])
+    do:
+      Map.take(stat, [:type, :mode, :size, :mtime, :ctime, :inode, :major_device, :minor_device])
 
   defp hash_entries(entries, predicate) do
     entries
@@ -205,10 +237,17 @@ defmodule Blitz.TestState.FileFingerprint do
   defp ancestor_dirs(dir), do: dir |> Path.split() |> Enum.scan(&Path.join(&2, &1))
   defp excluded?(path), do: Enum.any?(Path.split(path), &(&1 in @generated))
 
-  defp source_file?(path), do: String.starts_with?(path, ["lib/", "src/", "priv/", "config/"]) or path == "mix.exs"
+  defp source_file?(path),
+    do: String.starts_with?(path, ["lib/", "src/", "priv/", "config/"]) or path == "mix.exs"
+
   defp test_file?(path), do: String.starts_with?(path, "test/")
-  defp docs_file?(path), do: String.ends_with?(path, ".md") or String.starts_with?(path, ["guides/", "docs/"])
+
+  defp docs_file?(path),
+    do: String.ends_with?(path, ".md") or String.starts_with?(path, ["guides/", "docs/"])
+
   defp format_file?(path), do: String.ends_with?(path, [".ex", ".exs"])
   defp credo_file?(path), do: String.ends_with?(path, [".ex", ".exs"])
-  defp config_file?(path), do: String.starts_with?(path, "config/") or path in [".formatter.exs", ".credo.exs"]
+
+  defp config_file?(path),
+    do: String.starts_with?(path, "config/") or path in [".formatter.exs", ".credo.exs"]
 end

@@ -270,16 +270,16 @@ defmodule Blitz.MixWorkspaceTest do
           ]
         )
 
-      IsolatedVM.run!(
-        ~S"""
-        assert System.get_env("MIX_ENV") == "dev"
-        [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :probe_env)
-        assert {:ok, [[result]]} =
-                 Blitz.run([%{commands: [command]}], announce?: false, emit_output?: false)
-        assert "ENV=prod" in result.output_tail
-        assert Map.new(command.env)["MIX_BUILD_PATH"] == Path.join([root, "apps/demo", "_build/prod"])
-        """,
-        [workspace: workspace, root: root], env: [{"MIX_ENV", "dev"}])
+      source = ~S"""
+      assert System.get_env("MIX_ENV") == "dev"
+      [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :probe_env)
+      assert {:ok, [[result]]} =
+               Blitz.run([%{commands: [command]}], announce?: false, emit_output?: false)
+      assert "ENV=prod" in result.output_tail
+      assert Map.new(command.env)["MIX_BUILD_PATH"] == Path.join([root, "apps/demo", "_build/prod"])
+      """
+
+      IsolatedVM.run!(source, [workspace: workspace, root: root], env: [{"MIX_ENV", "dev"}])
     end)
   end
 
@@ -309,15 +309,15 @@ defmodule Blitz.MixWorkspaceTest do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
 
-      IsolatedVM.run!(
-        ~S"""
-        Application.put_env(:elixir, :ansi_enabled, true)
-        output = capture_io(fn -> assert :ok = Blitz.MixWorkspace.run!(workspace, :test, []) end)
-        assert output =~ "==> .: mix test\n"
-        assert output =~ ". | \e[33mansi probe\e[0m"
-        assert output =~ ". | \e[32m."
-        """,
-        [workspace: workspace], env: [{"ELIXIR_ERL_OPTIONS", nil}])
+      source = ~S"""
+      Application.put_env(:elixir, :ansi_enabled, true)
+      output = capture_io(fn -> assert :ok = Blitz.MixWorkspace.run!(workspace, :test, []) end)
+      assert output =~ "==> .: mix test\n"
+      assert output =~ ". | \e[33mansi probe\e[0m"
+      assert output =~ ". | \e[32m."
+      """
+
+      IsolatedVM.run!(source, [workspace: workspace], env: [{"ELIXIR_ERL_OPTIONS", nil}])
     end)
   end
 
@@ -326,24 +326,26 @@ defmodule Blitz.MixWorkspaceTest do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
 
-      IsolatedVM.run!(
-        ~S"""
-        Application.put_env(:elixir, :ansi_enabled, true)
-        [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :test)
-        output_path = Path.join(root, "command.log")
-        command = %{command | output_path: output_path}
-        output = capture_io(fn ->
-          assert [[result]] = Blitz.run!([%{commands: [command]}], prefix_output?: false)
-          assert result.command == "mix"
-          assert result.args == ["test"]
-          assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
-        end)
-        assert output =~ "\e[33mansi probe\e[0m"
-        assert output =~ "\e[32m."
-        assert File.read!(output_path) =~ "\e[33mansi probe\e[0m"
-        assert File.read!(output_path) =~ "\e[32m."
-        """,
-        [workspace: workspace, root: root], env: [{"ELIXIR_ERL_OPTIONS", nil}])
+      source = ~S"""
+      Application.put_env(:elixir, :ansi_enabled, true)
+      [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :test)
+      output_path = Path.join(root, "command.log")
+      command = %{command | output_path: output_path}
+      output = capture_io(fn ->
+        assert [[result]] = Blitz.run!([%{commands: [command]}], prefix_output?: false)
+        assert result.command == "mix"
+        assert result.args == ["test"]
+        assert Enum.any?(result.output_tail, &String.contains?(&1, "\e[32m."))
+      end)
+      assert output =~ "\e[33mansi probe\e[0m"
+      assert output =~ "\e[32m."
+      assert File.read!(output_path) =~ "\e[33mansi probe\e[0m"
+      assert File.read!(output_path) =~ "\e[32m."
+      """
+
+      IsolatedVM.run!(source, [workspace: workspace, root: root],
+        env: [{"ELIXIR_ERL_OPTIONS", nil}]
+      )
     end)
   end
 
@@ -352,25 +354,25 @@ defmodule Blitz.MixWorkspaceTest do
     with_tmp_workspace(fn root ->
       workspace = ansi_workspace(root)
 
-      IsolatedVM.run!(
-        ~S"""
-        for {ansi?, args, emit?} <- [{false, [], true}, {true, ["--no-color"], true}, {true, [], false}] do
-          Application.put_env(:elixir, :ansi_enabled, ansi?)
-          [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :test, args)
-          output = capture_io(fn ->
-            assert [[result]] = Blitz.run!([%{commands: [command]}], announce?: false, emit_output?: emit?)
-            assert "ansi probe" in result.output_tail
-            refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
-          end)
-          if emit? do
-            assert output =~ ". | ansi probe"
-            refute output =~ "\e["
-          else
-            assert output == ""
-          end
+      source = ~S"""
+      for {ansi?, args, emit?} <- [{false, [], true}, {true, ["--no-color"], true}, {true, [], false}] do
+        Application.put_env(:elixir, :ansi_enabled, ansi?)
+        [%{commands: [command]}] = Blitz.MixWorkspace.plan(workspace, :test, args)
+        output = capture_io(fn ->
+          assert [[result]] = Blitz.run!([%{commands: [command]}], announce?: false, emit_output?: emit?)
+          assert "ansi probe" in result.output_tail
+          refute Enum.any?(result.output_tail, &String.contains?(&1, "\e["))
+        end)
+        if emit? do
+          assert output =~ ". | ansi probe"
+          refute output =~ "\e["
+        else
+          assert output == ""
         end
-        """,
-        [workspace: workspace], env: [{"ELIXIR_ERL_OPTIONS", nil}])
+      end
+      """
+
+      IsolatedVM.run!(source, [workspace: workspace], env: [{"ELIXIR_ERL_OPTIONS", nil}])
     end)
   end
 

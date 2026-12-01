@@ -4,6 +4,8 @@ defmodule Blitz.BenchmarkWorkloadTest do
   use ExUnit.Case, async: true
   import ExUnit.CaptureIO
 
+  alias Blitz.Bench.Workload
+
   @driver Path.expand("../../bench/workload.exs", __DIR__)
   @runner [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
@@ -131,7 +133,7 @@ defmodule Blitz.BenchmarkWorkloadTest do
   defp run_driver(root, config) do
     path = Path.join(root, "fixture.exs")
     File.write!(path, inspect(config, limit: :infinity, printable_limit: :infinity))
-    capture_io(fn -> Blitz.Bench.Workload.run_file!(path) end)
+    capture_io(fn -> Workload.run_file!(path) end)
   end
 
   # A tiny observable executable fixture, not a production Mix substitute.

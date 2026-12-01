@@ -333,33 +333,34 @@ defmodule BlitzTest do
   @tag :scheduler_regression
   @tag skip: not @group_tools
   test "reports timed out workers distinctly from command exits" do
-    Gate.with_blocked_command(fn command, _listener ->
-      assert {:error, %Error{} = error, [[failure]]} =
-               Blitz.run([%{commands: [command]}],
-                 timeout: 250,
-                 announce?: false,
-                 emit_output?: false
-               )
+    assert {:error, %Error{} = error, [[failure]]} =
+             Blitz.run([%{commands: [deadline_command()]}],
+               timeout: 250,
+               announce?: false,
+               emit_output?: false
+             )
 
-      assert failure.failure_kind == :timeout
-      assert failure.exit_code == nil
-      assert failure.duration_ms >= 0
-      assert Exception.message(error) =~ "reason: timeout after 250ms"
-    end)
+    assert failure.failure_kind == :timeout
+    assert failure.exit_code == nil
+    assert failure.output_tail == ["ready"]
+    assert Exception.message(error) =~ "reason: timeout after 250ms"
   end
 
   @tag :scheduler_regression
   @tag skip: not @group_tools
   test "reports staged worker timeouts without launching pending commands" do
-    Gate.with_blocked_command(fn command, _listener ->
-      stages = [%{commands: [%{command | id: "a"}]}, %{commands: [Gate.command("a", "a2")]}]
+    stages = [%{commands: [deadline_command()]}, %{commands: [Gate.command("a", "a2")]}]
 
-      assert {:error, %Error{} = error, [[result], []]} =
-               Blitz.run(stages, timeout: 250, announce?: false, emit_output?: false)
+    assert {:error, %Error{} = error, [[result], []]} =
+             Blitz.run(stages, timeout: 250, announce?: false, emit_output?: false)
 
-      assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
-      assert result.failure_kind == :timeout
-    end)
+    assert [%{id: "a", failure_kind: :timeout, exit_code: nil}] = error.failures
+    assert result.failure_kind == :timeout
+    assert result.output_tail == ["ready"]
+  end
+
+  defp deadline_command do
+    Blitz.command(id: "a", command: "sh", args: ["-c", ~S|printf 'ready\n'; kill -STOP "$$"|])
   end
 
   @tag :scheduler_regression

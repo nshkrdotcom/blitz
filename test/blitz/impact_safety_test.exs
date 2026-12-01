@@ -275,9 +275,12 @@ defmodule Blitz.ImpactSafetyTest do
                :compile,
                [],
                deadline,
-               MixWorkspace.project_paths(config), inspect?: true)
+               MixWorkspace.project_paths(config),
+               inspect?: true
+             )
 
     assert Enum.map(commands, & &1.id) == ["first", "second", "third"]
+    assert File.exists?(Path.join(root, "first/inspected"))
     refute File.exists?(Path.join(root, "second/inspected"))
     refute File.exists?(Path.join(root, "third/inspected"))
   end
@@ -613,14 +616,9 @@ defmodule Blitz.ImpactSafetyTest do
       [:append]
     )
 
-    [%{commands: [command]}] = MixWorkspace.plan(without_preflight(workspace(root)), :compile)
-
-    assert :unknown = DependencyState.observe(root, command, 5_000)
-
-    ordinary =
-      Keyword.put(workspace(root), :tasks, compile: [args: ["compile"], preflight?: false])
-
-    plan = Impact.plan(ordinary, :compile, [], runner: [timeout: 250, emit_output?: false])
+    ordinary = without_preflight(workspace(root))
+    plan = Impact.plan(ordinary, :compile, [], runner: [timeout: 5_000, emit_output?: false])
+    assert File.exists?(marker)
     [%{decisions: [decision]}] = plan.stages
     assert decision.decision == :run
     refute decision.known?
@@ -757,7 +755,10 @@ defmodule Blitz.ImpactSafetyTest do
               {:compile, [], [only_projects: ["."]]},
               {:mutate, []},
               {:test, [], [only_projects: ["apps/child"]]}
-            ], command_mapper: mapper, runner: [budget: [cpu: 2]])
+            ],
+            command_mapper: mapper,
+            runner: [budget: [cpu: 2]]
+          )
         end)
 
       # Different ids deliberately exercise the global writer boundary,
@@ -912,7 +913,10 @@ defmodule Blitz.ImpactSafetyTest do
       override = fn value -> Keyword.put(scoped, :tasks, [compile: [args: ["compile"],
         env_inputs: [], env: fn _ -> [{"CI_TEST_NONCE", value}] end]]) end
       refute digest.(override.("one")) == digest.(override.("two"))
-      """, defaults: defaults, runner: @runner)
+      """,
+      defaults: defaults,
+      runner: @runner
+    )
   end
 
   @tag :tmp_dir
@@ -947,7 +951,10 @@ defmodule Blitz.ImpactSafetyTest do
       overrides = fn value -> Keyword.put(config, :tasks, [compile: [args: ["compile"],
         env: fn _ -> [{"CI_FIXTURE_NONCE", value}] end]]) end
       refute digest.(overrides.("a")) == digest.(overrides.("b"))
-      """, config: config, runner: @runner)
+      """,
+      config: config,
+      runner: @runner
+    )
   end
 
   @tag :tmp_dir

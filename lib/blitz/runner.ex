@@ -202,28 +202,31 @@ defmodule Blitz.Runner do
 
     state = %{state | pending: pending}
 
-    exclusive = state.policy && Enum.find(pending, &Map.get(&1, :exclusive?, false))
+    case {state.policy, pending} do
+      {_, []} -> state
+      {nil, _} -> admit_if_ready(state)
+      {_, _} -> admit_with_policy(state)
+    end
+  end
+
+  defp admit_with_policy(state) do
+    exclusive = Enum.find(state.pending, &exclusive?/1)
+    running? = map_size(state.running) > 0
 
     cond do
-      pending == [] ->
-        state
-
-      state.policy &&
-          Enum.any?(state.running, fn {_, job} -> Map.get(job.item, :exclusive?, false) end) ->
-        state
-
-      exclusive && map_size(state.running) > 0 ->
-        state
-
-      exclusive ->
-        admit_exclusive(state, exclusive)
-
-      Enum.any?(pending, &ready?(&1, state)) ->
-        admit_ready(state, :unobserved)
-
-      true ->
-        state
+      Enum.any?(state.running, fn {_, job} -> exclusive?(job.item) end) -> state
+      exclusive && running? -> state
+      exclusive -> admit_exclusive(state, exclusive)
+      true -> admit_if_ready(state)
     end
+  end
+
+  defp exclusive?(item), do: Map.get(item, :exclusive?, false)
+
+  defp admit_if_ready(state) do
+    if Enum.any?(state.pending, &ready?(&1, state)),
+      do: admit_ready(state, :unobserved),
+      else: state
   end
 
   defp admit_exclusive(state, item) do
@@ -414,19 +417,16 @@ defmodule Blitz.Runner do
       item = Map.merge(job.item, %{exclusive?: true, checked?: true})
 
       pending =
-        Enum.sort_by([item | state.pending], fn pending ->
-          {if(Map.get(pending, :exclusive?, false), do: 0, else: 1),
-           if(Map.get(pending, :exclusive?, false),
-             do: pending.index,
-             else: -pending.demand.priority
-           ), pending.index}
-        end)
+        Enum.sort_by([item | state.pending], &pending_order/1)
 
       %{state | pending: pending}
     else
       complete(state, job.item, result)
     end
   end
+
+  defp pending_order(%{exclusive?: true, index: index}), do: {0, index, index}
+  defp pending_order(item), do: {1, -item.demand.priority, item.index}
 
   defp complete(state, item, result) do
     failed? = Enum.any?(results_for(result), &Result.failed?/1)

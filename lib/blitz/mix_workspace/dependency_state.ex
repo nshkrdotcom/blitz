@@ -40,41 +40,39 @@ defmodule Blitz.MixWorkspace.DependencyState do
     root = command.cd || File.cwd!()
 
     case configuration(root, command, deadline, inspect?) do
-      {:ok, config} ->
-        with {:ok, lock} <- read_lock(config.lockfile) do
-          if File.regular?(config.lockfile) and not File.dir?(config.deps_path) do
-            :needed
-          else
-            key =
-              {Blitz.MixWorkspace.canonical_path(root), effective(command, "MIX_ENV") || "dev"}
-
-            case requirements(config.deps, command, deadline, inspect?, MapSet.new([key]), []) do
-              {:ok, names, _visited} ->
-                missing? =
-                  Enum.any?(required_packages(names, lock), fn name ->
-                    not Map.has_key?(lock, name) or
-                      not File.dir?(Path.join(config.deps_path, name))
-                  end)
-
-                if missing?, do: :needed, else: :ready
-
-              :unknown ->
-                :unknown
-            end
-          end
-        end
-
-      :unknown when not inspect? ->
-        # Preserve the released missing-directory bootstrap heuristic only
-        # when the project exposes fixed paths and an actual readable lock.
-        # Do not infer active package declarations from the entire lock.
-        missing_directory(root, command)
-
-      :unknown ->
-        :unknown
+      {:ok, config} -> configured_acquisition(root, config, command, deadline, inspect?)
+      # Preserve the released missing-directory bootstrap only for fixed
+      # paths and a readable lock. Its other entries may belong to inactive deps.
+      :unknown when not inspect? -> missing_directory(root, command)
+      :unknown -> :unknown
     end
   rescue
     _ -> :unknown
+  end
+
+  defp configured_acquisition(root, config, command, deadline, inspect?) do
+    with {:ok, lock} <- read_lock(config.lockfile) do
+      if File.regular?(config.lockfile) and not File.dir?(config.deps_path) do
+        :needed
+      else
+        package_acquisition(root, config, command, deadline, inspect?, lock)
+      end
+    end
+  end
+
+  defp package_acquisition(root, config, command, deadline, inspect?, lock) do
+    key = {Blitz.MixWorkspace.canonical_path(root), effective(command, "MIX_ENV") || "dev"}
+
+    with {:ok, names, _visited} <-
+           requirements(config.deps, command, deadline, inspect?, MapSet.new([key]), []) do
+      if Enum.any?(required_packages(names, lock), &missing_package?(&1, lock, config.deps_path)),
+        do: :needed,
+        else: :ready
+    end
+  end
+
+  defp missing_package?(name, lock, deps_path) do
+    not Map.has_key?(lock, name) or not File.dir?(Path.join(deps_path, name))
   end
 
   defp missing_directory(root, command) do
@@ -114,64 +112,56 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
   defp requirements(deps, command, deadline, inspect?, visited, names) do
     Enum.reduce_while(deps, {:ok, names, visited}, fn dep, {:ok, names, seen} ->
-      if is_nil(dep.path) do
-        {:cont, {:ok, [dep.app | names], seen}}
-      else
-        key = {Blitz.MixWorkspace.canonical_path(dep.path), dep.env}
-
-        if MapSet.member?(seen, key) do
-          {:cont, {:ok, names, seen}}
-        else
-          env =
-            Command.normalize_env([
-              {"MIX_ENV", dep.env} | List.keydelete(command.env, "MIX_ENV", 0)
-            ])
-
-          child = %{command | env: env, cd: dep.path}
-
-          with {:ok, config} <- configuration(dep.path, child, deadline, inspect?),
-               {:ok, children, seen} <-
-                 requirements(
-                   config.deps,
-                   child,
-                   deadline,
-                   inspect?,
-                   MapSet.put(seen, key),
-                   names
-                 ) do
-            {:cont, {:ok, children, seen}}
-          else
-            _ -> {:halt, :unknown}
-          end
-        end
+      case dependency_requirements(dep, command, deadline, inspect?, seen, names) do
+        {:ok, _, _} = found -> {:cont, found}
+        :unknown -> {:halt, :unknown}
       end
     end)
   end
 
-  def required_packages(names, lock), do: packages(names, lock, MapSet.new()) |> MapSet.to_list()
+  defp dependency_requirements(%{path: nil, app: app}, _, _, _, seen, names),
+    do: {:ok, [app | names], seen}
+
+  defp dependency_requirements(dep, command, deadline, inspect?, seen, names) do
+    key = {Blitz.MixWorkspace.canonical_path(dep.path), dep.env}
+
+    if MapSet.member?(seen, key) do
+      {:ok, names, seen}
+    else
+      child = %{
+        command
+        | cd: dep.path,
+          env: List.keystore(command.env, "MIX_ENV", 0, {"MIX_ENV", dep.env})
+      }
+
+      with {:ok, config} <- configuration(dep.path, child, deadline, inspect?) do
+        requirements(config.deps, child, deadline, inspect?, MapSet.put(seen, key), names)
+      end
+    end
+  end
+
+  def required_packages(names, lock), do: packages(names, lock, %{}) |> Map.keys()
 
   defp packages([], _lock, seen), do: seen
 
   defp packages([name | rest], lock, seen) do
-    if MapSet.member?(seen, name) do
+    if Map.has_key?(seen, name) do
       packages(rest, lock, seen)
     else
-      # Hex lock entries expose their dependency list. An optional dependency
-      # is active only if selected elsewhere in the resolved lock.
-      children =
-        case lock[name] do
-          {:hex, _, _, _, _, _, deps, _} when is_list(deps) ->
-            for {app, _, opts} <- deps,
-                not Keyword.get(opts, :optional, false) or Map.has_key?(lock, to_string(app)),
-                do: to_string(app)
-
-          _ ->
-            []
-        end
-
-      packages(children ++ rest, lock, MapSet.put(seen, name))
+      packages(locked_children(lock[name], lock) ++ rest, lock, Map.put(seen, name, true))
     end
   end
+
+  # An optional locked dependency is active only if it is selected in the lock.
+  defp locked_children({:hex, _, _, _, _, deps, _, _}, lock) when is_list(deps) do
+    for {app, _, opts} <- deps,
+        name = to_string(app),
+        not Keyword.get(opts, :optional, false) or Map.has_key?(lock, name) do
+      name
+    end
+  end
+
+  defp locked_children(_, _), do: []
 
   defp configuration(root, command, deadline, inspect? \\ true) do
     case literal_configuration(root, command) do
@@ -183,7 +173,10 @@ defmodule Blitz.MixWorkspace.DependencyState do
 
       :unknown ->
         remaining = deadline - System.monotonic_time(:millisecond)
-        if remaining > 0, do: inspect_project(root, command, deadline), else: :unknown
+
+        if remaining > 0 and File.regular?(Path.join(root, "mix.exs")),
+          do: inspect_project(root, command, deadline),
+          else: :unknown
     end
   end
 

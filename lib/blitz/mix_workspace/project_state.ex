@@ -42,19 +42,15 @@ defmodule Blitz.MixWorkspace.ProjectState do
       if semantics == :writer and not diagnostics? do
         writer_snapshot(command, task, config, env)
       else
-        observed_snapshot(
-          workspace,
-          command,
-          task,
-          store,
-          opts,
-          project_paths,
-          config,
-          env,
-          discovery,
-          deadline,
-          semantics
-        )
+        context = %{
+          workspace: workspace,
+          project_paths: project_paths,
+          store: store,
+          opts: opts,
+          deadline: deadline
+        }
+
+        observed_snapshot(context, command, task, config, env, discovery, semantics)
       end
     end
   rescue
@@ -93,19 +89,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
     }
   end
 
-  defp observed_snapshot(
-         workspace,
-         command,
-         task,
-         store,
-         opts,
-         project_paths,
-         config,
-         env,
-         discovery,
-         deadline,
-         semantics
-       ) do
+  defp observed_snapshot(context, command, task, config, env, discovery, semantics) do
     root = command.cd
 
     profile =
@@ -114,24 +98,23 @@ defmodule Blitz.MixWorkspace.ProjectState do
         :writer -> :unknown
       end
 
-    state = FileFingerprint.project(root, ".", store.root)
+    state = FileFingerprint.project(root, ".", context.store.root)
 
     {dependency, graph, dependency_known?, materialized?} =
-      dependencies(
-        workspace,
+      dependencies(context, command, profile, state, discovery)
+
+    inputs = additional_inputs(context.workspace, command, config, context.store)
+    tools = toolchain(command, env)
+
+    aggregate =
+      aggregate_docs(
+        context.workspace,
         command,
         profile,
-        store,
-        state,
-        project_paths,
-        opts,
-        discovery,
-        deadline
+        context.store,
+        context.opts,
+        context.project_paths
       )
-
-    inputs = additional_inputs(workspace, command, config, store)
-    tools = toolchain(command, env)
-    aggregate = aggregate_docs(workspace, command, profile, store, opts, project_paths)
 
     identity = %{
       project: command.id,
@@ -243,162 +226,95 @@ defmodule Blitz.MixWorkspace.ProjectState do
     Map.new(Enum.uniq(required ++ present), &{&1, Map.get(env, &1)})
   end
 
-  defp dependencies(
-         workspace,
-         command,
-         task,
-         store,
-         state,
-         project_paths,
-         opts,
-         discovery,
-         deadline
-       ) do
-    # Format and Credo retain their released granular file profiles, while
-    # still observing project declaration/alias information. Dependency-
-    # sensitive tasks include the automatically discovered transitive closure.
-    case discovery do
-      {:ok, observation} ->
-        if task not in [:format, :credo] do
-          material = materialized_inputs(observation, task, store)
+  defp dependencies(_context, _command, _task, _state, :unknown),
+    do: {:unknown, %{}, false, false}
 
-          {nodes, graph, known?, declarations} =
-            closure(
-              workspace,
-              [{command.cd, command, {:ok, observation}, state, true}],
-              %{},
-              %{},
-              true,
-              [],
-              task,
-              store,
-              project_paths,
-              deadline
-            )
+  # Format and Credo use their task profiles without traversing path dependencies.
+  defp dependencies(context, _command, task, _state, {:ok, observed})
+       when task in [:format, :credo] do
+    material = materialized_inputs(observed, task, context.store)
 
-          # All path nodes share the consuming project's resolution. Walk its
-          # locked package closure once, not once per local dependency.
-          materialized? = is_list(declarations) and materialized?(declarations, observation)
-
-          lock_identity =
-            if task == :deps_get and
-                 Keyword.get(
-                   opts[:impact_policy] || [],
-                   :deps_get_lockfile_self_invalidation,
-                   false
-                 ),
-               do: observation.lock
-
-          {%{
-             nodes: nodes,
-             materialized: material,
-             aliases: observation.aliases,
-             lock_identity: lock_identity
-           }, graph, known? and material_known?(material), materialized?}
-        else
-          material = materialized_inputs(observation, task, store)
-
-          {%{
-             aliases: observation.aliases,
-             declarations: observation.declarations,
-             lock: observation.lock,
-             materialized: material
-           }, %{}, material_known?(material),
-           materialized?(observation.declarations, observation)}
-        end
-
-      :unknown ->
-        {:unknown, %{}, false, false}
-    end
+    {%{
+       aliases: observed.aliases,
+       declarations: observed.declarations,
+       lock: observed.lock,
+       materialized: material
+     }, %{}, material_known?(material), materialized?(observed.declarations, observed)}
   end
 
-  defp closure(_, [], nodes, graph, known?, declarations, _, _, _, _),
-    do: {nodes, graph, known?, declarations}
+  defp dependencies(context, command, task, state, {:ok, observed}) do
+    material = materialized_inputs(observed, task, context.store)
+    first = {command.cd, command, {:ok, observed}, state, true}
 
-  defp closure(
-         workspace,
-         [{path, command, discovery, initial_state, selected?} | rest],
-         nodes,
-         graph,
-         known?,
-         declarations,
-         task,
-         store,
-         project_paths,
-         deadline
-       ) do
-    path = Path.expand(path)
+    {nodes, graph, known?, declarations} =
+      closure([first], {%{}, %{}, true, []}, task, context)
+
+    # All path nodes share the consuming project's locked package resolution.
+    materialized? = is_list(declarations) and materialized?(declarations, observed)
+    policy = context.opts[:impact_policy] || []
+
+    lock_identity =
+      if task == :deps_get and Keyword.get(policy, :deps_get_lockfile_self_invalidation, false),
+        do: observed.lock
+
+    {%{
+       nodes: nodes,
+       materialized: material,
+       aliases: observed.aliases,
+       lock_identity: lock_identity
+     }, graph, known? and material_known?(material), materialized?}
+  end
+
+  defp closure([], seen, _, _), do: seen
+
+  defp closure([node | rest], {nodes, _, _, _} = seen, task, context) do
+    {path, command, _, _, _} = node
     physical = MixWorkspace.canonical_path(path)
+    store_root = MixWorkspace.canonical_path(context.store.root)
 
-    if physical == MixWorkspace.canonical_path(store.root) or
-         String.starts_with?(physical, MixWorkspace.canonical_path(store.root) <> "/"),
-       do: raise(ArgumentError, "state directory contains a dependency project")
+    if physical == store_root or String.starts_with?(physical, store_root <> "/"),
+      do: raise(ArgumentError, "state directory contains a dependency project")
 
     key = {physical, List.keyfind(command.env, "MIX_ENV", 0)}
 
     if Map.has_key?(nodes, key) do
-      closure(
-        workspace,
-        rest,
-        nodes,
-        graph,
-        known?,
-        declarations,
-        task,
-        store,
-        project_paths,
-        deadline
-      )
+      closure(rest, seen, task, context)
     else
-      case discovery || DependencyState.observe_until(path, command, deadline) do
-        {:ok, observed} ->
-          children = for dep <- observed.declarations, dep.path, do: dep
-          declarations = if is_list(declarations), do: observed.declarations ++ declarations
-          state = initial_state || FileFingerprint.project(path, ".", store.root)
-          node = dependency_node(state, observed, task, selected?)
-          project = Path.relative_to(path, workspace.root)
-          edges = Enum.map(children, &Path.relative_to(&1.path, workspace.root))
-          graph = Map.update(graph, project, edges, &Enum.uniq(&1 ++ edges))
-
-          next =
-            Enum.map(children, fn dep ->
-              env =
-                Command.normalize_env([
-                  {"MIX_ENV", dep.env} | List.keydelete(command.env, "MIX_ENV", 0)
-                ])
-
-              {dep.path, %{command | cd: dep.path, env: env}, nil, nil,
-               Path.relative_to(dep.path, workspace.root) in project_paths}
-            end)
-
-          closure(
-            workspace,
-            next ++ rest,
-            Map.put(nodes, key, node),
-            graph,
-            known? and state.known?,
-            declarations,
-            task,
-            store,
-            project_paths,
-            deadline
-          )
-
-        :unknown ->
-          closure(
-            workspace,
-            rest,
-            Map.put(nodes, key, :unknown),
-            graph,
-            false,
-            nil,
-            task,
-            store,
-            project_paths,
-            deadline
-          )
-      end
+      {next, seen} = observe_node(node, key, seen, task, context)
+      closure(next ++ rest, seen, task, context)
     end
+  end
+
+  defp observe_node(
+         {path, command, discovery, initial_state, selected?},
+         key,
+         {nodes, graph, known?, declarations},
+         task,
+         context
+       ) do
+    root = context.workspace.root
+
+    case discovery || DependencyState.observe_until(path, command, context.deadline) do
+      {:ok, observed} ->
+        children = for dep <- observed.declarations, dep.path, do: dep
+        declarations = if is_list(declarations), do: observed.declarations ++ declarations
+        state = initial_state || FileFingerprint.project(path, ".", context.store.root)
+        node = dependency_node(state, observed, task, selected?)
+        project = Path.relative_to(path, root)
+        edges = Enum.map(children, &Path.relative_to(&1.path, root))
+        graph = Map.update(graph, project, edges, &Enum.uniq(&1 ++ edges))
+        next = Enum.map(children, &dependency_command(&1, command, context))
+        {next, {Map.put(nodes, key, node), graph, known? and state.known?, declarations}}
+
+      :unknown ->
+        {[], {Map.put(nodes, key, :unknown), graph, false, nil}}
+    end
+  end
+
+  defp dependency_command(dep, command, context) do
+    env = List.keystore(command.env, "MIX_ENV", 0, {"MIX_ENV", dep.env})
+    selected? = Path.relative_to(dep.path, context.workspace.root) in context.project_paths
+    {dep.path, %{command | cd: dep.path, env: env}, nil, nil, selected?}
   end
 
   defp dependency_node(state, observed, :deps_get, _selected?) do
@@ -503,28 +419,27 @@ defmodule Blitz.MixWorkspace.ProjectState do
     else
       files = Enum.map(paths, &{&1, FileFingerprint.path_state(&1)})
 
-      selection =
-        tool_versions(
-          command.cd,
-          Map.get(env, "ASDF_DEFAULT_TOOL_VERSIONS_FILENAME", ".tool-versions")
-        )
-
-      selection =
-        case env["HOME"] do
-          nil -> selection
-          home -> [Path.join(home, ".tool-versions"), Path.join(home, ".asdfrc") | selection]
-        end
-
-      selection =
-        if env["ASDF_CONFIG_FILE"], do: [env["ASDF_CONFIG_FILE"] | selection], else: selection
-
-      configs = Enum.map(Enum.uniq(selection), &{&1, FileFingerprint.path_state(&1)})
+      configs = toolchain_configs(command, env)
 
       if known_inputs?(files) and
-           Enum.all?(configs, fn {_, value} -> FileFingerprint.known?(value) end),
+           material_known?(configs),
          do: {System.version(), System.otp_release(), files, configs},
          else: :unknown
     end
+  end
+
+  defp toolchain_configs(command, env) do
+    filename = Map.get(env, "ASDF_DEFAULT_TOOL_VERSIONS_FILENAME", ".tool-versions")
+    paths = tool_versions(command.cd, filename)
+
+    paths =
+      case env["HOME"] do
+        nil -> paths
+        home -> [Path.join(home, ".tool-versions"), Path.join(home, ".asdfrc") | paths]
+      end
+
+    paths = if env["ASDF_CONFIG_FILE"], do: [env["ASDF_CONFIG_FILE"] | paths], else: paths
+    Enum.map(Enum.uniq(paths), &{&1, FileFingerprint.path_state(&1)})
   end
 
   defp tool_versions(path, filename) do
@@ -555,20 +470,7 @@ defmodule Blitz.MixWorkspace.ProjectState do
   def semantics(command, config, task, aliases) do
     case {Path.basename(command.command), command.args} do
       {"mix", [name | args]} ->
-        family = @families[name]
-        declared? = config.read_only? == true
-
-        conventional? =
-          not is_nil(family) and is_list(aliases) and
-            not overridden?(name, aliases)
-
-        cond do
-          name == "format" and not check_formatted?(args) -> :writer
-          name == "deps.get" and (declared? or conventional?) -> {:acquisition, :deps_get}
-          conventional? -> {:validation, family}
-          declared? -> {:validation, family || :unknown}
-          true -> :writer
-        end
+        mix_semantics(name, args, config.read_only? == true, aliases)
 
       _ when config.read_only? == true and task == :deps_get ->
         {:acquisition, :deps_get}
@@ -578,6 +480,24 @@ defmodule Blitz.MixWorkspace.ProjectState do
 
       _ ->
         :writer
+    end
+  end
+
+  defp mix_semantics("format", args, declared?, aliases) do
+    if check_formatted?(args), do: mix_family("format", declared?, aliases), else: :writer
+  end
+
+  defp mix_semantics(name, _args, declared?, aliases), do: mix_family(name, declared?, aliases)
+
+  defp mix_family(name, declared?, aliases) do
+    family = @families[name]
+
+    if declared? or (family != nil and is_list(aliases) and not overridden?(name, aliases)) do
+      if family == :deps_get,
+        do: {:acquisition, :deps_get},
+        else: {:validation, family || :unknown}
+    else
+      :writer
     end
   end
 

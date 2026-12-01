@@ -37,21 +37,23 @@ defmodule Blitz.MixWorkspace.Impact do
         summary(plan)
       end)
     else
-      Store.with_lock(store, fn ->
-        Store.compact_audit!(store)
-        deadline = planning_deadline(opts)
-        plans = blueprints(workspace, specs, store, git, opts, deadline)
-        digest = pipeline_hash(plans, specs, opts, git)
+      Store.with_lock(store, fn -> run_locked!(workspace, specs, store, git, opts) end)
+    end
+  end
 
-        case fast_pipeline(plans, store, digest, opts, git, deadline) do
-          {:ok, summaries} ->
-            if prune_requested?(opts), do: Store.prune!(store)
-            summaries
+  defp run_locked!(workspace, specs, store, git, opts) do
+    Store.compact_audit!(store)
+    deadline = planning_deadline(opts)
+    plans = blueprints(workspace, specs, store, git, opts, deadline)
+    digest = pipeline_hash(plans, specs, opts, git)
 
-          :miss ->
-            execute_plans!(plans, store, digest, opts, git)
-        end
-      end)
+    case fast_pipeline(plans, store, digest, opts, git, deadline) do
+      {:ok, summaries} ->
+        if prune_requested?(opts), do: Store.prune!(store)
+        summaries
+
+      :miss ->
+        execute_plans!(plans, store, digest, opts, git)
     end
   end
 
@@ -269,44 +271,11 @@ defmodule Blitz.MixWorkspace.Impact do
       not is_nil(baseline) and
         Store.covered_by_baseline?(baseline, command.id, stage.task, digest)
 
-    impacted = impacted_by_task(plan.project_paths, input.graph, plan.policy, plan.changed)
-    path = Path.relative_to(Path.expand(command.cd || File.cwd!()), plan.workspace.root)
-    project = if path == command.id, do: path, else: owning_project(plan.project_paths, path)
-    changed? = impacted?(impacted, stage.task, project)
-    eligible? = input.known? and input.materialized? and input.outputs? and input.reusable?
+    {changed?, change_reason} = project_impact(plan, stage.task, command, input.graph)
+    coverage = {covered?, baseline?, changed?, change_reason}
 
     {decision, reason, source} =
-      cond do
-        plan.opts[:force] ->
-          {:force_run, "force requested", :force}
-
-        stage.preflight? ->
-          {:run, "dependency acquisition required", :preflight}
-
-        not input.reusable? ->
-          {:run, "writer or unrecognized Mix semantics", :unverified}
-
-        not input.known? ->
-          {:run, "inputs could not be established", :unverified}
-
-        not input.materialized? ->
-          {:run, "dependency materialization incomplete", :missing_inputs}
-
-        not input.outputs? ->
-          {:run, "required paths missing", :missing_outputs}
-
-        covered? and eligible? and baseline? and not changed? ->
-          {:skip, "clean baseline passed; not impacted", :clean_baseline}
-
-        covered? and eligible? ->
-          {:skip, "exact passed task state exists", :exact_task_state}
-
-        changed? ->
-          {:run, impact_reason(impacted, stage.task, project), :impacted}
-
-        true ->
-          {:run, "missing clean baseline coverage", :missing_clean_baseline}
-      end
+      select_decision(plan.opts[:force], stage.preflight?, input, coverage)
 
     Map.merge(input, %{
       command: command,
@@ -325,6 +294,43 @@ defmodule Blitz.MixWorkspace.Impact do
         )
     })
   end
+
+  defp project_impact(plan, task, command, graph) do
+    impacted = impacted_by_task(plan.project_paths, graph, plan.policy, plan.changed)
+    path = Path.relative_to(Path.expand(command.cd || File.cwd!()), plan.workspace.root)
+    project = if path == command.id, do: path, else: owning_project(plan.project_paths, path)
+    changed? = impacted?(impacted, task, project)
+    {changed?, if(changed?, do: impact_reason(impacted, task, project))}
+  end
+
+  defp select_decision(true, _, _, _), do: {:force_run, "force requested", :force}
+
+  defp select_decision(_, true, _, _),
+    do: {:run, "dependency acquisition required", :preflight}
+
+  defp select_decision(_, _, %{reusable?: false}, _),
+    do: {:run, "writer or unrecognized Mix semantics", :unverified}
+
+  defp select_decision(_, _, %{known?: false}, _),
+    do: {:run, "inputs could not be established", :unverified}
+
+  defp select_decision(_, _, %{materialized?: false}, _),
+    do: {:run, "dependency materialization incomplete", :missing_inputs}
+
+  defp select_decision(_, _, %{outputs?: false}, _),
+    do: {:run, "required paths missing", :missing_outputs}
+
+  defp select_decision(_, _, _, {true, true, false, _}),
+    do: {:skip, "clean baseline passed; not impacted", :clean_baseline}
+
+  defp select_decision(_, _, _, {true, _, _, _}),
+    do: {:skip, "exact passed task state exists", :exact_task_state}
+
+  defp select_decision(_, _, _, {false, _, true, change_reason}),
+    do: {:run, change_reason, :impacted}
+
+  defp select_decision(_, _, _, _),
+    do: {:run, "missing clean baseline coverage", :missing_clean_baseline}
 
   defp execute_plans!(plans, store, pipeline, opts, git) do
     indexed =
@@ -484,23 +490,8 @@ defmodule Blitz.MixWorkspace.Impact do
       skip: fn number, command ->
         {_, plan, stage} = elem(refs, number)
 
-        cond do
-          plan.opts[:force] == true ->
-            :run
-
-          cold? and not stage.preflight? and first[{stage.task, command.id}] == number ->
-            :run
-
-          true ->
-            decision = decision(plan, stage, command)
-
-            if decision.decision == :skip do
-              explain(plan, decision)
-              {:skip, decision.reason, decision}
-            else
-              {:run, decision}
-            end
-        end
+        first? = cold? and first[{stage.task, command.id}] == number
+        ready_skip(plan, stage, command, first?)
       end,
       run: fn number, command, prepared, execute, exclusive? ->
         {_, plan, stage} = elem(refs, number)
@@ -523,6 +514,21 @@ defmodule Blitz.MixWorkspace.Impact do
       end)
 
     {error, entries}
+  end
+
+  defp ready_skip(plan, stage, command, first?) do
+    if not stage.preflight? and (plan.opts[:force] == true or first?) do
+      :run
+    else
+      decision = decision(plan, stage, command)
+
+      if decision.decision == :skip do
+        explain(plan, decision)
+        {:skip, decision.reason, decision}
+      else
+        {:run, decision}
+      end
+    end
   end
 
   defp run_command(plan, stage, command, prepared, execute, batch_kind, exclusive?) do
@@ -554,26 +560,25 @@ defmodule Blitz.MixWorkspace.Impact do
 
     result = execute.()
 
-    verified? =
-      if Result.failed?(result) or not before.known? or not before.reusable? do
-        false
-      else
-        terminal = observe(plan, stage, command)
-
-        terminal.known? and terminal.reusable? and terminal.materialized? and terminal.outputs? and
-          terminal.task_state_hash == before.task_state_hash
-      end
-
     status =
       cond do
         Result.failed?(result) -> "failed"
-        verified? -> "passed"
+        verified?(plan, stage, command, before) -> "passed"
         true -> "unverified"
       end
 
     record = persist_result!(plan, stage, result, before, status)
     {:executed, result, record}
   end
+
+  defp verified?(plan, stage, command, %{known?: true, reusable?: true} = before) do
+    terminal = observe(plan, stage, command)
+
+    terminal.known? and terminal.reusable? and terminal.materialized? and terminal.outputs? and
+      terminal.task_state_hash == before.task_state_hash
+  end
+
+  defp verified?(_, _, _, _), do: false
 
   defp persist_result!(plan, stage, result, decision, status) do
     Store.append_result!(plan.store, %{
@@ -680,35 +685,7 @@ defmodule Blitz.MixWorkspace.Impact do
     if total == manifest.total_commands do
       verified =
         Enum.reduce_while(plans, {[], MapSet.new()}, fn plan, {summaries, hashes} ->
-          commands = for stage <- plan.stages, command <- stage.commands, do: {stage, command}
-
-          found =
-            Enum.reduce_while(commands, hashes, fn {stage, command}, seen ->
-              if DependencyState.expired?(deadline) do
-                {:halt, :miss}
-              else
-                decision = decision(plan, stage, command, deadline)
-
-                if decision.decision == :skip and decision.covered? and
-                     MapSet.member?(expected, decision.task_state_hash),
-                   do: {:cont, MapSet.put(seen, decision.task_state_hash)},
-                   else: {:halt, :miss}
-              end
-            end)
-
-          if found == :miss do
-            {:halt, :miss}
-          else
-            summary = %{
-              selected: 0,
-              skipped: length(commands),
-              total: length(commands),
-              fast_skipped?: true,
-              executed_results: []
-            }
-
-            {:cont, {[summary | summaries], found}}
-          end
+          verify_manifest_plan(plan, summaries, hashes, expected, deadline)
         end)
 
       case verified do
@@ -720,6 +697,43 @@ defmodule Blitz.MixWorkspace.Impact do
       end
     else
       :miss
+    end
+  end
+
+  defp verify_manifest_plan(plan, summaries, hashes, expected, deadline) do
+    commands = for stage <- plan.stages, command <- stage.commands, do: {stage, command}
+
+    case Enum.reduce_while(
+           commands,
+           hashes,
+           &verify_manifest_command(&1, &2, plan, expected, deadline)
+         ) do
+      :miss ->
+        {:halt, :miss}
+
+      found ->
+        summary = %{
+          selected: 0,
+          skipped: length(commands),
+          total: length(commands),
+          fast_skipped?: true,
+          executed_results: []
+        }
+
+        {:cont, {[summary | summaries], found}}
+    end
+  end
+
+  defp verify_manifest_command({stage, command}, seen, plan, expected, deadline) do
+    if DependencyState.expired?(deadline) do
+      {:halt, :miss}
+    else
+      decision = decision(plan, stage, command, deadline)
+
+      if decision.decision == :skip and decision.covered? and
+           MapSet.member?(expected, decision.task_state_hash),
+         do: {:cont, MapSet.put(seen, decision.task_state_hash)},
+         else: {:halt, :miss}
     end
   end
 
