@@ -7,8 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — Pass 1 candidate
 
-- Extract a generic dynamically fed Scheduler; keep raw same-ID/result policy in
-  Runner and workspace readiness/evidence policy in Impact.
+- Use one shared admission scheduler for static command chains and dynamically
+  fed workspace work. Settle raw predecessors and failures directly in the
+  scheduler; keep workspace readiness/evidence policy in Impact.
 - Replace retained inspection with resource-admitted fresh subprocesses and
   guarded independent metadata reuse.
 - Start cold v3 current-variant records with owner-only publication, pending
@@ -25,9 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Perform eligible inspections within preparation and verification workers,
   with separate admission under constrained memory or aggregate inspection.
-- Release raw same-ID successors directly and batch workspace readiness
-  submissions before releasing admission. Drain the shared queue in a single
-  pass and settle fail-fast cancellation without per-job requests.
+- Admit raw same-ID successors without owner completion round trips and batch
+  workspace readiness submissions before acknowledging evidence publication.
+  Drain the shared queue in a single pass and settle fail-fast cancellation
+  without per-job requests.
 
 - Derive capacity and headroom from one set of resource observations and use
   the current discovery sample for initial admission without another probe.

@@ -12,9 +12,44 @@ defmodule Blitz.Scheduler do
     Result
   }
 
-  # Only the owner submits and interprets work. The registry is owned by that
-  # caller so even an abruptly killed scheduler can be settled before return.
-  def start(owner, opts, internal \\ []) when owner == self() do
+  # The invocation owns the registry so even an abruptly killed scheduler
+  # can be settled before return. Dynamic work is supplied by its owner.
+  def start(owner, opts, internal \\ []) when owner == self(),
+    do: start(owner, opts, internal, nil)
+
+  # Raw chains are known in full at entry. Settle them here rather than send
+  # every completion to an owner that only decides which command comes next.
+  # Dynamic workspace jobs still require owner acknowledgement/publication.
+  def run_commands(items, opts, internal) do
+    {ready, waiting} = Enum.split_with(items, &is_nil(&1.predecessor))
+
+    plan = %{
+      ready: Enum.reverse(Enum.map(ready, &static_job/1)),
+      successors: Map.new(waiting, &{&1.predecessor, static_job(&1)}),
+      results: %{},
+      stopped?: false
+    }
+
+    scheduler = start(self(), opts, internal, plan)
+
+    try do
+      receive do
+        {:command_results, pid, results} when pid == scheduler.pid ->
+          results
+
+        {:DOWN, monitor, :process, pid, reason} = message
+        when monitor == scheduler.monitor and pid == scheduler.pid ->
+          send(self(), message)
+          exit({:scheduler_crash, reason})
+      end
+    after
+      close(scheduler)
+    end
+  end
+
+  defp static_job(item), do: command_job(item.index, item.command, item.stage)
+
+  defp start(owner, opts, internal, plan) do
     options = validate_options!(opts) |> Map.new()
 
     internal =
@@ -34,10 +69,21 @@ defmodule Blitz.Scheduler do
     options = Map.put(options, :group, execution_group!(options, internal))
     budget = provider_call(internal.provider, :detect, [options.budget])
     registry = :ets.new(:blitz_worker_registry, [:bag, :public])
-    {pid, monitor} = spawn_monitor(fn -> schedule(owner, budget, options, internal, registry) end)
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        owner_ref = Process.monitor(owner)
+
+        receive do
+          :start -> schedule(owner, owner_ref, budget, options, internal, registry, plan)
+          {:DOWN, ^owner_ref, :process, ^owner, _reason} -> :ok
+        end
+      end)
+
     # Retain cleanup ownership whichever of the invocation owner or scheduler
     # dies first. No work can be submitted before the heir is installed.
     :ets.setopts(registry, {:heir, pid, :cleanup})
+    send(pid, :start)
     %{pid: pid, monitor: monitor, registry: registry, owner: owner}
   end
 
@@ -94,19 +140,8 @@ defmodule Blitz.Scheduler do
     end
   end
 
-  defp normalize_job(ref, %{command: command} = spec) do
-    command = Command.new(command)
-
-    %{
-      index: ref,
-      command: command,
-      work: nil,
-      kind: :command,
-      resources: command.resources,
-      id: command.id,
-      stage: spec[:stage]
-    }
-  end
+  defp normalize_job(ref, %{command: command} = spec),
+    do: command_job(ref, Command.new(command), spec[:stage])
 
   defp normalize_job(ref, %{work: work, resources: demand} = spec) when is_function(work, 0) do
     %{
@@ -117,6 +152,18 @@ defmodule Blitz.Scheduler do
       resources: Command.demand!("local", demand),
       id: spec[:id] || "local",
       stage: spec[:stage]
+    }
+  end
+
+  defp command_job(ref, command, stage) do
+    %{
+      index: ref,
+      command: command,
+      work: nil,
+      kind: :command,
+      resources: command.resources,
+      id: command.id,
+      stage: stage
     }
   end
 
@@ -169,9 +216,8 @@ defmodule Blitz.Scheduler do
     end
   end
 
-  defp schedule(owner, budget, options, internal, registry) do
+  defp schedule(owner, monitor, budget, options, internal, registry, plan) do
     Process.flag(:trap_exit, true)
-    monitor = Process.monitor(owner)
     store = :ets.new(__MODULE__, [:set, :public])
     started = internal.clock.()
     memory = Admission.new(budget, internal.memory_policy)
@@ -183,6 +229,7 @@ defmodule Blitz.Scheduler do
 
     state = %{
       pending: [],
+      static: plan,
       registry: registry,
       running: %{},
       cleanup_replies: %{},
@@ -262,6 +309,9 @@ defmodule Blitz.Scheduler do
           memory_wait_ms: MemoryWait.charge(state.memory_wait, now(state)).used
         })
       )
+
+      if state.static && not state.closing?,
+        do: send(owner, {:command_results, self(), state.static.results})
     after
       cancel_registered_workers(registry)
       Process.demonitor(monitor, [:flush])
@@ -270,16 +320,37 @@ defmodule Blitz.Scheduler do
   end
 
   defp loop(state) do
-    state = state |> poll() |> heartbeat()
+    state = state |> poll() |> advance_static() |> heartbeat()
 
     state =
       if not state.closing? and MapSet.size(state.awaiting) == 0,
         do: admission_pass(state),
         else: %{state | memory_blocked?: false, elastic_needed?: false}
 
-    if state.closing? and map_size(state.running) == 0,
-      do: state,
-      else: state |> await() |> loop()
+    cond do
+      # An admission failure may settle a chain without a worker message.
+      # Process that transition before admitting again or waiting.
+      state.static && MapSet.size(state.awaiting) > 0 -> loop(state)
+      finished?(state) -> state
+      true -> state |> await() |> loop()
+    end
+  end
+
+  defp finished?(state) do
+    map_size(state.running) == 0 and
+      (state.closing? or (not is_nil(state.static) and state.pending == []))
+  end
+
+  # Apply successor admission only between queue passes. A feasibility failure
+  # in the middle of a pass must not overwrite newly queued work or cancellation.
+  defp advance_static(%{static: nil} = state), do: state
+  defp advance_static(%{closing?: true} = state), do: %{state | awaiting: MapSet.new()}
+
+  defp advance_static(state) do
+    jobs = Enum.reverse(state.static.ready)
+    state = put_in(state.static.ready, [])
+    state = if state.static.stopped?, do: cancel_pending(state), else: enqueue_jobs(state, jobs)
+    %{state | awaiting: MapSet.new()}
   end
 
   defp admission_pass(state) do
@@ -698,7 +769,7 @@ defmodule Blitz.Scheduler do
     do: %{state | pending: Enum.reject(state.pending, &(&1.index == item.index))}
 
   defp deliver(state, item, outcome) do
-    send(state.owner, {:completed, self(), item.index, outcome})
+    state = notify_completion(state, item, outcome)
 
     state = %{
       state
@@ -724,6 +795,41 @@ defmodule Blitz.Scheduler do
 
       _ ->
         event(state, :completed, %{item: item.index, id: item.id, kind: item.kind})
+    end
+  end
+
+  defp notify_completion(%{static: nil} = state, item, outcome) do
+    send(state.owner, {:completed, self(), item.index, outcome})
+    state
+  end
+
+  defp notify_completion(state, item, {:ok, %Result{} = result}) do
+    {next, successors} = Map.pop(state.static.successors, item.index)
+
+    plan = %{
+      state.static
+      | successors: successors,
+        results: Map.put(state.static.results, item.index, result)
+    }
+
+    %{state | static: settle_chain(plan, next, result, state.options.fail_fast?, state.closing?)}
+  end
+
+  defp notify_completion(state, _item, :canceled), do: state
+
+  defp settle_chain(plan, _next, _result, _fail_fast?, true), do: plan
+  defp settle_chain(%{stopped?: true} = plan, _next, _result, _fail_fast?, _closing?), do: plan
+
+  defp settle_chain(plan, next, result, fail_fast?, _closing?) do
+    cond do
+      Result.failed?(result) and fail_fast? ->
+        %{plan | stopped?: true, successors: %{}, ready: []}
+
+      Result.failed?(result) or is_nil(next) ->
+        plan
+
+      true ->
+        %{plan | ready: [next | plan.ready]}
     end
   end
 
@@ -917,22 +1023,8 @@ defmodule Blitz.Scheduler do
       send(owner, {token, {:error, :duplicate_or_closed}})
       state
     else
-      {jobs, order} =
-        Enum.map_reduce(jobs, state.order, fn item, order ->
-          {Map.put(item, :order, order), order + 1}
-        end)
-
-      pending = Enum.sort_by(state.pending ++ jobs, &{-&1.resources.priority, &1.order})
-      ready_at = Enum.reduce(refs, state.ready_at, &Map.put(&2, &1, now(state)))
       send(owner, {token, :ok})
-
-      %{
-        state
-        | pending: pending,
-          order: order,
-          ready_at: ready_at,
-          accepted: MapSet.union(state.accepted, MapSet.new(refs))
-      }
+      enqueue_jobs(state, jobs)
     end
   end
 
@@ -988,6 +1080,27 @@ defmodule Blitz.Scheduler do
 
   defp handle_message(state, :blitz_tick), do: retry_due(state)
   defp handle_message(state, _message), do: state
+
+  defp enqueue_jobs(state, []), do: state
+
+  defp enqueue_jobs(state, jobs) do
+    {jobs, order} =
+      Enum.map_reduce(jobs, state.order, fn item, order ->
+        {Map.put(item, :order, order), order + 1}
+      end)
+
+    refs = Enum.map(jobs, & &1.index)
+    pending = Enum.sort_by(state.pending ++ jobs, &{-&1.resources.priority, &1.order})
+    ready_at = Enum.reduce(refs, state.ready_at, &Map.put(&2, &1, now(state)))
+
+    %{
+      state
+      | pending: pending,
+        order: order,
+        ready_at: ready_at,
+        accepted: MapSet.union(state.accepted, MapSet.new(refs))
+    }
+  end
 
   defp cancel_job(state, ref) do
     case Enum.find(state.pending, &(&1.index == ref)) do

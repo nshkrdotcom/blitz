@@ -195,6 +195,51 @@ defmodule Blitz.RunnerPolicyTest do
              Task.await(task, 30_000)
   end
 
+  test "infeasible static heads settle before independent chains are admitted" do
+    for fail_fast? <- [false, true] do
+      {_fixture, provider, clock} = start_fixture(cpu: 1000)
+
+      stages = [
+        %{commands: [command("a", memory_mib: 512, priority: 1), command("b")]},
+        %{commands: [command("a"), command("b")]}
+      ]
+
+      task = launch(stages, provider, clock, budget: [memory_mib: 256], fail_fast?: fail_fast?)
+
+      if fail_fast? do
+        assert {:error, _, [[%{id: "a", admission_reason: :explicit_memory_ceiling}], []]} =
+                 Task.await(task, 30_000)
+      else
+        assert_receive {:started, "b", first}, 30_000
+        send(first, {:finish, 0})
+        assert_receive {:started, "b", second}, 30_000
+        send(second, {:finish, 0})
+
+        assert {:error, _, [[failure, %{id: "b"}], [%{id: "b"}]]} =
+                 Task.await(task, 30_000)
+
+        assert %{id: "a", admission_reason: :explicit_memory_ceiling} = failure
+      end
+
+      refute_received {:started, "a", _pid}
+    end
+  end
+
+  test "static owner death cancels active work without exposing its successor" do
+    {_fixture, provider, clock} = start_fixture(cpu: 1000)
+    stages = [%{commands: [command("a")]}, %{commands: [command("a")]}]
+    task = launch(stages, provider, clock)
+
+    assert_receive {:blitz_event, :run_started, %{scheduler: scheduler}}, 30_000
+    assert_receive {:started, "a", worker}, 30_000
+    scheduler_ref = Process.monitor(scheduler)
+    worker_ref = Process.monitor(worker)
+    assert Task.shutdown(task, :brutal_kill) == nil
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, _reason}, 30_000
+    assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 30_000
+    refute_received {:started, "a", _pid}
+  end
+
   test "a current discovery sample may admit initial work but does not survive active drain" do
     {_fixture, provider, clock} = start_fixture(cpu: 1000, headroom: :required)
     detect = provider.detect
