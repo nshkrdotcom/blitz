@@ -1,298 +1,299 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200" fill="none">
   <defs>
     
-    <clipPath id="hexClip">
-      <polygon points="100,4 183.14,52 183.14,148 100,196 16.86,148 16.86,52" />
-    </clipPath>
-
-    <clipPath id="innerChassisClip">
-      <polygon points="100,15 173.61,57.5 173.61,142.5 100,185 26.39,142.5 26.39,57.5" />
+    <clipPath id="chamber-clip">
+      <polygon points="100,17 171.88,58.5 171.88,141.5 100,183 28.12,141.5 28.12,58.5" />
     </clipPath>
 
     
-    <filter id="mute65" x="0" y="0" width="200" height="200" filterUnits="userSpaceOnUse">
-      <feColorMatrix type="saturate" values="0.35" />
-    </filter>
-
-    
-    <filter id="boltGlow" x="-35%" y="-35%" width="170%" height="170%">
-      <feGaussianBlur stdDeviation="5.5" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
-
-    <filter id="traceGlow" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="2.2" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
-
-    
-    <linearGradient id="bezelOuter" x1="15%" y1="5%" x2="85%" y2="95%">
-      <stop offset="0%" stop-color="#64748b" />
-      <stop offset="28%" stop-color="#273244" />
-      <stop offset="52%" stop-color="#475569" />
-      <stop offset="78%" stop-color="#171e2b" />
-      <stop offset="100%" stop-color="#3b4963" />
-    </linearGradient>
-
-    <linearGradient id="bezelInner" x1="85%" y1="10%" x2="15%" y2="90%">
-      <stop offset="0%" stop-color="#0f1520" />
-      <stop offset="50%" stop-color="#1e293b" />
-      <stop offset="100%" stop-color="#0a0e16" />
-    </linearGradient>
-
-    <radialGradient id="coreBg" cx="50%" cy="46%" r="58%">
-      <stop offset="0%" stop-color="#1c2a44" />
-      <stop offset="48%" stop-color="#111827" />
-      <stop offset="85%" stop-color="#0a0e17" />
-      <stop offset="100%" stop-color="#06080f" />
-    </radialGradient>
-
-    <radialGradient id="ambientEnergy" cx="50%" cy="50%" r="44%">
-      <stop offset="0%" stop-color="#ffaa00" stop-opacity="0.30" />
-      <stop offset="45%" stop-color="#00d4ff" stop-opacity="0.14" />
-      <stop offset="100%" stop-color="#00d4ff" stop-opacity="0" />
-    </radialGradient>
-
-    
-    <linearGradient id="laneCyan" x1="0%" y1="50%" x2="100%" y2="50%">
-      <stop offset="0%" stop-color="#00d4ff" stop-opacity="0.12" />
-      <stop offset="28%" stop-color="#00e5ff" stop-opacity="0.90" />
-      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.45" />
-      <stop offset="72%" stop-color="#00e5ff" stop-opacity="0.90" />
-      <stop offset="100%" stop-color="#00d4ff" stop-opacity="0.12" />
-    </linearGradient>
-
-    <linearGradient id="laneAmber" x1="0%" y1="50%" x2="100%" y2="50%">
-      <stop offset="0%" stop-color="#ff8c00" stop-opacity="0.10" />
-      <stop offset="30%" stop-color="#ffb703" stop-opacity="0.92" />
-      <stop offset="50%" stop-color="#fb8500" stop-opacity="0.40" />
-      <stop offset="70%" stop-color="#ffb703" stop-opacity="0.92" />
-      <stop offset="100%" stop-color="#ff8c00" stop-opacity="0.10" />
-    </linearGradient>
-
-    <linearGradient id="laneTeal" x1="0%" y1="50%" x2="100%" y2="50%">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.10" />
-      <stop offset="35%" stop-color="#34d399" stop-opacity="0.78" />
-      <stop offset="65%" stop-color="#34d399" stop-opacity="0.78" />
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0.10" />
-    </linearGradient>
-
-    
-    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.90" />
-      <stop offset="50%" stop-color="#94a3b8" stop-opacity="0.30" />
-      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.90" />
-    </linearGradient>
-
-    
-    <linearGradient id="boltTopLit" x1="20%" y1="0%" x2="80%" y2="100%">
-      <stop offset="0%" stop-color="#fffbeb" />
-      <stop offset="35%" stop-color="#fde047" />
-      <stop offset="100%" stop-color="#f59e0b" />
-    </linearGradient>
-
-    <linearGradient id="boltTopShadow" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#f59e0b" />
-      <stop offset="100%" stop-color="#b45309" />
-    </linearGradient>
-
-    <linearGradient id="boltBotLit" x1="100%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#fbbf24" />
-      <stop offset="55%" stop-color="#ea580c" />
-      <stop offset="100%" stop-color="#ffedd5" />
-    </linearGradient>
-
-    <linearGradient id="boltBotShadow" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#9a3412" />
-      <stop offset="100%" stop-color="#431407" />
-    </linearGradient>
-
-    <linearGradient id="boltRim" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95" />
-      <stop offset="50%" stop-color="#fcd34d" stop-opacity="0.55" />
-      <stop offset="100%" stop-color="#fb923c" stop-opacity="0.85" />
-    </linearGradient>
-
-    
-    <pattern id="microGrid" width="16" height="14" patternUnits="userSpaceOnUse">
-      <path d="M8 0 L16 4.5 L16 14 M8 0 L0 4.5 L0 14" fill="none" stroke="#94a3b8" stroke-width="0.45" opacity="0.16" />
+    <pattern id="hex-mesh" width="16" height="13.856" patternUnits="userSpaceOnUse">
+      <path d="M4,0 L12,0 L16,6.928 L12,13.856 L4,13.856 L0,6.928 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.032" stroke-width="0.7" />
     </pattern>
+
+    
+    <radialGradient id="chamber-bg" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#1E242B" />
+      <stop offset="55%" stop-color="#12161B" />
+      <stop offset="100%" stop-color="#090B0E" />
+    </radialGradient>
+
+    
+    <radialGradient id="core-well" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1B232B" />
+      <stop offset="65%" stop-color="#0E1217" />
+      <stop offset="100%" stop-color="#07090C" />
+    </radialGradient>
+
+    
+    <radialGradient id="core-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7A9BB0" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#6B5F7A" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0B0E12" stop-opacity="0" />
+    </radialGradient>
+
+    
+    <linearGradient id="inner-bezel" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#20262E" />
+      <stop offset="50%" stop-color="#101318" />
+      <stop offset="100%" stop-color="#343B45" />
+    </linearGradient>
+
+    
+    <linearGradient id="bolt-f1" x1="20%" y1="5%" x2="80%" y2="95%">
+      <stop offset="0%" stop-color="#ECE4D8" />
+      <stop offset="48%" stop-color="#CFC0AA" />
+      <stop offset="100%" stop-color="#A6937B" />
+    </linearGradient>
+    <linearGradient id="bolt-f2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B9AC9B" />
+      <stop offset="100%" stop-color="#6D645B" />
+    </linearGradient>
+    <linearGradient id="bolt-f3a" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#DDD1BF" />
+      <stop offset="100%" stop-color="#A8937A" />
+    </linearGradient>
+    <linearGradient id="bolt-f3b" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#A4896E" />
+      <stop offset="55%" stop-color="#7A624E" />
+      <stop offset="100%" stop-color="#483B31" />
+    </linearGradient>
+    <linearGradient id="bolt-f4" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5B5148" />
+      <stop offset="100%" stop-color="#292420" />
+    </linearGradient>
+    <linearGradient id="bolt-f5" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7A7064" />
+      <stop offset="100%" stop-color="#453E38" />
+    </linearGradient>
+
+    
+    <linearGradient id="rail-in" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4A5563" stop-opacity="0.25" />
+      <stop offset="65%" stop-color="#6E8FA3" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#8FAEC0" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="rail-in-plum" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4A4454" stop-opacity="0.25" />
+      <stop offset="65%" stop-color="#7B6E8A" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#9A8DA8" stop-opacity="0.9" />
+    </linearGradient>
+    <linearGradient id="rail-out" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8FAEA0" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#6D8F7B" stop-opacity="0.78" />
+      <stop offset="100%" stop-color="#4A5E53" stop-opacity="0.25" />
+    </linearGradient>
+    <linearGradient id="rail-out-warm" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#C0AC8E" stop-opacity="0.95" />
+      <stop offset="55%" stop-color="#8E7E67" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#544B3F" stop-opacity="0.25" />
+    </linearGradient>
+
+    
+    <filter id="bolt-shadow" x="-25%" y="-20%" width="150%" height="145%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4.5" flood-color="#000000" flood-opacity="0.82" />
+    </filter>
+    <filter id="arc-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.6" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
   </defs>
 
   
-  <g filter="url(#mute65)">
+  <g id="outer-frame">
     
-    <polygon points="100,4 183.14,52 183.14,148 100,196 16.86,148 16.86,52" fill="url(#bezelOuter)" />
-    <polygon points="100,9.5 178.37,54.75 178.37,145.25 100,190.5 21.63,145.25 21.63,54.75" fill="url(#bezelInner)" />
+    <polygon points="16.86,52 100,4 100,11 22.92,55.5" fill="#68727E" />
+    
+    <polygon points="100,4 183.14,52 177.08,55.5 100,11" fill="#4C545E" />
+    
+    <polygon points="16.86,148 16.86,52 22.92,55.5 22.92,144.5" fill="#454D57" />
+    
+    <polygon points="183.14,52 183.14,148 177.08,144.5 177.08,55.5" fill="#2B3037" />
+    
+    <polygon points="100,196 16.86,148 22.92,144.5 100,189" fill="#252A30" />
+    
+    <polygon points="183.14,148 100,196 100,189 177.08,144.5" fill="#181C21" />
 
     
-    <g clip-path="url(#innerChassisClip)">
+    <polygon points="100,4 183.14,52 183.14,148 100,196 16.86,148 16.86,52" fill="none" stroke="#85909E" stroke-opacity="0.35" stroke-width="0.9" />
+
+    
+    <polygon points="100,11 177.08,55.5 177.08,144.5 100,189 22.92,144.5 22.92,55.5" fill="url(#inner-bezel)" />
+    <polygon points="100,11 177.08,55.5 177.08,144.5 100,189 22.92,144.5 22.92,55.5" fill="none" stroke="#090B0E" stroke-width="1" />
+
+    
+    <g fill="#8B96A4" fill-opacity="0.55" stroke="#14181D" stroke-width="0.7">
+      <circle cx="100" cy="7.5" r="1.4" />
+      <circle cx="180.1" cy="53.75" r="1.4" />
+      <circle cx="180.1" cy="146.25" r="1.4" />
+      <circle cx="100" cy="192.5" r="1.4" />
+      <circle cx="19.9" cy="146.25" r="1.4" />
+      <circle cx="19.9" cy="53.75" r="1.4" />
+    </g>
+  </g>
+
+  
+  <g clip-path="url(#chamber-clip)">
+    
+    <rect x="0" y="0" width="200" height="200" fill="url(#chamber-bg)" />
+    <rect x="0" y="0" width="200" height="200" fill="url(#hex-mesh)" />
+    <circle cx="100" cy="100" r="78" fill="url(#core-aura)" />
+
+    
+    <path d="M26,76 L46,76 L58,64 L142,64 L154,76 L174,76" fill="none" stroke="#5E6A78" stroke-opacity="0.24" stroke-width="1" />
+    <path d="M26,124 L46,124 L58,136 L142,136 L154,124 L174,124" fill="none" stroke="#5E6A78" stroke-opacity="0.24" stroke-width="1" />
+
+    
+    <g id="parallel-lanes" stroke-linecap="round" stroke-linejoin="round">
       
-      <rect x="0" y="0" width="200" height="200" fill="url(#coreBg)" />
-      <rect x="0" y="0" width="200" height="200" fill="url(#microGrid)" />
-      <circle cx="100" cy="100" r="88" fill="url(#ambientEnergy)" />
+      
+      <path d="M26,64 L54,64 L64,74" fill="none" stroke="url(#rail-in-plum)" stroke-width="1.6" />
+      
+      <path d="M24,86 L62,86" fill="none" stroke="url(#rail-in)" stroke-width="1.8" />
+      
+      <path d="M24,114 L62,114" fill="none" stroke="url(#rail-in)" stroke-width="1.8" />
+      
+      <path d="M26,136 L54,136 L64,126" fill="none" stroke="url(#rail-in-plum)" stroke-width="1.6" />
 
       
-      <g stroke="#64748b" stroke-width="0.5" opacity="0.22">
-        <line x1="100" y1="15" x2="100" y2="185" />
-        <line x1="26.39" y1="57.5" x2="173.61" y2="142.5" />
-        <line x1="173.61" y1="57.5" x2="26.39" y2="142.5" />
+      <g fill="none" stroke="#7A9BB0" stroke-width="1.35" stroke-opacity="0.8">
+        <path d="M35,83 L39,86 L35,89" />
+        <path d="M35,111 L39,114 L35,117" />
       </g>
-
-      
-      <polygon points="100,26 164.09,63 164.09,137 100,174 35.91,137 35.91,63" fill="none" stroke="#475569" stroke-width="0.75" opacity="0.45" />
-
-      
-      <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-        
-        <g stroke="#1e293b" stroke-width="2.4">
-          <path d="M22,68 L48,68 L62,56 L138,56 L152,68 L178,68" />
-          <path d="M22,82 L54,82 L64,74 L136,74 L146,82 L178,82" />
-          <path d="M22,100 L52,100 M148,100 L178,100" />
-          <path d="M22,118 L54,118 L64,126 L136,126 L146,118 L178,118" />
-          <path d="M22,132 L48,132 L62,144 L138,144 L152,132 L178,132" />
-        </g>
-
-        
-        <g filter="url(#traceGlow)">
-          
-          <path d="M24,68 L48,68 L62,56 L138,56 L152,68 L176,68" stroke="url(#laneTeal)" stroke-width="1.2" />
-          
-          <path d="M24,82 L54,82 L64,74 L136,74 L146,82 L176,82" stroke="url(#laneCyan)" stroke-width="1.4" />
-          <path d="M24,118 L54,118 L64,126 L136,126 L146,118 L176,118" stroke="url(#laneCyan)" stroke-width="1.4" />
-          
-          <path d="M24,100 L54,100" stroke="url(#laneAmber)" stroke-width="1.8" />
-          <path d="M146,100 L176,100" stroke="url(#laneAmber)" stroke-width="1.8" />
-          
-          <path d="M24,132 L48,132 L62,144 L138,144 L152,132 L176,132" stroke="url(#laneTeal)" stroke-width="1.2" />
-        </g>
-
-        
-        <g stroke="#38bdf8" stroke-width="1.1" opacity="0.72">
-          <path d="M36,79 L39.5,82 L36,85" />
-          <path d="M161,79 L164.5,82 L161,85" />
-          <path d="M36,115 L39.5,118 L36,121" />
-          <path d="M161,115 L164.5,118 L161,121" />
-        </g>
-        <g stroke="#fbbf24" stroke-width="1.2" opacity="0.85">
-          <path d="M37,97 L41,100 L37,103" />
-          <path d="M159,97 L163,100 L159,103" />
-        </g>
+      <g fill="none" stroke="#8C7E9C" stroke-width="1.2" stroke-opacity="0.7">
+        <path d="M32,61.5 L35.5,64 L32,66.5" />
+        <path d="M32,133.5 L35.5,136 L32,138.5" />
       </g>
 
       
       
-      <g>
-        
-        <circle cx="48" cy="68" r="3.6" fill="#0f172a" stroke="#34d399" stroke-width="1.3" />
-        <circle cx="48" cy="68" r="1.4" fill="#6ee7b7" />
-        <circle cx="48" cy="132" r="3.6" fill="#0f172a" stroke="#34d399" stroke-width="1.3" />
-        <circle cx="48" cy="132" r="1.4" fill="#6ee7b7" />
-        
-        <polygon points="54,77.8 57.6,79.9 57.6,84.1 54,86.2 50.4,84.1 50.4,79.9" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3" />
-        <circle cx="54" cy="82" r="1.3" fill="#7dd3fc" />
-        <polygon points="54,113.8 57.6,115.9 57.6,120.1 54,122.2 50.4,120.1 50.4,115.9" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3" />
-        <circle cx="54" cy="118" r="1.3" fill="#7dd3fc" />
-        
-        <circle cx="49" cy="100" r="4.2" fill="#0f172a" stroke="#fbbf24" stroke-width="1.5" />
-        <circle cx="49" cy="100" r="1.8" fill="#fef08a" />
-      </g>
+      <polygon points="48,59 52.3,61.5 52.3,66.5 48,69 43.7,66.5 43.7,61.5" fill="#171C22" stroke="#8A7C99" stroke-width="1.25" />
+      <circle cx="48" cy="64" r="1.6" fill="#A294B2" />
+      
+      <polygon points="51,81 55.3,83.5 55.3,88.5 51,91 46.7,88.5 46.7,83.5" fill="#171C22" stroke="#7A9BB0" stroke-width="1.35" />
+      <circle cx="51" cy="86" r="1.8" fill="#9BBAD0" />
+      
+      <polygon points="51,109 55.3,111.5 55.3,116.5 51,119 46.7,116.5 46.7,111.5" fill="#171C22" stroke="#7A9BB0" stroke-width="1.35" />
+      <circle cx="51" cy="114" r="1.8" fill="#9BBAD0" />
+      
+      <polygon points="48,131 52.3,133.5 52.3,138.5 48,141 43.7,138.5 43.7,133.5" fill="#171C22" stroke="#8A7C99" stroke-width="1.25" />
+      <circle cx="48" cy="136" r="1.6" fill="#A294B2" />
 
       
-      <g>
-        <circle cx="152" cy="68" r="3.6" fill="#0f172a" stroke="#34d399" stroke-width="1.3" />
-        <circle cx="152" cy="68" r="1.4" fill="#6ee7b7" />
-        <circle cx="152" cy="132" r="3.6" fill="#0f172a" stroke="#34d399" stroke-width="1.3" />
-        <circle cx="152" cy="132" r="1.4" fill="#6ee7b7" />
-        <polygon points="146,77.8 149.6,79.9 149.6,84.1 146,86.2 142.4,84.1 142.4,79.9" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3" />
-        <circle cx="146" cy="82" r="1.3" fill="#7dd3fc" />
-        <polygon points="146,113.8 149.6,115.9 149.6,120.1 146,122.2 142.4,120.1 142.4,115.9" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3" />
-        <circle cx="146" cy="118" r="1.3" fill="#7dd3fc" />
-        <circle cx="151" cy="100" r="4.2" fill="#0f172a" stroke="#fbbf24" stroke-width="1.5" />
-        <circle cx="151" cy="100" r="1.8" fill="#fef08a" />
-      </g>
+      
+      <path d="M136,74 L146,64 L174,64" fill="none" stroke="url(#rail-out)" stroke-width="1.6" />
+      
+      <path d="M138,86 L176,86" fill="none" stroke="url(#rail-out-warm)" stroke-width="1.8" />
+      
+      <path d="M138,114 L176,114" fill="none" stroke="url(#rail-out)" stroke-width="1.8" />
+      
+      <path d="M136,126 L146,136 L174,136" fill="none" stroke="url(#rail-out)" stroke-width="1.6" />
 
       
-      <g>
-        
-        <circle cx="100" cy="100" r="46" fill="#0b101b" fill-opacity="0.88" stroke="#334155" stroke-width="1" />
-        
-        <circle cx="100" cy="100" r="51" fill="none" stroke="url(#ringGrad)" stroke-width="2.2" stroke-dasharray="22 8 10 8" stroke-linecap="round" opacity="0.82" />
-        
-        <circle cx="100" cy="100" r="41" fill="none" stroke="#64748b" stroke-width="0.9" stroke-dasharray="2 4.5" opacity="0.65" />
-        
-        <path d="M62,84 A41,41 0 0,1 84,62" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-linecap="round" opacity="0.85" />
-        <path d="M138,116 A41,41 0 0,1 116,138" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-linecap="round" opacity="0.85" />
+      <g fill="none" stroke="#7B9E89" stroke-width="1.35" stroke-opacity="0.85">
+        <path d="M161,111 L165,114 L161,117" />
+        <path d="M164.5,61.5 L168,64 L164.5,66.5" />
+        <path d="M164.5,133.5 L168,136 L164.5,138.5" />
       </g>
+      <path d="M161,83 L165,86 L161,89" fill="none" stroke="#BBA688" stroke-width="1.35" stroke-opacity="0.85" />
 
       
-      <g opacity="0.85">
-        
-        <rect x="85.5" y="29" width="2.8" height="6.5" rx="1.2" fill="#0284c7" opacity="0.65" />
-        <rect x="91.8" y="26.5" width="2.8" height="9" rx="1.2" fill="#38bdf8" opacity="0.85" />
-        <rect x="98.6" y="24" width="2.8" height="11.5" rx="1.2" fill="#bae6fd" />
-        <rect x="105.4" y="26.5" width="2.8" height="9" rx="1.2" fill="#38bdf8" opacity="0.85" />
-        <rect x="111.7" y="29" width="2.8" height="6.5" rx="1.2" fill="#0284c7" opacity="0.65" />
-
-        
-        <rect x="85.5" y="164.5" width="2.8" height="6.5" rx="1.2" fill="#b45309" opacity="0.65" />
-        <rect x="91.8" y="164.5" width="2.8" height="9" rx="1.2" fill="#f59e0b" opacity="0.85" />
-        <rect x="98.6" y="164.5" width="2.8" height="11.5" rx="1.2" fill="#fde68a" />
-        <rect x="105.4" y="164.5" width="2.8" height="9" rx="1.2" fill="#f59e0b" opacity="0.85" />
-        <rect x="111.7" y="164.5" width="2.8" height="6.5" rx="1.2" fill="#b45309" opacity="0.65" />
-      </g>
-
       
-      <g>
-        
-        <polygon points="116,36 69,103 96,103 84,164 131,97 104,97" fill="#f59e0b" opacity="0.28" filter="url(#boltGlow)" />
-
-        
-        <polygon points="116,36 69,103 96,103 84,164 131,97 104,97" fill="#070b12" stroke="#070b12" stroke-width="5" stroke-linejoin="miter" />
-
-        
-        
-        <polygon points="116,36 69,103 96,103 100,100" fill="url(#boltTopLit)" />
-        
-        <polygon points="116,36 100,100 104,97" fill="url(#boltTopShadow)" />
-        
-        <polygon points="131,97 104,97 100,100 84,164" fill="url(#boltBotLit)" />
-        
-        <polygon points="96,103 100,100 84,164" fill="url(#boltBotShadow)" />
-
-        
-        <polyline points="116,36 100,100 84,164" fill="none" stroke="#fffbeb" stroke-width="1.15" opacity="0.9" />
-        <polyline points="69,103 100,100 131,97" fill="none" stroke="#fde68a" stroke-width="0.7" opacity="0.65" />
-
-        
-        <polygon points="116,36 69,103 96,103 84,164 131,97 104,97" fill="none" stroke="url(#boltRim)" stroke-width="1.15" stroke-linejoin="miter" />
-
-        
-        <polygon points="100,95.5 103.5,100 100,104.5 96.5,100" fill="#ffffff" opacity="0.92" />
-      </g>
+      <polygon points="152,59 156.3,61.5 156.3,66.5 152,69 147.7,66.5 147.7,61.5" fill="#171E1B" stroke="#739682" stroke-width="1.25" />
+      <circle cx="152" cy="64" r="1.6" fill="#92B5A0" />
+      
+      <polygon points="149,81 153.3,83.5 153.3,88.5 149,91 144.7,88.5 144.7,83.5" fill="#1E1C18" stroke="#B59F82" stroke-width="1.35" />
+      <circle cx="149" cy="86" r="1.8" fill="#D4C0A3" />
+      
+      <polygon points="149,109 153.3,111.5 153.3,116.5 149,119 144.7,116.5 144.7,111.5" fill="#171E1B" stroke="#739682" stroke-width="1.35" />
+      <circle cx="149" cy="114" r="1.8" fill="#92B5A0" />
+      
+      <polygon points="152,131 156.3,133.5 156.3,138.5 152,141 147.7,138.5 147.7,133.5" fill="#171E1B" stroke="#739682" stroke-width="1.25" />
+      <circle cx="152" cy="136" r="1.6" fill="#92B5A0" />
     </g>
 
     
-    <polygon points="100,15 173.61,57.5 173.61,142.5 100,185 26.39,142.5 26.39,57.5" fill="none" stroke="#94a3b8" stroke-width="0.85" opacity="0.45" />
-    <polygon points="100,4 183.14,52 183.14,148 100,196 16.86,148 16.86,52" fill="none" stroke="#cbd5e1" stroke-width="1.1" opacity="0.38" />
+    <g id="concurrency-core">
+      
+      <circle cx="100" cy="100" r="46" fill="url(#core-well)" stroke="#2A323C" stroke-width="1.4" />
+      <circle cx="100" cy="100" r="41" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="0.8" />
 
-    
-    <polyline points="16.86,148 16.86,52 100,4 183.14,52" fill="none" stroke="#f8fafc" stroke-width="1.2" opacity="0.32" stroke-linejoin="miter" />
+      
+      <circle cx="100" cy="100" r="51.5" fill="none" stroke="#627080" stroke-opacity="0.32" stroke-width="2.4" stroke-dasharray="1.4 12.08" />
 
-    
-    <g fill="#94a3b8" opacity="0.65">
-      <circle cx="100" cy="9.5" r="1.4" />
-      <circle cx="178.37" cy="54.75" r="1.4" />
-      <circle cx="178.37" cy="145.25" r="1.4" />
-      <circle cx="100" cy="190.5" r="1.4" />
-      <circle cx="21.63" cy="145.25" r="1.4" />
-      <circle cx="21.63" cy="54.75" r="1.4" />
+      
+      
+      <path d="M 60.5 85.5 A 42 42 0 0 1 88 59.7" fill="none" stroke="#7D9FB5" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.85" />
+      
+      <path d="M 139.5 114.5 A 42 42 0 0 1 112 140.3" fill="none" stroke="#BFA98C" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.82" />
+      
+      <path d="M 122 68.5 A 38 38 0 0 1 136.5 89.5" fill="none" stroke="#739682" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.72" />
+      
+      <path d="M 78 131.5 A 38 38 0 0 1 63.5 110.5" fill="none" stroke="#857794" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.72" />
+
+      
+      <circle cx="100" cy="100" r="30" fill="none" stroke="#536070" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="6 4" />
     </g>
+
+    
+    <g filter="url(#arc-glow)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M84,78 L72,82 L68,86 L61,86" stroke="#93B7CC" stroke-width="1.15" stroke-opacity="0.82" />
+      <path d="M116,122 L128,118 L132,114 L139,114" stroke="#8CB39D" stroke-width="1.15" stroke-opacity="0.82" />
+      <path d="M108,82 L123,80 L129,86 L138,86" stroke="#C8B496" stroke-width="1" stroke-opacity="0.75" />
+      <path d="M91,117 L76,119 L71,114 L61,114" stroke="#93B7CC" stroke-width="1" stroke-opacity="0.72" />
+    </g>
+
+    
+    <g id="telemetry-bars">
+      
+      <rect x="82.5" y="29" width="2.8" height="6" rx="1.4" fill="#5A6B7A" fill-opacity="0.65" />
+      <rect x="89.5" y="25.5" width="2.8" height="9.5" rx="1.4" fill="#7793A6" fill-opacity="0.82" />
+      <rect x="96.5" y="23" width="3" height="12" rx="1.5" fill="#9EB4C2" fill-opacity="0.92" />
+      <rect x="103.5" y="26.5" width="2.8" height="8.5" rx="1.4" fill="#7793A6" fill-opacity="0.78" />
+      <rect x="110.5" y="30" width="2.8" height="5" rx="1.4" fill="#5A6B7A" fill-opacity="0.55" />
+
+      
+      <rect x="86.5" y="165" width="2.8" height="5.5" rx="1.4" fill="#6E6254" fill-opacity="0.6" />
+      <rect x="93.5" y="165" width="2.8" height="9" rx="1.4" fill="#998772" fill-opacity="0.8" />
+      <rect x="100.5" y="165" width="3" height="12" rx="1.5" fill="#BFB09B" fill-opacity="0.9" />
+      <rect x="107.5" y="165" width="2.8" height="8" rx="1.4" fill="#769482" fill-opacity="0.8" />
+      <rect x="114.5" y="165" width="2.8" height="5" rx="1.4" fill="#586E61" fill-opacity="0.6" />
+    </g>
+
+    
+    <g id="blitz-bolt" filter="url(#bolt-shadow)">
+      
+      <polygon points="119,30 104,96 136,96 81,170 96,104 64,104" fill="#0A0C0F" stroke="#080A0C" stroke-width="3.2" stroke-linejoin="miter" />
+
+      
+      <polygon points="119,30 100,100 64,104" fill="url(#bolt-f1)" />
+      
+      <polygon points="119,30 104,96 100,100" fill="url(#bolt-f2)" />
+      
+      <polygon points="104,96 136,96 100,100" fill="url(#bolt-f3a)" />
+      
+      <polygon points="136,96 81,170 100,100" fill="url(#bolt-f3b)" />
+      
+      <polygon points="96,104 81,170 100,100" fill="url(#bolt-f4)" />
+      
+      <polygon points="64,104 96,104 100,100" fill="url(#bolt-f5)" />
+
+      
+      <polyline points="119,30 100,100 81,170" fill="none" stroke="#F4EFE6" stroke-opacity="0.78" stroke-width="0.95" />
+      <line x1="64" y1="104" x2="100" y2="100" stroke="#EDE6DA" stroke-opacity="0.45" stroke-width="0.7" />
+      <line x1="100" y1="100" x2="136" y2="96" stroke="#E2D6C3" stroke-opacity="0.55" stroke-width="0.75" />
+
+      
+      <polyline points="64,104 119,30" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="0.85" />
+
+      
+      <polygon points="100,95.2 103.6,100 100,104.8 96.4,100" fill="#F2F6FA" stroke="#2D3742" stroke-width="0.7" />
+      <polygon points="100,97.2 101.8,100 100,102.8 98.2,100" fill="#9DC0D4" fill-opacity="0.65" />
+    </g>
+
+    
+    <polygon points="100,17 171.88,58.5 171.88,141.5 100,183 28.12,141.5 28.12,58.5" fill="none" stroke="#9AA6B5" stroke-opacity="0.16" stroke-width="1.1" />
   </g>
 </svg>
