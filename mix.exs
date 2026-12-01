@@ -29,7 +29,6 @@ defmodule Blitz.MixProject do
 
   defp deps do
     [
-      {:erlexec, "~> 2.6.0"},
       {:credo, "~> 1.7.19", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4.9", only: [:dev], runtime: false},
       {:ex_doc, "~> 0.40.5", only: :dev, runtime: false}

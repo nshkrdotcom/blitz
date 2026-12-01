@@ -46,7 +46,8 @@ attestation or external database snapshot. Complete declared inputs are the
 consumer's responsibility. Broad source hashing may conservatively invalidate
 on changes that do not affect a particular task.
 
-This contract assumes a trusted stable workspace and truthful read-only tasks.
+This contract assumes a trusted stable workspace and truthful, synchronous
+read-only tasks. A command must finish its validation work before it exits.
 It is not an adversarial filesystem snapshot, cannot detect all change-and-
 restore races (including ABA within file timestamp granularity), and cannot
 coordinate writes by unrelated processes. Required output checks establish
@@ -58,8 +59,8 @@ safe merely because they use different store directories.
 ## Recovery
 
 After an abnormal owner death a lock can remain. Do not automatically remove it.
-First establish that the owner and all command groups are stopped and no other
-writer is active. Inspect the dedicated store and owner marker; discard the
+First establish that the owner, its external work, and any other writers
+have stopped. Inspect the dedicated store and owner marker; discard the
 entire `passes` directory, then remove `lock`. Re-run validation; never recover
 or reuse possibly in-flight pass files. Temporary files, if left behind, are
 ignored. Atomic rename is not a power-loss durability guarantee; there is no

@@ -332,10 +332,7 @@ defmodule Blitz.MixWorkspaceTest do
               app: :sample_workspace,
               version: "0.1.0",
               elixir: "~> 1.18",
-              deps: [
-                {:blitz, path: #{inspect(File.cwd!())}, runtime: false},
-                {:erlexec, path: #{inspect(Mix.Project.deps_paths()[:erlexec])}, override: true}
-              ],
+              deps: [{:blitz, path: #{inspect(File.cwd!())}, runtime: false}],
               blitz_workspace: [
                 root: __DIR__,
                 projects: ["."],

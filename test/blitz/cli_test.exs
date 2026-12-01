@@ -15,12 +15,12 @@ defmodule Blitz.CLITest do
   test "impact requires child args after the separator" do
     assert {"test", ["--seed", "0"], impact, runner} =
              CLI.parse(
-               ["test", "--force", "--blitz-timeout", "500", "--", "--seed", "0"],
+               ["test", "--force", "--blitz-memory-wait-timeout", "500", "--", "--seed", "0"],
                :impact
              )
 
     assert impact[:force]
-    assert runner[:timeout] == 500
+    assert runner[:memory_wait_timeout] == 500
     assert_raise Mix.Error, fn -> CLI.parse(["test", "--seed", "0"], :impact) end
   end
 

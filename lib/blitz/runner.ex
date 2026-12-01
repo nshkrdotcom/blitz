@@ -50,16 +50,12 @@ defmodule Blitz.Runner do
     opts =
       Keyword.validate!(opts,
         budget: [],
-        timeout: :infinity,
         memory_wait_timeout: 5_000,
         fail_fast?: false,
         announce?: true,
         emit_output?: true,
         prefix_output?: true
       )
-
-    unless opts[:timeout] == :infinity or (is_integer(opts[:timeout]) and opts[:timeout] > 0),
-      do: raise(ArgumentError, "timeout must be positive or :infinity")
 
     unless is_integer(opts[:memory_wait_timeout]) and opts[:memory_wait_timeout] >= 0,
       do: raise(ArgumentError, "memory_wait_timeout must be nonnegative")
@@ -110,6 +106,7 @@ defmodule Blitz.Runner do
       running: %{},
       results: %{},
       blocked: MapSet.new(),
+      interrupted?: false,
       free_cpu: budget.cpu_millis,
       reserved: 0,
       budget: budget,
@@ -175,7 +172,13 @@ defmodule Blitz.Runner do
     state |> complete(item, result) |> admit() |> loop()
   end
 
+  defp admit(%{interrupted?: true} = state), do: %{state | pending: []}
+
   defp admit(state) do
+    if Process.alive?(state.owner), do: admit_pending(state), else: %{state | pending: []}
+  end
+
+  defp admit_pending(state) do
     pending =
       if state.options.fail_fast? and MapSet.size(state.blocked) > 0,
         do: [],
@@ -244,17 +247,14 @@ defmodule Blitz.Runner do
   end
 
   defp launch(state, item, cpu) do
-    coordinator = self()
-
     table = state.table
     options = state.options
     policy = state.policy
-    owner = state.owner
 
     task =
       Task.async(fn ->
         execute = fn ->
-          ProcessExecution.execute(item.command, options, table, item.index, coordinator, owner)
+          ProcessExecution.execute(item.command, options, table, item.index)
         end
 
         if policy, do: policy.run.(item.stage, item.command, execute), else: execute.()
@@ -282,7 +282,6 @@ defmodule Blitz.Runner do
 
       {:DOWN, ref, :process, _, reason} when is_map_key(state.running, ref) ->
         job = Map.fetch!(state.running, ref)
-        await_guard(state.table, job.item.index)
 
         result =
           Result.worker_crash(
@@ -293,7 +292,8 @@ defmodule Blitz.Runner do
           )
 
         ProcessExecution.announce_completion(result, state.options)
-        state |> finish(ref, result) |> admit() |> loop()
+        # A dead worker cannot attest that its external command stopped.
+        %{state | interrupted?: true} |> finish(ref, result) |> admit() |> loop()
 
       {:DOWN, ref, :process, _, _} when ref == state.owner_ref ->
         cancel(state)
@@ -311,36 +311,18 @@ defmodule Blitz.Runner do
   defp cancel(state) do
     Enum.each(state.running, fn {_, job} -> Process.exit(job.pid, :kill) end)
 
-    Enum.each(state.running, fn {ref, job} ->
+    Enum.each(state.running, fn {ref, _job} ->
       receive do
         {:DOWN, ^ref, :process, _, _} -> :ok
       end
-
-      await_guard(state.table, job.item.index)
     end)
 
     state.results
   end
 
-  defp await_guard(table, index) do
-    case :ets.lookup(table, {:guard, index}) do
-      [{_, guard}] ->
-        ref = Process.monitor(guard)
-        send(guard, :cancel)
-
-        receive do
-          {:DOWN, ^ref, :process, ^guard, _} -> :ok
-        end
-
-      [] ->
-        :ok
-    end
-  end
-
   defp finish(state, ref, result) do
     {job, running} = Map.pop!(state.running, ref)
     OutputBuffer.clear_store(state.table, job.item.index)
-    :ets.delete(state.table, {:guard, job.item.index})
 
     state = %{
       state

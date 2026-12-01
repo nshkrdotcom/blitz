@@ -12,8 +12,8 @@ input change) and forced work. Confirm actual executed IDs and skip decisions;
 missing or unknown inputs must execute. Count actual equivalent work, not plans
 or fabricated results. Benchmark acquisition separately and only compare equal
 materialization work. Compare default admission and matched explicit budgets /
-per-command estimates. Include memory pressure, failure, deadline, group cleanup
-and verbose output; do not reward leaked work or incorrect skips.
+per-command estimates. Add scenarios for memory pressure or verbose output when
+they matter to the workload. Verify failures and skips separately from timing.
 
 Use paired alternating order, multiple independent repetitions, wall time,
 process CPU time and separately sampled process-tree memory. Preserve individual

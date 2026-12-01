@@ -6,7 +6,6 @@ defmodule Blitz.CLI do
   @values %{
     "--blitz-cpu" => {:budget, :cpu, :cpu},
     "--blitz-memory-mib" => {:budget, :memory_mib, :positive},
-    "--blitz-timeout" => {:runner, :timeout, :timeout},
     "--blitz-memory-wait-timeout" => {:runner, :memory_wait_timeout, :nonnegative}
   }
   @booleans %{
@@ -123,8 +122,6 @@ defmodule Blitz.CLI do
   defp boolean!(_value, flag), do: Mix.raise("#{flag} does not accept a value")
 
   defp value!(_flag, value, :string), do: value
-  defp value!(_flag, "infinity", :timeout), do: :infinity
-  defp value!(flag, value, :timeout), do: value!(flag, value, :positive)
 
   defp value!(flag, value, :cpu) do
     case Float.parse(value) do

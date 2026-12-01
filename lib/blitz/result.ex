@@ -5,7 +5,7 @@ defmodule Blitz.Result do
 
   alias Blitz.Command
 
-  @type failure_kind :: :exit | :signal | :startup_error | :timeout | :worker_crash
+  @type failure_kind :: :exit | :startup_error | :worker_crash
 
   defstruct [
     :id,
@@ -46,31 +46,6 @@ defmodule Blitz.Result do
     |> base_result(nil, duration_ms, output_tail)
     |> Map.put(:failure_kind, :startup_error)
     |> Map.put(:failure_reason, reason)
-  end
-
-  @spec timeout(Command.t(), non_neg_integer(), [String.t()], timeout()) :: t()
-  def timeout(%Command{} = command, duration_ms, output_tail, timeout_ms) do
-    reason =
-      case timeout_ms do
-        :infinity -> "timeout"
-        value -> "timeout after #{value}ms"
-      end
-
-    command
-    |> base_result(nil, duration_ms, output_tail)
-    |> Map.put(:failure_kind, :timeout)
-    |> Map.put(:failure_reason, reason)
-  end
-
-  @doc false
-  def signal(%Command{} = command, duration_ms, output_tail, signal, core?) do
-    reason = "terminated by #{signal}" <> if(core?, do: " (core dumped)", else: "")
-
-    %{
-      base_result(command, nil, duration_ms, output_tail)
-      | failure_kind: :signal,
-        failure_reason: reason
-    }
   end
 
   @spec worker_crash(Command.t(), non_neg_integer(), [String.t()], String.t()) :: t()

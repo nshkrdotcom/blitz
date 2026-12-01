@@ -5,7 +5,7 @@ defmodule Blitz.ProcessExecutionTest do
 
   @opts [announce?: false, emit_output?: false, budget: [cpu: 1]]
 
-  test "runs with either deadline and no utilities on the child PATH" do
+  test "runs without utilities on the child PATH" do
     command =
       Blitz.command(
         id: "argv",
@@ -14,21 +14,15 @@ defmodule Blitz.ProcessExecutionTest do
         env: [{"PATH", ""}]
       )
 
-    for timeout <- [:infinity, 5_000] do
-      assert {:ok, [[%{output_tail: ["<>", "<héllo world>", "<\$(false); *>"]}]]} =
-               Blitz.run([%{commands: [command]}], Keyword.put(@opts, :timeout, timeout))
-    end
+    assert {:ok, [[%{output_tail: ["<>", "<héllo world>", "<$(false); *>"]}]]} =
+             Blitz.run([%{commands: [command]}], @opts)
   end
 
-  test "classifies an externally delivered signal independently of the deadline" do
-    command = Blitz.command(id: "signal", command: "sh", args: ["-c", "kill -TERM $$"])
+  test "commands receive EOF on stdin" do
+    command = Blitz.command(id: "stdin", command: "sh", args: ["-c", "read line; exit $?"])
 
-    assert {:error, %Blitz.Error{}, [[result]]} =
-             Blitz.run([%{commands: [command]}], Keyword.put(@opts, :timeout, 5_000))
-
-    assert result.failure_kind == :signal
-    assert result.failure_reason == "terminated by sigterm"
-    assert is_nil(result.exit_code)
+    assert {:error, %Blitz.Error{}, [[%{exit_code: 1}]]} =
+             Blitz.run([%{commands: [command]}], @opts)
   end
 
   @tag :tmp_dir
@@ -128,163 +122,70 @@ defmodule Blitz.ProcessExecutionTest do
     assert File.stat!(log).size == 100_001
   end
 
-  @tag :tmp_dir
-  test "normal exit cleans up background children", %{tmp_dir: root} do
-    pidfile = Path.join(root, "pid")
-
-    command =
-      Blitz.command(
-        id: "background",
-        command: "sh",
-        cd: root,
-        args: ["-c", "sleep 30 >/dev/null 2>&1 </dev/null & echo $! > pid"]
-      )
-
-    assert {:ok, [[%{exit_code: 0}]]} = Blitz.run([%{commands: [command]}], @opts)
-    assert_stopped(pidfile)
-  end
-
-  @tag :tmp_dir
-  test "invocation death cleans the child group even while output is blocked", %{tmp_dir: root} do
-    pidfile = Path.join(root, "pid")
-
-    command =
-      Blitz.command(
-        id: "blocked",
-        command: "sh",
-        cd: root,
-        args: ["-c", "sleep 30 & echo $! > pid; printf 'ready\\n'; wait", "ready"]
-      )
-
+  test "invocation death closes the worker port and leaves pending work unadmitted" do
     Gate.with_gate(fn gate ->
-      task = Gate.run(gate, fn -> Blitz.run([%{commands: [command]}]) end)
-      %{"ready" => _token} = Gate.starts(gate, ["ready"])
-      assert Task.shutdown(task, :brutal_kill) == nil
-      assert_stopped(pidfile)
-    end)
-  end
-
-  @tag :tmp_dir
-  test "deadline kills the external group while its output consumer is blocked", %{tmp_dir: root} do
-    pidfile = Path.join(root, "pid")
-
-    command =
-      Blitz.command(
-        id: "blocked",
-        command: "sh",
-        cd: root,
-        args: ["-c", "sleep 30 & echo $! > pid; printf 'ready\\n'; wait", "ready"]
-      )
-
-    Gate.with_gate(fn gate ->
-      task = Gate.run(gate, fn -> Blitz.run([%{commands: [command]}], timeout: 2_000) end)
-      %{"ready" => token} = Gate.starts(gate, ["ready"])
-      assert_stopped(pidfile)
-      Gate.release(token)
-      Gate.completion(gate, "blocked")
-
-      assert {:error, %Blitz.Error{}, [[%{failure_kind: :timeout, output_tail: ["ready"]}]]} =
-               Gate.await(task)
-    end)
-  end
-
-  test "deadline interrupts continuous output from a leader that ignores SIGTERM" do
-    command =
-      Blitz.command(
-        id: "continuous",
-        command: "sh",
-        args: ["-c", "trap '' TERM; printf 'ready\\n'; while :; do printf x; done"]
-      )
-
-    assert {:error, %Blitz.Error{}, [[result]]} =
-             Blitz.run([%{commands: [command]}], Keyword.put(@opts, :timeout, 150))
-
-    assert result.failure_kind == :timeout
-    assert List.last(result.output_tail) =~ "[line truncated]"
-  end
-
-  @tag :tmp_dir
-  test "worker death ends the native leader before the runner returns", %{tmp_dir: root} do
-    command =
-      Blitz.command(
-        id: "worker-death",
-        command: "sh",
-        cd: root,
-        args: ["-c", "echo $$ > pid; printf 'ready\\n'; exec sleep 30", "ready"]
-      )
-
-    Gate.with_gate(fn gate ->
-      task = Gate.run(gate, fn -> Blitz.run([%{commands: [command]}]) end)
+      caller = Gate.run(gate, fn -> Blitz.run(ownership_plan(), budget: [cpu: 1]) end)
       %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+      {port, scheduler} = worker_links(worker)
+      worker_ref = Process.monitor(worker)
+      scheduler_ref = Process.monitor(scheduler)
+
+      assert Task.shutdown(caller, :brutal_kill) == nil
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 5_000
+      assert_receive {:DOWN, ^scheduler_ref, :process, ^scheduler, :normal}, 5_000
+      assert Port.info(port) == nil
+      refute Gate.output(gate) =~ "==> pending:"
+    end)
+  end
+
+  test "unexpected worker death closes its port and stops admission even without fail-fast" do
+    Gate.with_gate(fn gate ->
+      caller = Gate.run(gate, fn -> Blitz.run(ownership_plan(), budget: [cpu: 1]) end)
+      %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
+      {port, _scheduler} = worker_links(worker)
+
       Process.exit(worker, :kill)
 
-      assert {:error, %Blitz.Error{}, [[%{failure_kind: :worker_crash}]]} = Gate.await(task)
-      assert File.read!(Path.join(root, "pid")) |> String.trim() |> Gate.stopped?()
+      assert {:error, %Blitz.Error{}, [[%{failure_kind: :worker_crash, output_tail: ["ready"]}]]} =
+               Gate.await(caller)
+
+      assert Port.info(port) == nil
+      refute Gate.output(gate) =~ "==> pending:"
     end)
   end
 
-  @tag :tmp_dir
-  test "scheduler death ends a native command with blocked output", %{tmp_dir: root} do
-    command =
-      Blitz.command(
-        id: "scheduler-death",
-        command: "sh",
-        cd: root,
-        args: ["-c", "echo $$ > pid; printf 'ready\\n'; exec sleep 30", "ready"]
-      )
-
+  test "scheduler death closes a linked worker's port" do
     Gate.with_gate(fn gate ->
-      caller = Gate.run(gate, fn -> Blitz.run([%{commands: [command]}]) end)
+      caller = Gate.run(gate, fn -> Blitz.run(ownership_plan(), budget: [cpu: 1]) end)
       Process.unlink(caller.pid)
       %{"ready" => {worker, _, _}} = Gate.starts(gate, ["ready"])
-      {:links, [scheduler]} = Process.info(worker, :links)
+      {port, scheduler} = worker_links(worker)
+      worker_ref = Process.monitor(worker)
+
       Process.exit(scheduler, :kill)
       assert {:exit, _} = Task.yield(caller, 5_000)
-      assert_stopped(Path.join(root, "pid"))
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 5_000
+      assert Port.info(port) == nil
+      refute Gate.output(gate) =~ "==> pending:"
     end)
   end
 
-  @tag :tmp_dir
-  test "repeated cancellation at launch leaves no running leader", %{tmp_dir: root} do
-    for attempt <- 1..30 do
-      filename = "launch-#{attempt}"
-      pidfile = Path.join(root, filename)
+  defp ownership_plan do
+    command =
+      Blitz.command(
+        id: "active",
+        command: "sh",
+        args: ["-c", "printf 'ready\\n'; exec sleep 2", "ready"]
+      )
 
-      command =
-        Blitz.command(
-          id: "launch-race",
-          command: "sh",
-          cd: root,
-          args: ["-c", ~S|echo $$ > "$1"; exec sleep 10|, "sh", filename]
-        )
-
-      Gate.with_gate(fn gate ->
-        task = Gate.run(gate, fn -> Blitz.run([%{commands: [command]}]) end)
-        {^filename, {worker, _, _} = token} = Gate.launch(gate)
-        if rem(attempt, 2) == 0, do: Gate.release(token)
-        Process.exit(worker, :kill)
-        assert {:error, %Blitz.Error{}, [[%{failure_kind: :worker_crash}]]} = Gate.await(task)
-        if File.exists?(pidfile), do: assert_stopped(pidfile)
-      end)
-    end
+    [%{commands: [command, Gate.command("pending", "pending")]}]
   end
 
-  defp assert_stopped(path) do
-    pid = path |> File.read!() |> String.trim()
-    assert pid =~ ~r/^\d+$/
-    assert eventually_stopped?(pid, System.monotonic_time(:millisecond) + 10_000)
-  end
-
-  defp eventually_stopped?(pid, deadline) do
-    if Gate.stopped?(pid) do
-      true
-    else
-      if System.monotonic_time(:millisecond) >= deadline do
-        false
-      else
-        Process.sleep(25)
-        eventually_stopped?(pid, deadline)
-      end
-    end
+  defp worker_links(worker) do
+    {:links, links} = Process.info(worker, :links)
+    [port] = Enum.filter(links, &is_port/1)
+    [scheduler] = Enum.filter(links, &is_pid/1)
+    assert Port.info(port, :connected) == {:connected, worker}
+    {port, scheduler}
   end
 end

@@ -140,45 +140,13 @@ defmodule Blitz.ResourceRunnerTest do
     end
   end
 
-  test "timeout preserves a real process exit of 124 as an ordinary exit" do
+  test "preserves native exit status 124" do
     command = Gate.command("exit124", "exit124", 124)
 
     assert {:error, %Error{}, [[%{failure_kind: :exit, exit_code: 124}]]} =
              Blitz.run([%{commands: [command]}],
-               timeout: 5_000,
                announce?: false,
                emit_output?: false
              )
-  end
-
-  test "deadline terminates a command group including descendants and retains streamed output" do
-    pid_file =
-      Path.join(System.tmp_dir!(), "blitz_grandchild_#{System.unique_integer([:positive])}.pid")
-
-    on_exit(fn ->
-      File.rm(pid_file)
-    end)
-
-    command =
-      Blitz.command(
-        id: "blocked",
-        command: "sh",
-        args: ["-c", "sleep 30 & echo $! > #{pid_file}; printf 'started\\n'; wait"]
-      )
-
-    assert {:error, %Error{}, [[result]]} =
-             Blitz.run([%{commands: [command]}],
-               timeout: 500,
-               announce?: false,
-               emit_output?: false
-             )
-
-    assert result.failure_kind == :timeout
-    assert result.exit_code == nil
-    assert result.output_tail == ["started"]
-
-    grandchild_pid = pid_file |> File.read!() |> String.trim()
-    assert grandchild_pid =~ ~r/^\d+$/
-    assert Gate.stopped?(grandchild_pid)
   end
 end

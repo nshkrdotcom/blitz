@@ -12,7 +12,6 @@ defmodule Blitz do
   @type stage :: %{required(:commands) => [Command.t()], optional(:task) => atom()}
   @type option ::
           {:budget, keyword()}
-          | {:timeout, timeout()}
           | {:memory_wait_timeout, non_neg_integer()}
           | {:fail_fast?, boolean()}
           | {:announce?, boolean()}

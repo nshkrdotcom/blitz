@@ -6,13 +6,6 @@ defmodule Blitz.TestSupport.CommandGate do
   # A watchdog for deadlocks or missing events, not a scheduling assertion.
   @watchdog 30_000
 
-  def stopped?(pid) do
-    case System.cmd("ps", ["-o", "stat=", "-p", pid], stderr_to_stdout: true) do
-      {stat, 0} -> String.starts_with?(String.trim(stat), "Z")
-      {"", 1} -> true
-    end
-  end
-
   def with_gate(fun) do
     {:ok, device} = StringIO.open("")
     owner = self()
@@ -48,8 +41,6 @@ defmodule Blitz.TestSupport.CommandGate do
     Enum.each(launches, fn {_label, token} -> release(token) end)
     events(gate, :ready, labels)
   end
-
-  def launch(gate), do: event(gate, :launch)
 
   def start(gate, allowed) do
     {label, launch} = event(gate, :launch)

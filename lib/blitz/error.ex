@@ -51,8 +51,6 @@ defmodule Blitz.Error do
   defp failure_summary(%Result{failure_kind: :startup_error}),
     do: "failure: command failed to start"
 
-  defp failure_summary(%Result{failure_kind: :timeout}), do: "failure: timed out"
-  defp failure_summary(%Result{failure_kind: :signal}), do: "failure: command received a signal"
   defp failure_summary(%Result{failure_kind: :worker_crash}), do: "failure: worker crashed"
 
   defp render_cwd(%Result{cd: nil}), do: nil

@@ -33,31 +33,17 @@ conservative reservation policy may leave useful resources idle.
 
 `memory_wait_timeout` (default 5000 milliseconds) bounds idle waiting when ready
 work cannot fit available memory. Active commands can finish first; demand
-above a known total memory ceiling fails without an idle wait. `timeout` is a
-per-command execution deadline (default `:infinity`), not an invocation limit
-and not a budget-wait timeout. Both are explicit options; no environment knobs.
+above a known total memory ceiling fails without an idle wait.
 
 ## Process and output contract
 
-erlexec launches the exact argv in a dedicated OS process group. A linked
-execution process waits for erlexec's terminal notification and observes the
-worker, scheduler and original caller. It can request termination while the
-worker is blocked writing output. The scheduler waits for the execution process
-when a worker dies so it can keep the reservation until native completion.
-
-Blitz uses a monotonic deadline to request termination through erlexec. When
-erlexec accepts that request, Blitz reports a timeout. Commands that exit
-normally with code 124 report an ordinary failed exit. Signal exits have
-`:signal` as their failure kind. erlexec 2.6 does not expose an atomic
-completion-versus-deadline decision, so a stop racing with native exit can
-still be ambiguous.
-
-erlexec sends SIGTERM to the group on leader exit. It can escalate while the
-leader is still managed. After leader exit it cannot confirm that every
-descendant stopped, and a remaining descendant that ignores SIGTERM may
-survive. Commands that require full completion before a same-ID successor
-should wait for their descendants. Processes that leave the group and hard
-termination of the entire VM or native manager are outside this contract.
+The command worker opens and owns a native OTP port. It streams combined
+output and reports the native exit status. If the invocation is abandoned,
+the scheduler cancels its BEAM workers and their ports close. Port closure
+does not establish that the OS command or its descendants have stopped.
+An unexpected worker crash stops further admission and lets active workers
+finish. Commands should finish their own work before exiting. Blitz has no
+hard command deadline.
 
 Executable lookup uses the command's effective PATH and resolves relative
 paths from its working directory. Blitz passes argv and environment directly,
@@ -66,13 +52,12 @@ including explicit environment removals.
 Live output is optional and line-prefixed by default. An optional output file
 retains combined stdout and stderr bytes. The result tail retains 50 lines of
 at most 16384 input bytes each, plus a truncation marker. Invalid UTF-8 is
-represented safely. erlexec output is delivered asynchronously and pending
-output can accumulate in mailboxes when a consumer is blocked. Deadline and
-cancellation handling continue independently of that consumer.
+represented safely. Pending output can accumulate when a consumer is blocked.
+The retained tail limits the size of the result only.
 
 ## Options
 
 `Blitz.run/2` and `Blitz.run!/2` accept `budget: [cpu: number, memory_mib: integer]`,
-`timeout`, `memory_wait_timeout`, `fail_fast?`, `announce?`, `emit_output?`, and
+`memory_wait_timeout`, `fail_fast?`, `announce?`, `emit_output?`, and
 `prefix_output?`. Unknown keys are rejected. Workspaces pass these options to the
 same scheduler; Impact accepts them under `runner: [...]`.

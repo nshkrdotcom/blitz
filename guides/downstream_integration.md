@@ -42,8 +42,8 @@ into evidence. Ordinary execution never opens evidence stores.
 
 ## CLI
 
-Both Mix tasks accept `--blitz-cpu`, `--blitz-memory-mib`, `--blitz-timeout`
-(milliseconds or `infinity`), `--blitz-memory-wait-timeout` (milliseconds), and
+Both Mix tasks accept `--blitz-cpu`, `--blitz-memory-mib`,
+`--blitz-memory-wait-timeout` (milliseconds), and
 boolean pairs `--blitz-fail-fast` / `--no-blitz-fail-fast`, `--blitz-announce` /
 `--no-blitz-announce`, `--blitz-emit-output` / `--no-blitz-emit-output`, and
 `--blitz-prefix-output` / `--no-blitz-prefix-output`. Unknown reserved flags are
