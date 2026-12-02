@@ -84,9 +84,11 @@ For boolean controls use `--blitz-fail-fast`, `--blitz-announce`,
 `--blitz-emit-output` or `--blitz-prefix-output`, or their `--no-blitz-...`
 forms.
 
-Ordinary preflight reads literal configuration and checks the filesystem.
-It can use fixed lockfile and deps paths from literal attributes and data-only
-helpers to bootstrap missing checkouts. Set `preflight?: :inspect` for a task
+Ordinary preflight reads literal configuration and checks the filesystem
+when building the plan. Fixed lockfile and deps paths, including those from
+literal attributes and data-only helpers, can establish that a checkout is
+missing. Ordinary execution runs the acquisition commands in that plan.
+Impact rechecks a planned acquisition when it becomes ready. Set `preflight?: :inspect` for a task
 whose dynamic paths need isolated evaluation, or `preflight?: false` to
 schedule the task without automatic acquisition. Keep a configured
 `:deps_get` task if the project needs custom acquisition. The fallback is
@@ -124,8 +126,10 @@ it reads. An `evidence` string alone does not make that promise. Run Impact
 with `force: true` to refresh a pass. Use an ordinary workspace run when CI
 needs to execute without publishing or revoking Impact evidence.
 
-On the Impact CLI, a test filename can precede `--`. Child flags such as
-`--seed` belong after it.
+On the Impact CLI, a test filename can precede `--`. Mix resolves it in
+each selected project's working directory, so the example assumes each
+project has `test/core_test.exs`. Child flags such as `--seed` belong after
+the separator.
 
 ```sh
 mix blitz.workspace.impact test test/core_test.exs -- --seed 0

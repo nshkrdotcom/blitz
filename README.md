@@ -149,7 +149,8 @@ You can inspect the resolved estimates in the command's `resources` field.
 ## Run Mix workspace tasks
 
 Add `blitz_workspace: workspace()` to the root project's `project/0` keyword
-list. This helper selects the root and each Mix project matching `apps/*`.
+list. This example assumes the root is an independent Mix project. For an
+umbrella, list the child projects without adding the umbrella root itself.
 
 ```elixir
 defp workspace do
