@@ -10,8 +10,9 @@
 
 Blitz runs local commands in parallel within a shared CPU and memory budget.
 You can run a batch from Elixir or configure a Mix workspace to compile and
-test several projects. In CI, Blitz can check which tasks still have a valid
-passing result and run those that need one.
+test several projects. For CI, Blitz provides impact analysis through its
+`Blitz.MixWorkspace.Impact` module, which determines whether tasks need to run
+or can reuse verified passing results.
 
 ## Performance compared with v0.5.0
 
