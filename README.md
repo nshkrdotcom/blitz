@@ -14,6 +14,10 @@ test several projects. For CI, Blitz provides impact analysis through its
 `Blitz.MixWorkspace.Impact` module, which determines whether tasks need to run
 or can reuse verified passing results.
 
+> **Upgrading from 0.5.0 or 0.4.x?** Impact 0.6.0 starts a fresh evidence store
+> in `.blitz/state` and tightens pass reuse. See [Upgrading](#upgrading) and the
+> [changelog](CHANGELOG.md) before upgrading.
+
 ## Performance compared with v0.5.0
 
 
@@ -217,10 +221,15 @@ tests inside nested Mix fixtures, and
 
 ## Upgrading
 
-When upgrading from 0.5.0, start with fresh evidence in `.blitz/state`. The
-first run rebuilds coverage. The new store retains valid historical passes and
-clean manifests by default. See [Test state](guides/test_state.md) for storage
-and retention.
+When upgrading from 0.5.0, start with fresh evidence in `.blitz/state` (Blitz
+does not read or migrate `.blitz/test_state_v1`). If you set `store_dir:` or
+`--store-dir`, point it at an empty directory or an existing 0.6.0 store;
+relative store paths now resolve from the workspace root. Impact hashes the
+full effective child environment by default (`env_inputs` can narrow inherited
+CI variables), and custom wrappers or overridden Mix aliases must declare
+`read_only?: true` to reuse passes. The new store retains valid historical
+passes and clean manifests by default. See [Test state](guides/test_state.md)
+and [Impact CI](guides/impact_ci.md) for details.
 
 If upgrading from 0.4.x, wrap even a single batch in a stage and expect grouped
 results. Replace `run_stages/2` and `run_stages!/2` with `Blitz.run/2` and
