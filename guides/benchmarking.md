@@ -6,9 +6,8 @@ inside each operation, see the [comparison with v0.5.0](../README.md).
 ## The v0.6.0 comparison
 
 The baseline was v0.5.0 (`42394bd21764d507253a57b7815bc6df2a547053`). The
-measured candidate was `b1406baee572fd6f20990b8f95b1c303362df5f8`, before
-the nested-input fingerprint fix. The corrected candidate has not yet been
-measured. Both measured revisions ran on Linux
+measured candidate was `075ad291d2b7fcf7b46bf7bdc5b769b1a466b152`, with the
+same product code as the release candidate. Both ran on Linux
 6.18.58.1-microsoft-standard-WSL2, x86_64, with 24 available CPUs, Elixir
 1.20.5 and OTP 29.1.2. BEAM options were `+S 4:4 +SDcpu 2 +SDio 2`. Neither
 revision used GNU group supervision.
@@ -58,13 +57,13 @@ give the median sum of user and system time for reaped children.
 
 | Scenario | v0.5.0 wall | v0.6.0 wall | v0.5.0 CPU | v0.6.0 CPU |
 | --- | ---: | ---: | ---: | ---: |
-| 100 commands, default | 0.515 s | 0.465 s | 0.932 s | 0.950 s |
-| 100 commands, explicit budget | 0.565 s | 0.515 s | 0.892 s | 0.901 s |
-| Ordinary workspace, default | 1.167 s | 1.168 s | 0.828 s | 0.858 s |
-| Ordinary workspace, explicit budget | 1.569 s | 1.568 s | 0.851 s | 0.854 s |
-| Pinned Git acquisition | 1.117 s | 1.118 s | 0.833 s | 0.852 s |
-| Literal Impact | 2.521 s | 2.621 s | 1.125 s | 1.392 s |
-| Dynamic Impact | 2.571 s | 5.780 s | 1.165 s | 1.493 s |
+| 100 commands, default | 0.515 s | 0.465 s | 0.953 s | 0.907 s |
+| 100 commands, explicit budget | 0.565 s | 0.515 s | 0.895 s | 0.843 s |
+| Ordinary workspace, default | 1.167 s | 1.167 s | 0.826 s | 0.824 s |
+| Ordinary workspace, explicit budget | 1.518 s | 1.518 s | 0.818 s | 0.866 s |
+| Pinned Git acquisition | 1.067 s | 1.067 s | 0.803 s | 0.808 s |
+| Literal Impact | 2.521 s | 2.621 s | 1.171 s | 1.411 s |
+| Dynamic Impact | 2.521 s | 5.629 s | 1.155 s | 1.410 s |
 
 ### Reproduce the recorded comparison
 
@@ -88,7 +87,7 @@ mkdir -p /tmp/blitz
 work=$(mktemp -d /tmp/blitz/reproduce.XXXXXX)
 watch=$(command -v gnutimeout)
 old=42394bd21764d507253a57b7815bc6df2a547053
-new=b1406baee572fd6f20990b8f95b1c303362df5f8
+new=075ad291d2b7fcf7b46bf7bdc5b769b1a466b152
 
 unset MIX_ENV MIX_BUILD_PATH MIX_BUILD_ROOT MIX_DEPS_PATH
 unset MIX_EXS MIX_TARGET MIX_DEBUG MIX_TEST_PARTITION

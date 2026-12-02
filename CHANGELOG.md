@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.0] - 2026-11-01
+## [0.6.0] - 2026-12-01
 
 ### Upgrading from 0.5.0
 
@@ -84,12 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-In seven matched pairs per scenario on candidate `b1406ba`, before the
-nested-input fingerprint fix, the batch of 100 short commands took
-30.8% less time with default admission and 34.4% less with an explicit budget.
+In seven matched pairs per scenario, the batch of 100 short commands took
+31.8% less time with default admission and 34.2% less with an explicit budget.
 Ordinary compilation and pinned acquisition remained broadly comparable.
-Fresh Impact verification added latency. Median warm time rose from 9.3 to
-51.5 ms in the literal fixture and from 8.0 to 606.2 ms in the fixture that
+Fresh Impact verification added latency. Median warm time rose from 7.8 to
+49.5 ms in the literal fixture and from 7.7 to 587.4 ms in the fixture that
 needed dynamic inspection. The revisions ran the same observed compiles under
 different verification guarantees. See [Benchmarking](guides/benchmarking.md)
 for the fixtures, timings and reproduction procedure.

@@ -16,36 +16,34 @@ or can reuse verified passing results.
 
 ## Performance compared with v0.5.0
 
-These measurements describe candidate `b1406ba`, before the nested-input fingerprint fix. The corrected candidate has not yet been benchmarked.
 
-In a local benchmark, running 100 short commands took 30.8% less time with
-default settings and 34.4% less with an explicit budget. Workspace compilation
+In a local benchmark, running 100 short commands took 31.8% less time with
+default settings and 34.2% less with an explicit budget. Workspace compilation
 and pinned Git acquisition took broadly similar times across releases. Impact
 spent longer verifying previous passes, especially for dynamic Mix projects.
 
-| Workload | v0.5.0 | v0.6.0 (pre-fix) | Paired change |
+| Workload | v0.5.0 | v0.6.0 | Paired change |
 | --- | ---: | ---: | ---: |
-| 100 commands, default | 105.1 ms | 72.9 ms | -30.8% |
-| 100 commands, explicit budget | 190.8 ms | 123.2 ms | -34.4% |
-| Ordinary workspace, default | 776.8 ms | 762.6 ms | -1.8% |
-| Ordinary workspace, explicit budget | 1,126.2 ms | 1,136.2 ms | -0.4% |
-| Pinned Git acquisition | 714.5 ms | 723.5 ms | +3.9% |
-| Literal Impact, cold | 809.5 ms | 848.9 ms | +6.5% |
-| Literal Impact, warm | 9.3 ms | 51.5 ms | +465.6% |
-| Literal Impact, dirty | 456.5 ms | 460.5 ms | +0.3% |
-| Literal Impact, forced | 823.4 ms | 818.7 ms | +4.7% |
-| Literal Impact, A-B-A | 8.7 ms | 51.9 ms | +471.6% |
-| Dynamic Impact, cold | 830.5 ms | 1,663.0 ms | +105.4% |
-| Dynamic Impact, warm | 8.0 ms | 606.2 ms | +7614.7% |
-| Dynamic Impact, dirty | 457.2 ms | 804.8 ms | +75.5% |
-| Dynamic Impact, forced | 823.7 ms | 1,665.0 ms | +102.3% |
-| Dynamic Impact, A-B-A | 8.5 ms | 606.7 ms | +6647.3% |
+| 100 commands, default | 106.9 ms | 74.5 ms | -31.8% |
+| 100 commands, explicit budget | 180.7 ms | 119.9 ms | -34.2% |
+| Ordinary workspace, default | 734.9 ms | 738.4 ms | +0.3% |
+| Ordinary workspace, explicit budget | 1,119.9 ms | 1,101.5 ms | +0.3% |
+| Pinned Git acquisition | 689.2 ms | 683.6 ms | +0.8% |
+| Literal Impact, cold | 821.6 ms | 836.2 ms | +2.9% |
+| Literal Impact, warm | 7.8 ms | 49.5 ms | +545.0% |
+| Literal Impact, dirty | 456.2 ms | 453.6 ms | +0.8% |
+| Literal Impact, forced | 798.9 ms | 797.6 ms | +0.5% |
+| Literal Impact, A-B-A | 8.1 ms | 48.4 ms | +486.6% |
+| Dynamic Impact, cold | 818.3 ms | 1,677.6 ms | +102.3% |
+| Dynamic Impact, warm | 7.7 ms | 587.4 ms | +7385.1% |
+| Dynamic Impact, dirty | 458.2 ms | 742.9 ms | +59.6% |
+| Dynamic Impact, forced | 815.4 ms | 1,637.1 ms | +101.3% |
+| Dynamic Impact, A-B-A | 8.0 ms | 580.9 ms | +7179.6% |
 
 The time columns give each revision's median across seven runs. The last
 column gives the median of the seven paired percentage changes, each computed
-as 100 × (candidate time / release time − 1). For ordinary compilation under
-an explicit budget, the displayed median rose slightly even though the median
-paired change was −0.4%. Differences this small do
+as 100 × (candidate time / release time − 1). For ordinary compilation under an explicit budget, the displayed
+median fell slightly even though the median paired change was +0.3%. Differences this small do
 not establish a speed advantage.
 
 The seven scenarios accounted for 98 accepted runs and 14 excluded warmups.
@@ -54,7 +52,7 @@ accept a clean manifest. Version 0.6.0 checks the current command, observed
 inputs, dependency state, declared output paths and exact pass record. One
 project in the dynamic fixture computes its version in `mix.exs`, which also
 requires isolated inspection. Even though both versions skipped all three
-compiles, median time rose from 8.0 to 606.2 ms in that fixture.
+compiles, median time rose from 7.7 to 587.4 ms in that fixture.
 
 These operations were timed inside the VM on Linux x86_64 (WSL2) with Elixir
 1.20.5, OTP 29.1.2, four BEAM schedulers and no GNU group supervision. For
