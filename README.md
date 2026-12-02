@@ -59,6 +59,23 @@ These operations were timed inside the VM on Linux x86_64 (WSL2) with Elixir
 whole-process wall and CPU times, individual samples and reproduction
 instructions, see [Benchmarking](guides/benchmarking.md).
 
+### Existing workspaces
+
+The existing `mix test` aliases in MedEx and Med Fabric also ran against
+both versions, using the same consumer revisions and dependency versions
+apart from Blitz.
+
+| Workspace | Projects | Passing tests | v0.5.0 | v0.6.0 | Paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MedEx | 3 | 155 | 23.781 s | 24.133 s | +2.1% |
+| Med Fabric | 6 | 154 | 25.980 s | 26.133 s | +0.6% |
+
+These are whole-command elapsed times across three alternating matched
+pairs after compilation warmups, with GNU group supervision enabled in
+both versions. All 12 measured runs passed. Ordinary execution times
+were broadly comparable. Neither workspace used Impact for these runs.
+See the [recorded samples](bench/results/med-workspaces-0.6.0.json).
+
 ## Install
 
 To try the candidate, add the sibling checkout to `deps/0` in `mix.exs`

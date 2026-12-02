@@ -1,0 +1,109 @@
+{
+  "baseline": "Blitz 0.5.0 (Hex)",
+  "candidate": "fd8aa21a555a45ea14d9585c87a820bdd8483a0e",
+  "package_sha256": "f0f401bb1273552a6de29083483ca00061c10b8c2b8fe0d8244207a022763d67",
+  "environment": {
+    "elixir": "1.20.5",
+    "otp": "29.1.2",
+    "beam_options": "+S 4:4 +SDcpu 2 +SDio 2",
+    "supervision": "GNU group tools in both arms",
+    "command": "mix test --seed 0 --no-color"
+  },
+  "pairs": 3,
+  "workspaces": {
+    "med_ex": {
+      "revision": "139ac3b70db1d8271a48d391a70c50bf95ff3b12",
+      "test_inventory": {
+        ".": {
+          "passed": 128,
+          "excluded": 3,
+          "skipped": 0
+        },
+        "extensions/med_ex_opus": {
+          "passed": 15,
+          "excluded": 2,
+          "skipped": 0
+        },
+        "extensions/med_ex_rtc": {
+          "passed": 12,
+          "excluded": 1,
+          "skipped": 0
+        }
+      },
+      "wall_seconds": {
+        "baseline": [
+          23.780682420008816,
+          23.579473258985672,
+          23.78088571902481
+        ],
+        "candidate": [
+          24.085473905986873,
+          24.132507718983106,
+          24.28395385600743
+        ]
+      },
+      "baseline_median": 23.780682420008816,
+      "candidate_median": 24.132507718983106,
+      "paired_change_percent": 2.1154306148494895
+    },
+    "med_fabric": {
+      "revision": "cfcab9bef99eb795ba446abc1f94a4c12315f15d",
+      "test_inventory": {
+        "core/domain": {
+          "passed": 8,
+          "excluded": 0,
+          "skipped": 0
+        },
+        "core/store": {
+          "passed": 4,
+          "excluded": 0,
+          "skipped": 0
+        },
+        "core/interop": {
+          "passed": 6,
+          "excluded": 0,
+          "skipped": 0
+        },
+        "apps/exam": {
+          "passed": 40,
+          "excluded": 0,
+          "skipped": 0
+        },
+        "apps/handheld": {
+          "passed": 69,
+          "excluded": 0,
+          "skipped": 0
+        },
+        "apps/preview": {
+          "passed": 27,
+          "excluded": 0,
+          "skipped": 0
+        }
+      },
+      "wall_seconds": {
+        "baseline": [
+          25.930548281001393,
+          26.232113892998314,
+          25.980238289019326
+        ],
+        "candidate": [
+          26.08253494297969,
+          26.13330902499729,
+          26.280316327989567
+        ]
+      },
+      "baseline_median": 25.980238289019326,
+      "candidate_median": 26.13330902499729,
+      "paired_change_percent": 0.5861297660630482
+    }
+  },
+  "notes": [
+    "Compilation warmups excluded.",
+    "Matching non-Blitz dependency locks.",
+    "Fabric used identical local MedEx source snapshots.",
+    "Initial storage permission failures corrected.",
+    "One Fabric candidate warmup retried after a shutdown failure.",
+    "All measured runs passed.",
+    "No Impact or whole-process-tree CPU claim."
+  ]
+}
