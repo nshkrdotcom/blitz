@@ -1,7 +1,7 @@
 # Test state
 
 Blitz memoizes verified task outcomes, not build artifacts. Its compact default
-store is `.blitz/state`; `--store-dir` selects another directory. The store uses
+store is `.blitz/state`; `--store-dir` selects another directory, relative to the workspace root unless absolute. The store uses
 one fresh format. Older data is neither read nor migrated. Do not point a new
 store at unrelated existing files. No environment variable selects retention,
 store locations or scheduling policy.
@@ -24,7 +24,8 @@ reuse. A baseline or pipeline manifest references the same records; neither
 can resurrect a revoked pass. Historical exact states remain available for
 A-to-B-to-A reuse. Resource estimates are no longer semantic input identities.
 
-An exclusive lock protects cooperating Impact writers and pruning. Other
+Each non-dry Impact run takes the lock, including a run that skips all commands.
+A competing writer gets an error immediately. An exclusive lock protects cooperating Impact writers and pruning. Other
 processes may still mutate source files, and ordinary Blitz execution is not a
 workspace-wide lock. If a process is forcibly terminated and leaves a lock,
 remove it only after confirming the prior writer and any external work are no
@@ -85,8 +86,8 @@ still need a truthful explicit contract. If exact inputs are unknown during
 an actual attempt, revocation uses the same project, logical task, executable,
 argv and canonical cwd family, including across equivalent explicit and
 inherited environments. This may conservatively discard multiple passes of
-that family; unrelated argv/project/task histories remain intact. Required paths must exist for skip and
-publication, and materialization checks are not a cryptographic package
+that family; unrelated argv/project/task histories remain intact. Prerequisites and declared outputs must exist for skip and
+publication. Output contents may have changed since a pass, and materialization checks are not a cryptographic package
 provenance verifier. Keep normal Mix dependency acquisition configured and
 use explicit inputs/outputs for nonconventional state. Unknown inputs prevent
 reuse; they do not silently turn into an empty dependency list.

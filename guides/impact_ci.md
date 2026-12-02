@@ -48,7 +48,7 @@ ordinary configuration may need inspected preflight or an explicit acquisition
 task. An unconfigured acquisition task defaults to `mix deps.get`. Preflight
 checks use the mapped target's cwd and effective environment. Each original
 command is mapped once; automatic acquisition then shares the target's mapped
-ID, cwd and explicit environment, retaining acquisition-only keys. Preflight is planned before execution; an existing
+ID, cwd and explicit environment, retaining acquisition-only keys. Impact plans preflight before execution. An existing
 planned acquisition is rechecked at readiness. Unknown state omits automatic acquisition even in a
 forced run. Known materialized state skips acquisition unless explicitly
 forced. Explicitly configured acquisition tasks can still run or be forced.
@@ -105,7 +105,7 @@ exact state, clean baseline, changed-file impact, missing coverage, missing
 inputs/outputs, preflight, forced work, or unverifiable semantics. Dry-runs
 explain observations without executing configured tasks or writing evidence;
 dynamic configuration inspection may still evaluate trusted project code in
-its isolated child. Summaries retain selected/skipped/total counts and
+its isolated child. Dry-run summaries contain `selected`, `skipped` and `total`. After execution,
 `executed_results` contains persisted result records, including task-state
 identity, status, result ID and execution metadata. The compact on-disk index
 may keep only the fields needed for evidence. `only_projects` and
@@ -143,6 +143,11 @@ explicit changed files describe impact, but exact current evidence is the
 skip authority, not the Git diff alone. Git diff paths are workspace-relative;
 ignored nested projects cannot inherit a clean-manifest hint from an enclosing
 repository that does not represent them. A tracked nested scope still works.
+The parent profile excludes subtrees containing their own `mix.exs`. Mix can
+still load tests there. In 0.6.0 a changed nested test can be skipped unless
+you declare its directory in the parent task’s `inputs` (for example,
+`inputs: ["test/example/test"]`) or force execution.
+
 A real manifest mismatch can require a new ready observation; terminal proof
 remains independent.
 
@@ -164,7 +169,9 @@ test: [args: ["test"], mix_env: :test,
 ```
 
 `requires` checks prerequisite paths at launch; `required_outputs` checks
-presence before reuse and after success. Workspace-level `inputs` extend every
+presence before reuse and after success. Output contents are not hashed or
+restored. List the files the next stage needs when directory presence alone
+is insufficient. Workspace-level `inputs` extend every
 selected task. `evidence` supplies a semantic identity for a task; it is not an assertion
 that the task is nonmutating. `read_only?: true` explicitly asserts validation
 semantics for custom tasks, aliases or opaque mapped commands;

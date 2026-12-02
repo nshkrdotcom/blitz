@@ -20,10 +20,8 @@ ancestors cannot be inferred. On Linux, available memory is based on
 usage (deducting reclaimable `inactive_file` / `total_inactive_file` when
 reported in `memory.stat`). On macOS, free, inactive and speculative pages from
 `vm_stat` provide an estimate. Blitz reserves 15% of detected memory headroom
-for non-job activity. A supplied memory ceiling can lower that budget. If
-optional telemetry is initially unavailable and there is no unreadable finite
-constraint, an explicit ceiling is a caller-provided estimate; otherwise
-admission is serial. A visible unlimited controller is not itself a memory
+for non-job activity. A supplied memory ceiling can lower that budget. If optional telemetry is initially unavailable, admission is serial even with
+an explicit memory ceiling. The ceiling still limits individual commands. A visible unlimited controller is not itself a memory
 limit. Unreadable required telemetry blocks admission.
 
 The default per-command estimates are:
@@ -81,9 +79,11 @@ ordering is input ordering, not completion ordering. No result is synthesized as
 a successful result for a blocked command.
 
 `timeout: milliseconds` applies per executing command. Finite deadlines require
-GNU `timeout` and `kill` (on macOS, `gtimeout` from coreutils). The runner uses a
+GNU `timeout` (`gtimeout` on macOS) and an external `kill` executable. The runner uses a
 process group and monitors the worker, distinguishing its own deadline from a
-real nonzero child exit, including 124. It terminates that group on timeout.
+real nonzero child exit, including 124. It signals the group on timeout. If the caller dies, the scheduler stops
+its workers. With group supervision a separate watcher also signals the group
+when its worker dies.
 The native watchdog is a backstop for blocked output; its terminal status
 alone cannot unambiguously identify deadline expiration. A normal leader exit
 is not proof that all background descendants stopped. Programs that create
@@ -96,7 +96,10 @@ with stdin redirected to `/dev/null` by a fixed `/bin/sh` exec redirection;
 argv is passed as separate arguments, never interpolated into shell code.
 This is a POSIX-host contract, not a verified Windows EOF guarantee.
 
-Blitz passes environment overrides and removals to the port. The port and
+Blitz resolves a relative executable path against the command’s working
+directory. For a bare name it searches the effective `PATH`, resolving relative
+entries there as well. A command environment entry of `{"NAME", nil}` requests
+removal. Blitz passes environment overrides and removals to the port. The port and
 system shell can normalize the resulting environment, including special
 variables such as `PWD` and `IFS` and names that are not shell identifiers.
 Blitz uses an empty requested `PATH` to search the working directory and a
@@ -115,8 +118,9 @@ the invocation because its external workload may have survived.
 
 Blitz prints machine capacity, labeled starts and finishes, and elapsed progress
 at ten-second intervals. Quiet options disable the corresponding output; an
-optional per-command file retains original combined stdout/stderr bytes. Memory
-output retains the last 50 lines and truncates overlong individual lines. This
+optional per-command file retains original combined stdout/stderr bytes. The result tail
+retains the last 50 lines. Both streamed and retained lines truncate after
+16 KiB. Relative log paths resolve from the caller’s working directory. This
 bounds retained diagnostics, not all in-flight port messages or IO buffers.
 Use a distinct output path for each overlapping command; shared paths are not
 coordinated. A blocked output sink can delay BEAM-side deadline handling;

@@ -6,6 +6,8 @@
   <a href="https://hexdocs.pm/blitz/"><img src="https://img.shields.io/badge/hex-docs-blue.svg" alt="HexDocs" /></a>
 </p>
 
+[MIT license](LICENSE)
+
 Resource-aware local command execution for Elixir tooling and Mix workspaces.
 Blitz has one scheduler for independent commands, per-project pipelines,
 and impact-aware CI. It is not a distributed job system, build cache, or release
@@ -37,12 +39,14 @@ comparable. Impact's stronger evidence verification has a measurable cost.
 | Dynamic Impact, A-B-A | 8.5 ms | 606.7 ms | +6647.3% |
 
 Median operation times from seven alternating matched pairs per scenario
-(98 measured runs). Paired changes are the median of individual candidate/release
-time ratios, not the ratio of the displayed medians; negative means less time.
+(98 accepted runs, 14 excluded warmups). For each pair, the percentage change
+is 100 × (candidate time / release time − 1). The table reports the median
+of those changes separately from the median time for each revision.
 Small differences should not be interpreted as established speedups.
 
 Unlike v0.5.0's clean-manifest shortcut, v0.6.0 freshly verifies command
-identity, inputs, materialization, outputs and exact passing evidence before
+identity, observed inputs, dependency materialization, declared output presence
+and the exact pass record before
 skipping. Nonliteral Mix configuration requires fresh isolated evaluation.
 The dynamic fixture has one project with a computed version expression;
 its results illustrate that inspection cost, not a universal dynamic-workspace
@@ -60,7 +64,7 @@ exact revisions, whole-process measurements and reproduction.
 {:blitz, "~> 0.6.0", runtime: false}
 ```
 
-Requires Elixir 1.18 or later and compatible OTP. Blitz has no third-party
+Requires Elixir `~> 1.18` (1.18 or later in the 1.x series) and compatible OTP. Blitz has no third-party
 runtime dependencies or native compilation requirements. Ordinary execution
 does not require GNU timeout or kill;
 finite execution deadlines retain their conditional GNU-tool support. Until
@@ -101,7 +105,8 @@ Blitz.run!(stages)
 
 `Blitz.run/2` returns `{:ok, grouped_results}` or
 `{:error, %Blitz.Error{}, grouped_results}`. Results follow input order within
-stages; only commands that ran or failed admission appear. A failed id blocks its
+stages; commands blocked by a predecessor or left pending have no result. Startup and
+admission failures have their own results. A failed id blocks its
 later commands; unrelated ids continue by default. Set `fail_fast?: true` to
 stop admitting work after the first failure. Already running commands finish.
 `run!/2` raises the aggregated error.
@@ -230,4 +235,4 @@ The default `mix test` runs the fast suite. Use `mix test --include slow`
 to run the complete suite or `mix test --only slow` for the slower native
 integration and deadline tests. CI always includes slow tests.
 
-MIT licensed. See [CHANGELOG.md](CHANGELOG.md).
+See the [changelog](CHANGELOG.md) for version history.

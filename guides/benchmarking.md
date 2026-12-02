@@ -9,13 +9,15 @@
 - BEAM options: +S 4:4 +SDcpu 2 +SDio 2.
 - Ordinary Port execution without GNU group supervision.
 - Seven alternating matched pairs and one excluded warmup per arm/scenario.
-- 98 measured runs, no rejected measured samples; memory sampling disabled.
+- 98 accepted runs, 14 excluded warmups and 15 operation comparisons; memory sampling disabled.
 
 Both revisions were compiled before measurement. Each sample used fresh
 fixture state. The raw workloads execute 100 real printf commands and verify
 their results. The ordinary workloads compile three projects, two sharing
 a local path dependency. Explicit-budget runs use CPU 2 and 2048 MiB,
-with output disabled. Acquisition uses a real pinned local Git dependency.
+with runner announcements and child streaming disabled. The acquisition timer
+includes fetching a pinned local Git dependency and compiling the project
+and dependency.
 Impact verifies actual compile markers and selected/skipped counts across
 cold, warm, dirty, forced and return-to-A states (3/0, 0/3, 2/1, 3/0, 0/3).
 Restoration of A's source and build outputs is outside the phase timer.
@@ -31,7 +33,8 @@ scheduler overhead.
 ### Whole-process measurements
 
 These medians include VM startup and the complete workload driver.
-CPU time is reaped child user plus system time, not an operation timer.
+Each Impact process includes all five phases and the restoration between
+phases. CPU time sums user and system time for reaped children.
 
 | Scenario | v0.5.0 wall | v0.6.0 wall | v0.5.0 CPU | v0.6.0 CPU |
 | --- | ---: | ---: | ---: | ---: |

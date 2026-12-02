@@ -10,7 +10,9 @@ After coordinated validation and publication of Blitz, replace the path with
 `{:blitz, "~> 0.6.0", runtime: false}` and resolve the published version. Ensure
 the consumer recompiles the local Blitz dependency when the sibling changes.
 Blitz does not choose dependency sources. Existing explicit operator overlays
-remain the responsibility of their owning tool and are fingerprinted by impact CI.
+remain the responsibility of their owning tool. Impact observes
+`.mix_workspace_ops/sources.tsv` by default. Add other overlay files to
+`impact_policy: [workspace_invalidators: [...]]` or workspace `inputs`.
 
 ## Consumer CI
 
@@ -36,7 +38,10 @@ settings. Do not remove necessary build/dependency isolation or release gates.
 Budget ceilings are exceptional limits, not machine-class presets.
 
 For workspace pipelines, call `Blitz.MixWorkspace.Impact.run_many!/3` with the
-ordered task families and explicit task options. `command_mapper` can adapt
+ordered task families and optional per-task settings. For ordinary execution,
+`Blitz.MixWorkspace.run!(config, task, args, runner_opts)` returns `:ok` on success.
+`Blitz.MixWorkspace.plan/3` returns stages without running them. It accepts no
+runner options and uses its own discovery deadline. `command_mapper` can adapt
 commands to consumer wrappers; `only_projects` can select project subsets.
 The mapper may rename command IDs; keep them unique within each stage and
 stable across tasks that must share predecessor ordering. Automatic acquisition
@@ -49,7 +54,8 @@ atypical workloads. `Command.resources` exposes resolved estimates and
 `Command.demand!/2` remains available. Opaque mapped commands are fenced writers unless the task
 explicitly establishes `read_only?: true`; an evidence key alone is not such
 an assertion. Conventional Mix commands retain automatic classification.
-For exact validation, use `force: true` or non-impact execution.
+To rerun covered commands and replace their evidence, use Impact with
+`force: true`. Ordinary execution leaves Impact records alone.
 Blitz performs automatic acquisition for confirmed missing prerequisites.
 Ordinary planning uses literal configuration and filesystem checks by default,
 including fixed paths exposed through literal attributes or data-only helpers;
