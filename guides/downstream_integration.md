@@ -1,6 +1,6 @@
 # Downstream integration
 
-A consumer can keep its usual `mix ci` entry point. Add Blitz as a tooling
+Keep the project's existing `mix ci` entry point. Add Blitz as a tooling
 dependency, then have that entry point build a stage plan or run configured
 workspace tasks. To develop both projects together, use a path dependency
 and recompile it when the sibling checkout changes.
@@ -17,8 +17,7 @@ it may need `:blitz` in `plt_add_apps`.
 ## Independent test shards
 
 When the consumer already splits tests into shards, put the shards in one
-stage. Each ID identifies one shard and each file list goes to Mix as separate
-arguments.
+stage. Give each shard its own ID and pass its test files as separate arguments.
 
 ```elixir
 commands =
@@ -39,8 +38,8 @@ the small default estimate.
 
 Use additional stages for dependencies between commands. When a project's
 tests require its compile to succeed, give both commands the same ID.
-Separate worker-count heuristics and `max_concurrency` settings are redundant
-once Blitz admits the whole plan. Keep any isolation steps and release checks
+Blitz schedules the whole plan, so remove the old worker counts and
+`max_concurrency` settings. Keep any isolation steps and release checks
 on which the consumer depends.
 
 ## Workspace configuration
@@ -55,10 +54,10 @@ for project-local Hex homes. The default `isolation.unset_env` removes
 `HEX_API_KEY`.
 
 Task `env` accepts a one-argument function, `{module, function}` or
-`{module, function, extra_args}`. Blitz passes the context first. The returned
-key/value pairs override the isolation settings, and a nil value removes a
-variable. For example, this task supplies a separate database name to each
-project's tests.
+`{module, function, extra_args}`. Blitz passes the project and task context as
+the first argument. The returned key/value pairs override the isolation
+settings, and a nil value removes a variable. For example, this task supplies a
+separate database name to each project's tests.
 
 ```elixir
 [
@@ -77,13 +76,21 @@ to inspect or adapt the plan itself. It takes no runner options. Options
 passed to a subsequent `Blitz.run!/2` apply only to execution, and that raw
 entry point defaults to `fail_fast?: false`.
 
+Both workspace CLIs accept `--blitz-cpu` and `--blitz-memory-mib` for budget
+ceilings. `--blitz-timeout` limits each executing command, while
+`--blitz-memory-wait-timeout` limits an idle scheduler's wait for memory.
+Both take milliseconds. The execution timeout also accepts `infinity`.
+For boolean controls use `--blitz-fail-fast`, `--blitz-announce`,
+`--blitz-emit-output` or `--blitz-prefix-output`, or their `--no-blitz-...`
+forms.
+
 Ordinary preflight reads literal configuration and checks the filesystem.
 It can use fixed lockfile and deps paths from literal attributes and data-only
 helpers to bootstrap missing checkouts. Set `preflight?: :inspect` for a task
 whose dynamic paths need isolated evaluation, or `preflight?: false` to
 schedule the task without automatic acquisition. Keep a configured
 `:deps_get` task if the project needs custom acquisition. The fallback is
-`mix deps.get`. The consumer chooses dependency sources. Include custom
+`mix deps.get`. Keep dependency source selection in the consumer. Include custom
 source-selection overlays in workspace `inputs` or `impact_policy`'s
 `workspace_invalidators` so a change invalidates Impact results.
 
@@ -102,14 +109,14 @@ Blitz.MixWorkspace.Impact.run_many!(
 )
 ```
 
-An Impact `command_mapper` receives each original command once. It can supply
-a wrapper, change directories or rename IDs. IDs must remain unique within a
+An Impact `command_mapper` receives each original command once. It can supply a
+wrapper, change directories or rename IDs. IDs must remain unique within a
 stage and stable across commands that share predecessor ordering. Automatic
 acquisition takes the target's mapped ID and working directory. The target's
 environment wins on shared keys, including removals, while acquisition-only
-keys survive. Explicit acquisition tasks keep their own mapped context.
-Blitz updates inferred estimates for the mapped executable and arguments.
-Explicit estimates survive mapping.
+keys survive. An explicit acquisition task keeps its own mapped context. Blitz
+updates inferred estimates for the mapped executable and arguments and
+preserves any explicit estimates.
 
 A wrapper with unknown semantics runs alone. To make a validation wrapper
 eligible for reuse, declare `read_only?: true` and include any extra inputs
@@ -117,14 +124,14 @@ it reads. An `evidence` string alone does not make that promise. Run Impact
 with `force: true` to refresh a pass. Use an ordinary workspace run when CI
 needs to execute without publishing or revoking Impact evidence.
 
-On the command line, bare positional child arguments may precede `--`. Put
-child flags after it on the Impact CLI. For example:
+On the Impact CLI, a test filename can precede `--`. Child flags such as
+`--seed` belong after it.
 
 ```sh
 mix blitz.workspace.impact test test/core_test.exs -- --seed 0
 ```
 
-Before switching CI, run the consumer’s real workload. Check one clean rerun,
+Before switching CI, run the consumer's real workload. Check one clean rerun,
 a dirty path dependency, a changed source overlay, a forced run and a failing
 predecessor. Verify which projects actually ran and that their writable paths
 stay isolated. When comparing scheduling policies, record wall time and memory

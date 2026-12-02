@@ -1,23 +1,22 @@
 # Benchmarking
 
-The [README](../README.md#performance-compared-with-v050) reports times for
-operations inside a running VM. This guide describes what each operation did,
-how the driver checked the work and how much time the whole process consumed.
+The whole-process measurements below include VM startup. For the time spent
+inside each operation, see the [comparison with v0.5.0](../README.md).
 
 ## The v0.6.0 comparison
 
-The baseline was v0.5.0 (`42394bd21764d507253a57b7815bc6df2a547053`).
-The measured candidate was `b1406baee572fd6f20990b8f95b1c303362df5f8`,
-with the same product code as the release candidate. Both ran on Linux
+The baseline was v0.5.0 (`42394bd21764d507253a57b7815bc6df2a547053`). The
+measured candidate was `b1406baee572fd6f20990b8f95b1c303362df5f8`, with the
+same product code as the release candidate. Both ran on Linux
 6.18.58.1-microsoft-standard-WSL2, x86_64, with 24 available CPUs, Elixir
-1.20.5 and OTP 29.1.2. BEAM options were `+S 4:4 +SDcpu 2 +SDio 2`. Both
-used ordinary Port execution without GNU group supervision.
+1.20.5 and OTP 29.1.2. BEAM options were `+S 4:4 +SDcpu 2 +SDio 2`. Neither
+revision used GNU group supervision.
 
-Both revisions were compiled before sampling. For each of seven scenarios,
-the driver excluded one warmup per revision and measured seven pairs,
-alternating which revision ran first. It accepted all 98 measured runs.
-There were 14 excluded warmups and 15 operation comparisons because each
-Impact run measured five phases. Memory sampling was disabled.
+The driver ran against precompiled copies of both revisions. For each of seven
+scenarios, the driver excluded one warmup per revision and measured seven
+pairs, alternating which revision ran first. It accepted all 98 measured runs.
+There were 14 excluded warmups and 15 operation comparisons because each Impact
+run measured five phases. Memory sampling was disabled.
 
 - **Raw commands.** A batch launches `/usr/bin/printf` 100 times. The driver
   checks every exit code and output tail. The default run uses the runner's
@@ -33,8 +32,8 @@ Impact run measured five phases. Memory sampling was disabled.
   output.
 - **Impact.** Each sample starts with a fresh workspace. The driver checks
   which projects actually compile in each phase as well as their reported
-  counts. The literal and dynamic fixtures differ in one project, which
-  computes its version with `Enum.join/2` in the dynamic fixture.
+  counts. In the dynamic fixture one project computes its version with `Enum.join/2`.
+  The literal fixture gives the same version as a string.
 
 | Impact phase | Fixture state | Compiled / skipped |
 | --- | --- | ---: |
@@ -52,9 +51,9 @@ no compiler runs.
 
 ### Whole-process measurements
 
-These medians include VM startup and the complete workload driver.
-Each Impact process includes all five phases and the restoration between
-phases. CPU time sums user and system time for reaped children.
+Wall time covers the VM and the entire driver. For Impact that includes all
+five phases and the time spent saving and restoring builds. The CPU columns
+give the median sum of user and system time for reaped children.
 
 | Scenario | v0.5.0 wall | v0.6.0 wall | v0.5.0 CPU | v0.6.0 CPU |
 | --- | ---: | ---: | ---: | ---: |
@@ -75,11 +74,11 @@ harness. The package omits the benchmark tools. In the checkout,
 the outer process and `bench/compare.py` constructs fixtures and checks
 the results.
 
-For the recorded environment you need the indicated native asdf toolchains,
-Git, Python 3 and a Linux path on which Blitz does not detect GNU group
-supervision. The example uses the workstation’s separately named
-`gnutimeout` as an external compilation watchdog. Its absolute path may be
-set in `watch` on another host. Run the block in Bash.
+Run the following in Bash with Git, Python 3 and the listed asdf versions
+installed. Use a Linux `PATH` on which Blitz cannot detect GNU group supervision,
+as on the benchmark host. The benchmark host had a separate `gnutimeout`
+executable for bounding compilation. On another host, set `watch` to the
+absolute path of an equivalent watchdog.
 
 ```bash
 set -euo pipefail
@@ -112,7 +111,6 @@ done
 
 python3 -u "$work/compare.py" "$work" "$old" "$new"
 ```
-
 
 The script seeds the Git lockfile outside the measured runs. It writes
 `summary.json` and individual JSON/log pairs under the new work directory.
@@ -149,17 +147,16 @@ or reparented processes.
 
 When investigating Impact overhead, measure discovery and evidence checks
 against a concrete change. A normal warm skip checks a command once. A cold
-execution or immediately admitted dirty command needs a before and an after
-observation to publish a pass. An admission wait discards the ready
+execution or immediately admitted dirty command needs observations on both
+sides of execution to publish a pass. An admission wait discards the ready
 observation, and a rejected manifest can add a partial check. Count inspection
 launches and materialization reads across shared dependencies. Exercise the
 shared initial deadline with multiple dynamic projects.
 
-Measure pruning after recorded work and separately on a warm run. Under the
-prune lock, state-file reads should scale with the number of candidate states,
-even when many manifests and baseline entries reference the same passes.
-Check mixed reader/writer stages and exclusive retries for correctness before
-timing them. Match environment input scopes between revisions. If memory
-pressure matters, record idle waits and utilization under the same admission
-policy. Verbose workloads should use the same volume and destination of
-output in both arms.
+Measure pruning after recorded work and separately on a warm run. While pruning
+holds the lock, each candidate state should be read just once, even if many
+manifests and baseline entries refer to its pass. Check mixed reader/writer
+stages and exclusive retries for correctness before timing them. Match
+environment input scopes between revisions. If memory pressure matters, record
+idle waits and utilization under the same admission policy. Verbose workloads
+should use the same volume and destination of output in both arms.

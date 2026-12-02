@@ -1,20 +1,20 @@
 # Test state
 
-After an Impact command succeeds, Blitz can record the state in which it
-passed. If you change a source file from A to B, validate B, then restore A,
-both passes can remain on disk. Blitz can reuse the pass for A once the
-current inputs match and the prerequisites and declared outputs exist.
-The store contains evidence of execution. It cannot restore A's build
-products or establish their contents from the existence of a directory.
+Suppose a test passed with version A of a file, then passed again after an edit
+to version B. Impact keeps both passes by default. Restoring version A lets
+Blitz reuse its pass once all observed inputs match and the prerequisites and
+declared outputs exist. Build products must be restored separately. A declared
+output directory can still exist after a file inside it has changed or
+disappeared.
 
 ## What identifies a pass?
 
 The state includes the project ID and task, mapped executable and arguments,
 working directory, effective environment, toolchain observations, workspace
-invalidators, task semantics and inputs. The input profile covers the
-relevant source files, transitive dependencies and lock state. Dependency
-materialization and required path checks also govern reuse. Resource estimates
-are for scheduling and can change without invalidating a pass.
+invalidators, task semantics and inputs. The input profile covers the relevant
+source files, transitive dependencies and lock state. Before reusing the pass,
+Blitz also checks dependency materialization and required paths. Resource
+estimates are for scheduling and can change without invalidating a pass.
 
 Blitz fingerprints the resolved executable and, for Mix, the Elixir and Erlang
 executables. On Unix it also observes the shell used to launch the command.
@@ -26,22 +26,23 @@ See [Impact CI](impact_ci.md) for the built-in profiles and their limits.
 The default `env_inputs: :all` hashes the full effective child environment,
 including overrides, before platform launch normalization. The evidence record
 stores the hash. To exclude an inherited job ID that neither the command nor
-its project configuration uses, set `env_inputs: {:except, ["CI_JOB_ID"]}`.
-A list such as `env_inputs: ["DATABASE_URL"]` instead selects the inherited
-names to include. A task setting takes precedence over the workspace setting.
+its project configuration uses, set `env_inputs: {:except, ["CI_JOB_ID"]}`. To
+select inherited variables by name, use a list such as
+`env_inputs: ["DATABASE_URL"]`. A task setting takes precedence over the
+workspace setting.
 
-These options change evidence identity only. Every explicit child override
-or removal still participates. Blitz also retains toolchain, loader and locale
-inputs such as `PATH`, `HOME`, `MIX_*`, `ERL_*`, `LD_*` and `LC_*`. If a
-variable can change what the task does, keep it in scope.
+The child receives the same environment under either setting. Every explicit
+child override or removal still participates. Blitz also retains toolchain,
+loader and locale inputs such as `PATH`, `HOME`, `MIX_*`, `ERL_*`, `LD_*` and
+`LC_*`. If a variable can change what the task does, keep it in scope.
 
-Blitz revokes an existing exact pass before executing the command. If inputs
-are unknown or semantics prevent reuse, revocation covers matching project
-ID, logical task, executable, argv and canonical working directory, including
-passes with different environments. Other command families retain their
-history. A failure or interruption leaves the revoked pass unavailable.
-Before/after observations can catch a lasting input change but can miss a
-change that was reversed during execution.
+Blitz revokes an existing exact pass before executing the command. When inputs
+are unknown or the command cannot reuse evidence, Blitz revokes the passes for
+that project ID, logical task, executable, argv and canonical working
+directory. This can include passes with different environments. Other command
+families retain their history. A failure or interruption leaves the revoked
+pass unavailable. Before/after observations can catch a lasting input change
+but can miss a change that was reversed during execution.
 
 ## The store on disk
 
@@ -93,7 +94,7 @@ To bound compact history, pass `keep_per_task:` and/or `keep_manifests:` to
 Impact. The first retains the most recently published passes for each
 project/task pair. The second limits manifests across the store. Explicit
 limits also trigger pruning on a warm run. Zero discards the corresponding
-index. The unlimited setting is `:infinity` in the API and `infinity` on the
+index. For unlimited history, use `:infinity` in the API or `infinity` on the
 CLI. These limits count records and do not bound audit log size.
 
 ```sh

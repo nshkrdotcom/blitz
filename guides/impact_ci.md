@@ -1,10 +1,10 @@
 # Impact CI
 
-Run a configured workspace task once with Impact to establish passing
-evidence. On a later run, Blitz can skip the command if the same observed
-inputs passed before and its prerequisites and declared outputs are present.
-For example, editing a shared path dependency can select its consumers for
-compilation while leaving an independent project covered.
+A successful Impact run can record a pass for each project. On a later run,
+Blitz can skip the command when the pass matches its current inputs and the
+required paths still exist. For example, editing a shared path dependency can
+select its consumers for compilation while leaving an independent project
+covered.
 
 ```sh
 mix blitz.workspace.impact test
@@ -25,7 +25,7 @@ the stages and their decisions with `Blitz.MixWorkspace.Impact.plan/4`.
 Impact chooses the input profile from the actual command. For example, a
 workspace task named `:lint` that runs `mix credo` gets the Credo profile.
 The project definition and relevant configuration participate in each state.
-The profiles differ in the other files and dependencies they observe.
+Each task adds the inputs below.
 
 | Mix task | Inputs and materialization |
 | --- | --- |
@@ -43,20 +43,21 @@ checks, dependency source can also matter. Unresolved dynamic selectors,
 alternate tooling config flags and formatter subdirectories prevent reuse.
 Declare additional inputs for external checks, config imports or plugins.
 
-**Nested Mix fixtures.** The parent’s file scan stops at directories that
+**Nested Mix fixtures.** The parent's file scan stops at directories that
 contain their own `mix.exs`. Mix can still run tests below one of those
-directories. In 0.6.0, changing such a test can leave the parent’s old pass
-eligible for reuse. Add the files the parent reads to its task inputs, for
-example `inputs: ["test/example/test"]` for tests in that directory, or force
-the parent task to run.
+directories. In 0.6.0, Impact can skip the parent even after a nested test
+changes from passing to failing. Add the files the parent reads to its task
+inputs, for example `inputs: ["test/example/test"]` for tests in that
+directory, or force the parent task to run.
 
 Git helps explain the selection. A diff with both `--base` and `--head`
-compares those revisions. A base alone includes changes up to HEAD and in
-the working tree. The API also accepts workspace-relative `changed_files`.
-These paths can explain why an uncovered project or reverse dependent needs a
-run. Skipping still requires an exact pass. A tracked nested workspace can
-use a clean commit as a hint. A workspace hidden by an enclosing repository’s
-ignore rules cannot use that repository’s clean state.
+compares those revisions. With only `--base`, Blitz also includes edits since
+HEAD and untracked files that Git reports. The API also accepts
+workspace-relative `changed_files`. These paths can explain why an uncovered
+project or reverse dependent needs a run. Skipping still requires an exact
+pass. A tracked nested workspace can use a clean commit as a hint. A workspace
+hidden by an enclosing repository's ignore rules cannot use that repository's
+clean state.
 
 The `impact_policy` option accepts additional `workspace_invalidators`,
 `aggregate_docs_projects` for projects that collect workspace documentation,
@@ -67,7 +68,7 @@ The default workspace invalidators include the root `mix.exs`,
 
 ## Dependency discovery and preflight
 
-Blitz reads conventional literal project definitions directly, including
+Blitz reads conventional literal project definitions, including
 supported data-only helpers and attributes. For a dynamic definition, Impact
 starts a fresh Elixir process in the project directory with the command's
 requested environment and arguments. It obtains the active declarations,
@@ -95,7 +96,7 @@ dependencies. A missing checkout or wrong revision can trigger acquisition.
 Tracked changes in a pinned checkout or unsupported Git options can leave
 materialization unknown. These checks do not authenticate package contents.
 
-The automatic command defaults to `mix deps.get`. Configure a `:deps_get`
+The default acquisition command is `mix deps.get`. Configure a `:deps_get`
 task to change it. Explicit `mix deps.get` uses `--only` and `--target` when
 given and otherwise considers all environments and targets. The ordinary
 workspace preflight can use fixed lock and deps paths even when a dependency
@@ -103,19 +104,18 @@ helper is dynamic. Opt into `preflight?: :inspect` for isolated inspection
 during ordinary planning. Use `preflight?: false` to omit the automatic step.
 Impact still observes dependencies to decide whether validation can be reused.
 
-Impact plans preflight before the pipeline runs. At readiness it rechecks
-each scheduled acquisition against its mapped target. If dependencies are
-now present, it omits acquisition unless forced. Unknown state omits automatic
-acquisition even under force. A skipped preflight on either ground confers no
-passing evidence. Schedule an explicit acquisition after a task that may add a
-dependency or remove a checkout. An explicit task can run even when discovery
-is unknown.
+Impact plans preflight before the pipeline runs. At readiness it rechecks each
+scheduled acquisition against its mapped target. If dependencies are now
+present, it omits acquisition unless forced. Unknown state omits automatic
+acquisition even under force. Neither reason for skipping preflight establishes
+a pass. Schedule an explicit acquisition after a task that may add a dependency
+or remove a checkout. An explicit task can run even when discovery is unknown.
 
 ## Pipelines and evidence
 
-Pass the ordered tasks to `Blitz.MixWorkspace.Impact.run_many!/3`. A task
-specification can be a name, a name with extra arguments, or a name with
-arguments and per-task options. Put `runner:` on the invocation.
+Pass the ordered tasks to `Blitz.MixWorkspace.Impact.run_many!/3`. Supply task
+names as atoms. Use `{task, args}` to append arguments or `{task, args, opts}`
+for per-task options. Put `runner:` on the invocation.
 
 ```elixir
 Blitz.MixWorkspace.Impact.run_many!(
@@ -144,7 +144,7 @@ forms a boundary, though compatible commands within it can overlap.
 After a writer finishes, Blitz classifies the following commands again. If
 discovery reveals a writer among commands admitted together, Blitz releases
 its reservation, waits for active work to finish, observes again and retries
-it alone. This happens before launching that command or changing its evidence.
+it alone. The first attempt neither launches the writer nor revokes its pass.
 A failure stops the pipeline at the batch boundary. With
 `runner: [fail_fast?: false]`, independent commands can finish the current
 batch. Different IDs that share writable paths must still be safe to overlap.
@@ -157,20 +157,21 @@ and their pass records. Verification stops at the first mismatch, so the
 scheduler may need to observe that command again.
 
 Before executing a reusable command with known inputs, Blitz revokes the
-previous pass for that exact state. A new pass requires exit status zero,
-the same known inputs before and after execution, materialized dependencies
-and the declared paths. If a command succeeds but its inputs changed, its
-record is `"unverified"`. The next invocation must check it again. See
+previous pass for that exact state. A new pass requires exit status zero, the
+same known inputs before and after execution, materialized dependencies and the
+declared paths. If the inputs change during a successful run, the record
+carries status `"unverified"` and cannot authorize a skip. See
 [Test state](test_state.md) for historical passes and revocation when inputs
 are unknown.
 
-`run!/4` returns one summary and `run_many!/3` returns one per task specification
-in order. Dry runs report `selected`, `skipped` and `total`. Execution summaries
-also include `executed_results`, with result IDs, task-state hashes, status and
-execution metadata. Failures raise `Blitz.Error`. A plan gives each decision
-as `:run`, `:skip` or `:force_run`. Its `coverage_source` distinguishes exact
-passes, clean-baseline coverage, changed-file impact, absent baseline
-coverage, missing inputs or outputs, preflight, force and unverified work.
+`run!/4` returns one summary and `run_many!/3` returns one per task
+specification in order. Dry runs report `selected`, `skipped` and `total`.
+Execution summaries also include `executed_results`, with result IDs,
+task-state hashes, status and execution metadata. Failures raise `Blitz.Error`.
+A plan gives each decision as `:run`, `:skip` or `:force_run`. For a skip,
+`coverage_source` identifies the exact pass, clean baseline or preflight check.
+For selected work it can identify a changed file, absent coverage, missing
+inputs or outputs, preflight, force or unverifiable inputs or semantics.
 
 ## Describe additional inputs and outputs
 
@@ -194,14 +195,14 @@ presence before reuse and after success. Blitz neither verifies the contents
 of those outputs nor restores them. Name individual files when a downstream
 step needs more than the directory.
 
-A string `evidence` value can identify a version of custom task semantics.
-To reuse an alias or opaque wrapper as validation, explicitly assert
-`read_only?: true` and cover everything it reads. For non-Mix wrappers Blitz
-then uses the configured task family. Set `read_only?: false` to run a task
-as an exclusive writer. A mutating `mix format`, including conflicting check
-flags, is always a writer. For checks that depend on an untracked service or
-continue working after the command exits, a previous pass cannot establish
-the current result.
+A string `evidence` value can identify a version of custom task semantics. For
+an alias or a wrapper to qualify as validation, its task must declare
+`read_only?: true` and identify everything the command reads. For non-Mix
+wrappers Blitz then uses the configured task family. Set `read_only?: false` to
+run a task as an exclusive writer. A mutating `mix format`, including
+conflicting check flags, is always a writer. For checks that depend on an
+untracked service or continue working after the command exits, a previous pass
+cannot establish the current result.
 
 By default Blitz hashes the effective child environment. If you can account
 for which inherited variables your tasks and their configuration read, set
