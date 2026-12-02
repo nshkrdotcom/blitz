@@ -6,8 +6,9 @@ inside each operation, see the [comparison with v0.5.0](../README.md).
 ## The v0.6.0 comparison
 
 The baseline was v0.5.0 (`42394bd21764d507253a57b7815bc6df2a547053`). The
-measured candidate was `b1406baee572fd6f20990b8f95b1c303362df5f8`, with the
-same product code as the release candidate. Both ran on Linux
+measured candidate was `b1406baee572fd6f20990b8f95b1c303362df5f8`, before
+the nested-input fingerprint fix. The corrected candidate has not yet been
+measured. Both measured revisions ran on Linux
 6.18.58.1-microsoft-standard-WSL2, x86_64, with 24 available CPUs, Elixir
 1.20.5 and OTP 29.1.2. BEAM options were `+S 4:4 +SDcpu 2 +SDio 2`. Neither
 revision used GNU group supervision.

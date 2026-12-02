@@ -43,12 +43,15 @@ checks, dependency source can also matter. Unresolved dynamic selectors,
 alternate tooling config flags and formatter subdirectories prevent reuse.
 Declare additional inputs for external checks, config imports or plugins.
 
-**Nested Mix fixtures.** The parent's file scan stops at directories that
-contain their own `mix.exs`. Mix can still run tests below one of those
-directories. In 0.6.0, Impact can skip the parent even after a nested test
-changes from passing to failing. Add the files the parent reads to its task
-inputs, for example `inputs: ["test/example/test"]` for tests in that
-directory, or force the parent task to run.
+**Nested Mix fixtures.** A nested `mix.exs` does not exclude files under the
+parent's conventional input trees (`lib/`, `src/`, `include/`, `priv/`,
+`config/` and `test/`). Separate nested projects outside those trees remain
+excluded from the parent's scan unless their inputs are otherwise observed.
+The parent's generated roots (`_build/`, `deps/` and `doc/`), repository
+metadata and state storage remain excluded from the automatic file scan.
+Directories with those output names inside input trees are not necessarily
+outputs of the parent task. Changes there can invalidate a pass. Declare
+additional inputs for files outside the observed scope.
 
 Git helps explain the selection. A diff with both `--base` and `--head`
 compares those revisions. With only `--base`, Blitz also includes edits since

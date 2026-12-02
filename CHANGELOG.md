@@ -84,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-In seven matched pairs per scenario, the batch of 100 short commands took
+In seven matched pairs per scenario on candidate `b1406ba`, before the
+nested-input fingerprint fix, the batch of 100 short commands took
 30.8% less time with default admission and 34.4% less with an explicit budget.
 Ordinary compilation and pinned acquisition remained broadly comparable.
 Fresh Impact verification added latency. Median warm time rose from 9.3 to
@@ -93,12 +94,13 @@ needed dynamic inspection. The revisions ran the same observed compiles under
 different verification guarantees. See [Benchmarking](guides/benchmarking.md)
 for the fixtures, timings and reproduction procedure.
 
-### Known limitation
+### Fixed
 
-A parent project's input scan excludes nested Mix projects. If its own
-`mix test` also runs tests inside one of those projects, a change there can
-incorrectly reuse the parent's pass. Declare the consumed files or directories
-in the parent task's `inputs`, or force the run. See [Impact CI](guides/impact_ci.md).
+- Conventional parent inputs remain in scope below a nested `mix.exs`, so a
+  changed nested test invalidates the parent's passing evidence. Git and
+  filesystem scans exclude the parent project's generated roots and state
+  storage consistently. Independent nested projects outside conventional
+  input trees remain isolated. See [Impact CI](guides/impact_ci.md).
 
 ## [0.5.0] - 2026-11-27
 

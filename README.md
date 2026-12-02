@@ -16,12 +16,14 @@ or can reuse verified passing results.
 
 ## Performance compared with v0.5.0
 
+These measurements describe candidate `b1406ba`, before the nested-input fingerprint fix. The corrected candidate has not yet been benchmarked.
+
 In a local benchmark, running 100 short commands took 30.8% less time with
 default settings and 34.4% less with an explicit budget. Workspace compilation
 and pinned Git acquisition took broadly similar times across releases. Impact
 spent longer verifying previous passes, especially for dynamic Mix projects.
 
-| Workload | v0.5.0 | v0.6.0 | Paired change |
+| Workload | v0.5.0 | v0.6.0 (pre-fix) | Paired change |
 | --- | ---: | ---: | ---: |
 | 100 commands, default | 105.1 ms | 72.9 ms | -30.8% |
 | 100 commands, explicit budget | 190.8 ms | 123.2 ms | -34.4% |
@@ -195,7 +197,7 @@ mix blitz.workspace.impact test
 Impact discovers local dependencies, follows task-specific inputs and checks
 for a pass that matches the command and its inputs. Unknown inputs prevent
 reuse. See [Impact CI](guides/impact_ci.md) for input coverage, including a
-known limitation with tests inside nested Mix fixtures, and
+tests inside nested Mix fixtures, and
 [Downstream integration](guides/downstream_integration.md) for CI pipelines.
 
 ## Upgrading
