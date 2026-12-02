@@ -82,16 +82,14 @@ See the [recorded samples](bench/results/med-workspaces-0.6.0.json).
 
 ## Install
 
-To try the candidate, add the sibling checkout to `deps/0` in `mix.exs`
-and run `mix deps.get`.
+Add `:blitz` to `deps/0` in `mix.exs` and run `mix deps.get`.
 
 ```elixir
-{:blitz, path: "../blitz", runtime: false}
+{:blitz, "~> 0.6.0", runtime: false}
 ```
 
-After publication, use `{:blitz, "~> 0.6.0", runtime: false}` for the Hex
-dependency. Blitz is pure Elixir/OTP, with no third-party runtime dependencies
-or native build step. It requires Elixir 1.18 or newer in the 1.x series and a
+Blitz is pure Elixir/OTP, with no third-party runtime dependencies or native
+build step. It requires Elixir 1.18 or newer in the 1.x series and a
 compatible OTP release. Ordinary execution uses OTP ports. Finite command
 deadlines on Unix require GNU `timeout` and an external `kill` executable.
 
