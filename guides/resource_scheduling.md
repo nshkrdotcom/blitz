@@ -1,140 +1,127 @@
 # Resource scheduling
 
-Blitz uses one resource admission loop rather than task-family worker counts.
-Every command belongs to a stage, and all stages share one budget. A command's
-same-id predecessor must succeed before it becomes eligible. Independent work
-can overlap regardless of stage number. Ready commands are ordered by descending
-priority and then stable input order; the scheduler skips temporarily unfit work
-rather than blocking smaller independent jobs behind it.
+A command is ready when its preceding command with the same ID has succeeded
+or when it has no predecessor. Blitz considers ready commands in descending
+priority, using input order to break ties. If one command cannot fit, a smaller
+independent command can still start. All stages in the run draw on the same
+CPU and memory budget.
 
-## Detection and estimates
+## Estimate the work
 
-CPU capacity is the minimum of known online schedulers, available logical
-processors, the Linux affinity mask, visible cgroup CPU quotas, and an optional
-explicit CPU ceiling. Fractional cgroup quotas and command demands use thousandths of a CPU for
-admission; a demand above the total CPU capacity is clamped to that capacity. Linux cgroup discovery resolves the process's memberships and
-mount roots (including namespace-relative root mounts while ignoring unrelated
-sibling subtree mounts) and examines visible ancestor limits; inaccessible host
-ancestors cannot be inferred. On Linux, available memory is based on
-`MemAvailable` and visible cgroup memory limits minus conservative effective
-usage (deducting reclaimable `inactive_file` / `total_inactive_file` when
-reported in `memory.stat`). On macOS, free, inactive and speculative pages from
-`vm_stat` provide an estimate. Blitz reserves 15% of detected memory headroom
-for non-job activity. A supplied memory ceiling can lower that budget. If optional telemetry is initially unavailable, admission is serial even with
-an explicit memory ceiling. The ceiling still limits individual commands. A visible unlimited controller is not itself a memory
-limit. Unreadable required telemetry blocks admission.
-
-The default per-command estimates are:
-
-| Executable | CPU reservation | Memory estimate |
+| Executable and first argument | CPU | Memory |
 | --- | ---: | ---: |
 | `mix deps.get`, `mix format` | 1 | 256 MiB |
 | `mix credo`, `mix docs` | 1 | 512 MiB |
 | `mix dialyzer` | 2 | 1,536 MiB |
 | Other `mix` commands | 2 | 768 MiB |
 | `elixir`, `erl`, `iex` | 1 | 384 MiB |
-| Other | 1 | 128 MiB |
+| Other executables | 1 | 128 MiB |
 
-These are workload defaults, not measured RSS or host-specific counts. Set
-`resources: [cpu: n, memory_mib: m, priority: p]` for known heavier tasks.
-`Command.resources` exposes the resolved map. `Command.demand!/2` resolves
-executable defaults; the three-argument form also uses argv. Command mappers
-recalculate inferred defaults while preserving explicit overrides. To pin a
-value equal to an inferred estimate when changing argv, construct the mapped
-command with that explicit resource override.
-A CPU request larger than the machine is clamped to available CPU capacity so
-single heavy commands still run on small hosts. Reservations are returned on
-completion. Memory admission checks both remaining estimated reservations and
-currently observed headroom, subtracting outstanding peak reservations.
-Admission is checked on start, completion and bounded pending-work polls.
-`memory_wait_timeout` defaults to 5,000 milliseconds for an idle scheduler with
-transient insufficient memory. Initially unknown optional telemetry permits one
-command at a time; lost required telemetry blocks new admission. A job that cannot fit
-when nothing is running reports an admission error rather than hanging or
-silently exceeding the budget.
+For example, set `resources: [cpu: 3, memory_mib: 1536, priority: 10]` on a
+heavy command. Each field is optional. Priority defaults to zero. The
+`resources` field of a `Blitz.Command` contains the resolved values.
+`Blitz.Command.demand!("mix", %{})` gives the executable default.
+`Blitz.Command.demand!("mix", ["docs"], %{})` gives the docs estimate.
+
+When an Impact mapper changes the executable or arguments, Blitz recalculates
+inferred estimates and preserves explicit overrides. If you want to keep a
+value equal to the old inferred default, construct the mapped command with
+that override explicitly.
+
+## How much can run at once?
+
+CPU capacity is the smallest available limit from online BEAM schedulers,
+available logical processors, Linux affinity, visible cgroup quotas and an
+explicit CPU ceiling. Blitz accounts in thousandths of a CPU, rounding capacity
+down and demand up. A command that requests more than the entire CPU budget
+can run alone with its reservation capped at that budget.
+
+On Linux, Blitz resolves cgroup v1 and v2 memberships against their mount
+roots, including namespace-relative root mounts. It checks visible ancestors
+and ignores unrelated sibling mounts. For memory it takes the tighter of host
+`MemAvailable` and visible cgroup headroom. It deducts reclaimable
+`inactive_file` (v1 `total_inactive_file`) from usage where reported.
+On macOS it estimates available memory from the free, inactive and speculative
+page counts in `vm_stat`. Blitz leaves 15% of detected headroom for other work.
 
 ```elixir
-Blitz.run!(stages)                             # normal automatic policy
-Blitz.run!(stages, budget: [cpu: 2])           # deliberate CPU ceiling
-Blitz.run!(stages, budget: [memory_mib: 2048]) # deliberate memory ceiling
+Blitz.run!(stages)
+Blitz.run!(stages, budget: [cpu: 2])
+Blitz.run!(stages, budget: [memory_mib: 2048])
 ```
 
-CPU and memory reservations are **advisory admission budgets**, not kernel CPU
-partitions or hard RSS limits. Admitted commands inherit the caller's existing
-OS affinity and cgroup constraints, and the OS kernel schedules their runnable
-threads across all permitted CPUs without artificial core stranding. The
-scheduler does not pin children with `taskset` and does not read or rewrite
-callers' `ERL_FLAGS`, `MAKEFLAGS`, or global environment. An explicit
-`budget: [cpu: n]` limits total admitted CPU weight, not a child VM's internal
-thread count. Independently launched Blitz runs have independent budgets, and
-independent project IDs in `Blitz.MixWorkspace` pipelines must be safe to
-overlap (they do not share a global stage barrier).
+For each admission, Blitz subtracts outstanding memory reservations from the
+lower of the current headroom and the memory ceiling. Reservations return to
+the budget on completion. The scheduler checks on startup, on completions and
+while work is waiting. If a command exceeds the static memory ceiling it
+fails admission once the scheduler is idle. If pressure may ease, the idle
+scheduler waits up to `memory_wait_timeout` (default 5,000 ms) before reporting
+a startup error.
+
+When optional readings are unavailable from the outset, Blitz admits one
+command at a time. An explicit ceiling still applies. An unlimited cgroup
+supplies no finite limit. If a required reading fails, or a previously observed
+reading disappears, Blitz blocks new admission.
+
+These estimates govern a single invocation. They impose no per-process RSS
+limit or core pinning. Children inherit the caller's affinity and cgroup
+constraints. An admitted Mix VM can use several threads even with a CPU
+reservation of one. Other Blitz runs have separate budgets. The scheduler
+leaves `ERL_FLAGS`, `MAKEFLAGS` and the global environment alone. The caller
+chooses shard boundaries, isolates shared resources and decides which results
+are reusable.
+
+## Executable lookup and output
+
+The command specifies an executable, a list of arguments, an optional working
+directory and environment overrides. Blitz resolves paths containing a directory
+against the child's working directory. For a bare name it searches the child's
+effective `PATH`. Relative and empty entries refer to that working directory.
+An empty `PATH` searches only there. Removing `PATH` disables bare-name lookup.
+
+On Unix, Blitz opens an OTP port through a fixed `/bin/sh` exec redirection
+so both commands and Mix inspectors receive EOF from `/dev/null`. Each argument
+is passed separately. The port and shell may normalize the requested
+environment, including `PWD`, `IFS`, `PATH` and names outside shell identifier
+syntax. Use `{"NAME", nil}` to request removal. Impact hashes the effective
+environment before launch normalization. Executable text without a shebang can
+fall back to shell interpretation, including through GNU timeout. Use a native
+executable or a script with a valid shebang. The Unix stdin guarantee has not
+been verified on Windows.
+
+Announcements include capacity, starts, finishes and progress at ten-second
+intervals. Use `announce?: false` to suppress them. Child stdout and stderr
+share one stream. Use `prefix_output?: false` to omit labels, or
+`emit_output?: false` to suppress streaming. The result retains the last 50
+lines. Both display and tail truncate individual lines after 16 KiB. In-flight
+port messages and I/O buffers can still exceed those bounds.
+
+A command's `output_path` receives the original combined bytes even in a quiet
+run. Relative log paths resolve from the caller's working directory. Give each
+overlapping command its own path because opening the log truncates the file.
 
 ## Failure and deadlines
 
-`Blitz.run/2` returns grouped results even when some commands fail. A failed
-command blocks its later same-id stages. `fail_fast?: true` also prevents any
-new independent commands from launching; already active commands finish. Result
-ordering is input ordering, not completion ordering. No result is synthesized as
-a successful result for a blocked command.
+`Blitz.run/2` preserves stage and input order in its results. A failed command
+blocks later commands with its ID. With `fail_fast?: true`, the scheduler stops
+admitting other work after it observes a failure. Already admitted commands
+finish. An unexpected worker death stops admission regardless of that option,
+since the external command may have survived.
 
-`timeout: milliseconds` applies per executing command. Finite deadlines require
-GNU `timeout` (`gtimeout` on macOS) and an external `kill` executable. The runner uses a
-process group and monitors the worker, distinguishing its own deadline from a
-real nonzero child exit, including 124. It signals the group on timeout. If the caller dies, the scheduler stops
-its workers. With group supervision a separate watcher also signals the group
-when its worker dies.
-The native watchdog is a backstop for blocked output; its terminal status
-alone cannot unambiguously identify deadline expiration. A normal leader exit
-is not proof that all background descendants stopped. Programs that create
-separate sessions or process groups can escape group cleanup. Do not use Blitz
-as a sandbox or service supervisor; ordinary build/test commands should finish
-their own subprocesses. Without the optional GNU tools, unlimited commands
-execute through an OTP port without the GNU timeout wrapper. Closing that port is not a guarantee
-of OS-process termination. On Unix both commands and Mix inspectors start
-with stdin redirected to `/dev/null` by a fixed `/bin/sh` exec redirection;
-argv is passed as separate arguments, never interpolated into shell code.
-This is a POSIX-host contract, not a verified Windows EOF guarantee.
+The execution `timeout` defaults to `:infinity`. A positive value is a
+per-command deadline in milliseconds. On Unix, finite deadlines require GNU
+`timeout` (`gtimeout` on macOS) and an external `kill` executable. Blitz uses
+group supervision when those tools are available, even for unlimited runs.
+With no group tools, unlimited commands can run through the port.
 
-Blitz resolves a relative executable path against the command’s working
-directory. For a bare name it searches the effective `PATH`, resolving relative
-entries there as well. A command environment entry of `{"NAME", nil}` requests
-removal. Blitz passes environment overrides and removals to the port. The port and
-system shell can normalize the resulting environment, including special
-variables such as `PWD` and `IFS` and names that are not shell identifiers.
-Blitz uses an empty requested `PATH` to search the working directory and a
-removed `PATH` to disable unqualified executable lookup. This does not
-guarantee that the launched process receives an empty or absent `PATH`.
-Evidence identity includes the effective environment before launch
-normalization.
+At a deadline Blitz signals the process group, closes the port and drains
+queued output. It distinguishes an observed deadline from a child that exits
+with status 124. A blocked output sink can delay BEAM-side deadline handling.
+The native watchdog backs it up, but the watchdog's exit status alone cannot
+identify which deadline expired. Helper probes and signal attempts are bounded.
 
-Executable text without a shebang may be interpreted as shell code instead
-of producing a native executable-format error. GNU timeout can also perform
-executable-format fallback. Supply OS-supported executables or scripts with
-valid shebangs; do not rely on exact native `execve` semantics.
-
-An unexpected worker death stops new admission for
-the invocation because its external workload may have survived.
-
-Blitz prints machine capacity, labeled starts and finishes, and elapsed progress
-at ten-second intervals. Quiet options disable the corresponding output; an
-optional per-command file retains original combined stdout/stderr bytes. The result tail
-retains the last 50 lines. Both streamed and retained lines truncate after
-16 KiB. Relative log paths resolve from the caller’s working directory. This
-bounds retained diagnostics, not all in-flight port messages or IO buffers.
-Use a distinct output path for each overlapping command; shared paths are not
-coordinated. A blocked output sink can delay BEAM-side deadline handling;
-queued output is drained after termination, but this is not an I/O deadline.
-Optional GNU tool probes and signaling attempts are bounded; a failed signal
-is not proof of external process termination. Resource telemetry describes
-visible host/cgroup limits, not hidden ancestors or enforced per-job quotas.
-
-## Performance and scope
-
-Automatic sizing and admission are not a learned scheduler. No historical
-telemetry service, persistent timing database, dynamic process-tree resizing,
-or automatic test-shard generation is introduced. Priority is an explicit hint;
-Blitz cannot know that two commands repeat the same expensive work. Consumers
-must decide isolation, shard composition, cache validity and task semantics.
-Measure end-to-end time and peak memory on actual workloads before claiming a
-speedup. Avoid manually stacking independent job caps in each consumer.
+If the caller dies, the scheduler kills its workers. Under group supervision
+a watcher also attempts to kill a dead worker's external group. Closing a port
+alone does not confirm termination. A failed signal, a descendant that started
+a new group or session, or a leader that left background work behind can leave
+processes running. Commands that spawn children must handle their lifecycle.

@@ -8,17 +8,17 @@
 
 [MIT license](LICENSE)
 
-Resource-aware local command execution for Elixir tooling and Mix workspaces.
-Blitz has one scheduler for independent commands, per-project pipelines,
-and impact-aware CI. It is not a distributed job system, build cache, or release
-qualification engine.
+Blitz runs local commands from Elixir. Give it the projects you want to test
+and it starts as many commands as the host's CPU and memory budgets allow.
+For a Mix workspace, Blitz can also fetch missing dependencies and reuse
+previously verified task results in CI.
 
 ## Performance compared with v0.5.0
 
-Matched local benchmarks show **30.8% less operation time for 100 short
-commands under default admission and 34.4% less under an explicit budget**.
-Ordinary Mix compilation and pinned dependency acquisition remain broadly
-comparable. Impact's stronger evidence verification has a measurable cost.
+The 100-command batch took 30.8% less time under default admission and 34.4%
+less under an explicit budget in the paired comparison. Workspace compilation
+and pinned Git acquisition took broadly similar times across releases. Impact
+spent longer verifying previous passes, especially for dynamic Mix projects.
 
 | Workload | v0.5.0 | v0.6.0 | Paired change |
 | --- | ---: | ---: | ---: |
@@ -38,43 +38,45 @@ comparable. Impact's stronger evidence verification has a measurable cost.
 | Dynamic Impact, forced | 823.7 ms | 1,665.0 ms | +102.3% |
 | Dynamic Impact, A-B-A | 8.5 ms | 606.7 ms | +6647.3% |
 
-Median operation times from seven alternating matched pairs per scenario
-(98 accepted runs, 14 excluded warmups). For each pair, the percentage change
-is 100 × (candidate time / release time − 1). The table reports the median
-of those changes separately from the median time for each revision.
-Small differences should not be interpreted as established speedups.
+Each time column gives the median of seven runs. The percentage is computed
+within each matched pair, then summarized across pairs. That distinction
+matters for the ordinary explicit-budget run, where the displayed median rose
+slightly and the median paired change was −0.4%. Differences this small do
+not establish a speed advantage.
 
-Unlike v0.5.0's clean-manifest shortcut, v0.6.0 freshly verifies command
-identity, observed inputs, dependency materialization, declared output presence
-and the exact pass record before
-skipping. Nonliteral Mix configuration requires fresh isolated evaluation.
-The dynamic fixture has one project with a computed version expression;
-its results illustrate that inspection cost, not a universal dynamic-workspace
-performance estimate.
+The seven scenarios accounted for 98 accepted runs and 14 excluded warmups.
+Both revisions ran the expected commands. On a warm Impact run, v0.5.0 could
+accept a clean manifest. Version 0.6.0 checks the current command, observed
+inputs, dependency state, declared output paths and exact pass record. One
+project in the dynamic fixture computes its version in `mix.exs`, which also
+requires isolated inspection. Even though both versions skipped all three
+compiles, median time rose from 8.0 to 606.2 ms in that fixture.
 
-Measured on Linux x86_64 (WSL2), Elixir 1.20.5 / OTP 29.1.2, four BEAM
-schedulers, without GNU group supervision. Each compared workload performed
-the expected real work. These are operation timings, not whole-process or
-memory improvement claims. See [Benchmarking](guides/benchmarking.md) for
-exact revisions, whole-process measurements and reproduction.
+The measurements used Linux x86_64 on WSL2, Elixir 1.20.5 and OTP 29.1.2,
+with four BEAM schedulers and GNU group supervision disabled. The table times
+operations inside the VM. For whole-process wall and CPU times, individual
+samples and reproduction instructions, see [Benchmarking](guides/benchmarking.md).
 
 ## Install
 
+Use a sibling checkout to try the release candidate. After publication, use
+the Hex requirement in its place. Add the dependency to `deps/0` in `mix.exs`:
+
 ```elixir
-{:blitz, "~> 0.6.0", runtime: false}
+{:blitz, path: "../blitz", runtime: false}
+# After publication:
+# {:blitz, "~> 0.6.0", runtime: false}
 ```
 
-Requires Elixir `~> 1.18` (1.18 or later in the 1.x series) and compatible OTP. Blitz has no third-party
-runtime dependencies or native compilation requirements. Ordinary execution
-does not require GNU timeout or kill;
-finite execution deadlines retain their conditional GNU-tool support. Until
-publication, use a local path dependency for this source.
+Blitz is pure Elixir/OTP, with no third-party runtime dependencies or native
+build step. It requires Elixir 1.18 or newer in the 1.x series and a compatible
+OTP release. Ordinary execution uses OTP ports. Finite command deadlines on
+Unix require GNU `timeout` and an external `kill` executable.
 
-Use `runtime: false` for tooling. Restrict environments only when every caller
-is confined to those environments. Tooling-only consumers with narrow Dialyzer
-PLTs may need `:blitz` in `plt_add_apps`.
+## Run a batch or a pipeline
 
-## Run commands
+A stage holds commands that can run independently. For two projects with
+separate test environments, a single stage suffices.
 
 ```elixir
 commands =
@@ -85,53 +87,52 @@ commands =
 Blitz.run!([%{commands: commands}])
 ```
 
-Every run is a stage plan. One stage is an independent command batch; multiple
-stages pipeline by command id. An id must be unique within its stage. The next
-command of that id starts only after the earlier command succeeds. Independent
-ids can overlap, even across stages.
+To compile each project before testing it, put compilation and testing in
+successive stages and use the same ID for both commands in each project.
 
 ```elixir
 projects = ["apps/core", "apps/web"]
 
 stages =
   for task <- ["compile", "test"] do
-    %{commands: Enum.map(projects, fn project ->
-      Blitz.command(id: project, command: "mix", args: [task], cd: project)
-    end)}
+    commands =
+      for project <- projects do
+        Blitz.command(id: project, command: "mix", args: [task], cd: project)
+      end
+
+    %{commands: commands}
   end
 
 Blitz.run!(stages)
 ```
 
+Core can start its tests while web is still compiling. A failed compile blocks
+later commands with that ID. Independent work continues by default. Set
+`fail_fast?: true` to stop admitting new commands after a failure. In either
+case, commands already running can finish. IDs must be unique within a stage.
+
 `Blitz.run/2` returns `{:ok, grouped_results}` or
-`{:error, %Blitz.Error{}, grouped_results}`. Results follow input order within
-stages; commands blocked by a predecessor or left pending have no result. Startup and
-admission failures have their own results. A failed id blocks its
-later commands; unrelated ids continue by default. Set `fail_fast?: true` to
-stop admitting work after the first failure. Already running commands finish.
-`run!/2` raises the aggregated error.
+`{:error, %Blitz.Error{}, grouped_results}`. Each stage has its own result
+list in input order. Startup and admission failures appear in that list.
+Blocked or unstarted commands have no entry. `Blitz.run!/2` returns the
+grouped results on success and raises the aggregate error on failure.
 
-Commands take explicit argv, working directory, environment overrides, and an
-optional `output_path`. Logs stream with command labels, retain bounded tails,
-and report progress every ten seconds. For quiet automation use
-`announce?: false, emit_output?: false`.
+Blitz streams labeled output, keeps a bounded tail in each result and reports
+progress every ten seconds. Set `announce?: false, emit_output?: false` for a
+quiet run, or supply a command's `output_path` to keep its full combined log.
+On Unix, commands receive EOF on stdin. See the [execution guide](guides/resource_scheduling.md#failure-and-deadlines)
+for executable lookup, environment handling and process supervision.
 
-Unix commands and Mix inspectors receive EOF on stdin through a fixed shell
-exec redirection. Arguments remain separate, but exact OS environment
-and native executable-format semantics are not guaranteed. Use executables
-or scripts with valid shebangs; see
-[execution limits](guides/resource_scheduling.md#failure-and-deadlines).
+## Resource estimates
 
-## Automatic resource scheduling
+All stages share one budget. Linux capacity reflects inherited CPU affinity,
+visible cgroup quotas and available memory. macOS uses scheduler capacity and
+available pages. A reservation controls when Blitz starts a command. The OS
+still schedules the child across its permitted CPUs and controls its memory.
 
-No worker counts are required. The scheduler detects CPU availability and
-memory headroom, accounts for all stages together, and fills compatible work
-as reservations are released. `Command.resources` contains resolved CPU, memory
-and priority estimates; `Command.demand!/2` resolves executable defaults and
-`Command.demand!/3` also accepts argv for task-specific estimates. Inferred
-estimates are recalculated for mapped commands, while explicit overrides remain
-in effect. Fractional CPU demands and quotas are supported.
-For atypical workloads, declare estimates, not host-specific concurrency:
+For a task with unusually heavy integration tests, supply estimates for the
+work it does. Use a runner budget such as `budget: [cpu: 2, memory_mib: 2048]`
+to limit the whole run. CPU weights can be fractional.
 
 ```elixir
 Blitz.command(
@@ -142,19 +143,14 @@ Blitz.command(
 )
 ```
 
-Linux detects inherited CPU affinity, visible cgroup v1/v2 CPU quotas, and
-live memory headroom (accounting for reclaimable `inactive_file` cache).
-Darwin uses scheduler capacity and available-page estimates. CPU and memory
-reservations are advisory admission budgets across all platforms: children
-inherit the caller's OS constraints and the kernel schedules runnable threads
-across available CPUs without pinning. An explicit budget such as
-`budget: [cpu: 2, memory_mib: 2048]` lowers admission capacity when necessary.
-See [Resource scheduling](guides/resource_scheduling.md) for the precise
-contract and limitations, including timeouts and process groups.
+The command's `resources` field contains its resolved estimates.
+[Resource scheduling](guides/resource_scheduling.md) lists the defaults and
+explains what happens when memory is scarce.
 
-## Mix workspace
+## Run Mix workspace tasks
 
-In the root project's `mix.exs` project configuration:
+In the root project's `project/0` keyword list, add a `:blitz_workspace`
+entry. This example selects the root and each project matching `apps/*`.
 
 ```elixir
 blitz_workspace: [
@@ -170,55 +166,45 @@ blitz_workspace: [
 ]
 ```
 
-Run `mix blitz.workspace test`. Project specs can include sibling checkouts.
-Ordinary workspace planning reads literal configuration and filesystem state
-without evaluating project code. It schedules acquisition for known missing
-materialization, including fixed-path lockfile/bootstrap cases with literal
-path attributes or data-only helpers.
-For nonconventional dynamic paths, `preflight?: :inspect` explicitly enables
-bounded isolated discovery; `preflight?: false` disables preflight. Failed or
-expired discovery never authorizes acquisition by itself. Workspace execution
-isolates deps and build paths, sets `MIX_ENV`
-explicitly, and clears `HEX_API_KEY` by default (`isolation.hex_home` is opt-in). Task `env` accepts a function of the project/task
-context or an MFA for explicit additional environment values. Task names are
-atoms in configuration. The scheduler never chooses dependency sources.
+Task names are atoms. Run `mix blitz.workspace test` to execute the configured
+test task in each project. Blitz gives each child its own project’s deps and
+build paths, sets `MIX_ENV` and removes `HEX_API_KEY` by default. Before
+launch, it checks literal Mix configuration and the filesystem for missing
+dependencies. A task can opt into isolated dynamic discovery with
+`preflight?: :inspect` or disable preflight with `preflight?: false`.
 
-`mix blitz.workspace.impact test --dry-run` explains which task states already
-have passing coverage. `Blitz.MixWorkspace.Impact.run_many!/3` plans multiple
-families and checks reusable evidence at command readiness. Blitz automatically
-discovers local dependencies and applies task-specific input profiles; no
-duplicate dependency graph or mandatory semantic key is needed for conventional
-Mix tasks. Literal data-only helpers need no inspector. Dynamic discovery
-is isolated and shares a bounded planning budget; readiness observations
-have their own bound. Unknown writers are fenced. If actual discovery changes
-a command's scheduling classification, the scheduler drains active work and
-retries it exclusively before launch. Exact historical passes, clean baselines and verified pipeline
-manifests remain available. A failed or interrupted attempt cannot resurrect a
-revoked pass through a baseline or manifest. Ordinary workspace execution does
-not enter the evidence path. See the
-[Impact CI](guides/impact_ci.md), [Test state](guides/test_state.md), and
-[Downstream integration](guides/downstream_integration.md) guides.
+Runner options precede the separator. Arguments after it go directly to the
+child. This example caps the CPU budget and fixes the ExUnit seed.
 
-Use `mix blitz.workspace test --blitz-cpu 1.5 -- --seed 0` to set a runner
-ceiling without rewriting child arguments. The new evidence store starts at
-`.blitz/state`; older evidence data is not read or migrated. Compact history
-is pruned after recorded work or manifest publication, with configurable
-limits. All valid historical passes and manifests are retained by default;
-set finite `keep_per_task` and `keep_manifests` limits to bound their growth.
-Manual `mix blitz.test_state.prune` remains available. Workspace or task `env_inputs`
-can explicitly scope inherited environment identity (for example
-`{:except, ["CI_JOB_ID"]}`) without changing the child environment. The default
-hashes the complete effective environment before platform launch normalization.
+```sh
+mix blitz.workspace test --blitz-cpu 1.5 -- --seed 0
+```
 
-## Breaking changes from 0.4.x
+Ordinary workspace runs execute the selected tasks every time. Use Impact to
+record a pass and check whether it applies to the next run:
 
-- `Blitz.run/2` and `run!/2` now accept stages and return grouped results.
-- `run_stages/2` and `run_stages!/2` are removed.
-- Remove workspace `parallelism`, all `max_concurrency` settings, multipliers,
-  overrides, and Blitz-specific `-j` flags. Use workload `resources` only when
-  defaults are unsuitable. No compatibility adapters are provided.
-- Use `fail_fast?: true` when a caller requires stopping new independent work
-  after the first failure. Workspace and impact entry points use this policy.
+```sh
+mix blitz.workspace.impact test --dry-run
+mix blitz.workspace.impact test
+```
+
+Impact discovers local dependencies, follows task-specific inputs and checks
+for an exact pass when each command becomes ready. Unknown inputs prevent
+reuse. See [Impact CI](guides/impact_ci.md) for input coverage, including a
+known limitation with tests inside nested Mix fixtures, and
+[Downstream integration](guides/downstream_integration.md) for CI pipelines.
+
+## Upgrading
+
+From 0.5.0, start with fresh evidence in `.blitz/state`. The first run rebuilds
+coverage. The new store retains valid historical passes and clean manifests by
+default. See [Test state](guides/test_state.md) for storage and retention.
+
+From 0.4.x, wrap even a single batch in a stage and expect grouped results.
+Replace `run_stages/2` and `run_stages!/2` with `Blitz.run/2` and
+`Blitz.run!/2`. Remove `parallelism`, `max_concurrency`, multipliers, overrides
+and Blitz-specific `-j` flags. Specify workload estimates where defaults are
+unsuitable. Ordinary workspace and Impact entry points default to fail-fast.
 
 ## Development
 
