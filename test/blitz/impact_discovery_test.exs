@@ -627,4 +627,29 @@ defmodule Blitz.ImpactDiscoveryTest do
     File.write!(settings, "import Config\nconfig :demo, configured: 2\n")
     assert_raise Blitz.Error, fn -> Impact.run!(config, :test, [], opts) end
   end
+
+  @tag :private_dir
+  @tag :slow
+  test "parent mix test reruns a changed test inside a nested Mix project", %{tmp_dir: root} do
+    project!(root, "parent")
+    nested = "test/example"
+    project!(Path.join(root, nested), "example")
+    File.write!(Path.join(root, "test/test_helper.exs"), "ExUnit.start()")
+    create_test_file!(root, nested, ~s|IO.puts("nested test ran")|)
+
+    workspace = [root: root, projects: ["."], tasks: [test: [args: ["test"], mix_env: :test]]]
+    run = fn -> Impact.run!(workspace, :test, [], runner: @runner) end
+
+    assert %{selected: 1, executed_results: [%{status: "passed", output_tail: tail}]} = run.()
+    assert Enum.join(tail, "\n") =~ "nested test ran"
+    assert %{selected: 0, skipped: 1} = run.()
+
+    create_test_file!(root, nested, ~s|flunk("nested test changed")|)
+    error = assert_raise Blitz.Error, run
+
+    assert [%{command: "mix", args: ["test"], failure_kind: :exit, output_tail: tail}] =
+             error.failures
+
+    assert Enum.join(tail, "\n") =~ "nested test changed"
+  end
 end

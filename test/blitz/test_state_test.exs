@@ -12,7 +12,7 @@ defmodule Blitz.TestStateTest do
   alias Blitz.Command
   alias Blitz.MixWorkspace.Impact
   alias Blitz.TestSupport.CommandGate, as: Gate
-  alias Blitz.TestState.{Git, Hash, Store}
+  alias Blitz.TestState.{FileFingerprint, Git, Hash, Store}
 
   test "hashing is deterministic for map key order" do
     assert Hash.hash("sample", %{b: 2, a: 1}) == Hash.hash("sample", %{a: 1, b: 2})
@@ -946,6 +946,60 @@ defmodule Blitz.TestStateTest do
     assert {:ok, ["new.ex", "old.ex"]} = Git.changed_files(tracked, base: base, head: "HEAD")
     git!(ignored, ["init"])
     assert %{repo?: true} = Git.metadata(ignored)
+  end
+
+  @tag :private_dir
+  test "filesystem and Git scans include nested conventional inputs and omit independent projects",
+       %{tmp_dir: root} do
+    included = [
+      "lib/example/doc/parser.ex",
+      "lib/example/deps/dep/code.ex",
+      "lib/example/_build/output",
+      "config/example/settings.exs",
+      "config/example/doc/index.html",
+      "test/example/test/nested_test.exs"
+    ]
+
+    excluded = [
+      "_build/output",
+      "deps/dep/code.ex",
+      "doc/index.html",
+      "apps/other/lib/other.ex",
+      "lib/state/record",
+      "lib/example/.blitz/record"
+    ]
+
+    markers = [
+      "mix.exs",
+      "lib/example/mix.exs",
+      "config/example/mix.exs",
+      "test/example/mix.exs",
+      "apps/other/mix.exs"
+    ]
+
+    for path <- markers ++ included ++ excluded do
+      absolute = Path.join(root, path)
+      File.mkdir_p!(Path.dirname(absolute))
+      File.write!(absolute, "# fixture")
+    end
+
+    File.write!(Path.join(root, ".gitignore"), "config/example/settings.exs\n")
+    scan = fn -> FileFingerprint.project(root, ".", Path.join(root, "lib/state")) end
+    filesystem = scan.()
+    git!(root, ["init"])
+    git!(root, ["add", "."])
+    git = scan.()
+
+    for snapshot <- [filesystem, git] do
+      assert snapshot.known?
+      for path <- included, do: assert(Map.has_key?(snapshot.entries, path), path)
+      for path <- excluded, do: refute(Map.has_key?(snapshot.entries, path), path)
+    end
+
+    assert filesystem.entries == git.entries
+    assert filesystem.test_hash == git.test_hash
+    assert filesystem.source_hash == git.source_hash
+    assert filesystem.config_hash == git.config_hash
   end
 
   defp ci_task_specs_with_root_test_split do

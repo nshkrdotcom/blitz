@@ -3,7 +3,9 @@ defmodule Blitz.TestState.FileFingerprint do
 
   alias Blitz.TestState.{Git, Hash}
 
-  @generated ~w(.git .blitz _build deps doc)
+  @conventional ~w(lib src include priv config test)
+  @metadata ~w(.git .blitz)
+  @generated @metadata ++ ~w(_build deps doc)
 
   # Read each source file once per observation; the task profiles share the
   # same content digests rather than rereading each file for every category.
@@ -124,10 +126,10 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   # Git ignore rules do not define compiler/test inputs. Include ignored
-  # files inside conventional input trees, but not generated output trees
-  # or separate nested Mix projects. Preserve Git selection elsewhere.
+  # files inside conventional input trees, including nested Mix fixtures.
+  # Preserve Git selection and independent project boundaries elsewhere.
   defp conventional_files(root, store, files) do
-    Enum.reduce(["lib", "src", "include", "priv", "config", "test"], {files, true}, fn
+    Enum.reduce(@conventional, {files, true}, fn
       dir, {acc, known?} ->
         path = Path.join(root, dir)
 
@@ -168,7 +170,7 @@ defmodule Blitz.TestState.FileFingerprint do
 
   defp walk_entry(name, acc, _root, "", _store) when name in @generated, do: acc
 
-  defp walk_entry(name, acc, _root, _relative, _store) when name in [".git", ".blitz"],
+  defp walk_entry(name, acc, _root, _relative, _store) when name in @metadata,
     do: acc
 
   defp walk_entry(name, {files, known?}, root, relative, store) do
@@ -193,7 +195,7 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp walk_project_dir(root, child, path, store) do
-    if File.regular?(Path.join(path, "mix.exs")),
+    if not conventional_input?(child) and File.regular?(Path.join(path, "mix.exs")),
       do: {[], true},
       else: walk(root, child, store)
   end
@@ -306,13 +308,20 @@ defmodule Blitz.TestState.FileFingerprint do
   end
 
   defp nested_project_file?(file, nested) do
-    file != "mix.exs" and
+    not conventional_input?(file) and
       Enum.any?(ancestor_dirs(Path.dirname(file)), &MapSet.member?(nested, &1))
   end
 
   defp ancestor_dirs("."), do: []
   defp ancestor_dirs(dir), do: dir |> Path.split() |> Enum.scan(&Path.join(&2, &1))
-  defp excluded?(path), do: Enum.any?(Path.split(path), &(&1 in @generated))
+  defp conventional_input?(path), do: List.first(Path.split(path)) in @conventional
+
+  # Match the filesystem walk: generated output roots belong to this project.
+  # A similarly named directory inside an input tree may contain source files.
+  defp excluded?(path) do
+    [first | rest] = Path.split(path)
+    first in @generated or Enum.any?(rest, &(&1 in @metadata))
+  end
 
   defp source_file?(path),
     do:
