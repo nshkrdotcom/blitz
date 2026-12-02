@@ -5,109 +5,100 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-11-01
 
-### Added
+### Upgrading from 0.5.0
 
-- Preserve automatic Mix dependency discovery and acquisition, task-specific
-  input profiles, historical passing states, clean baselines, pipeline summaries,
-  audit retention, pruning, deadlines and progress reporting on the released
-  feature foundation.
-- Support fractional CPU quotas and demands, task-specific resource estimates,
-  explicit memory ceilings and bounded waits for transient memory pressure.
-- Add shared CLI parsing for runner options, including fractional CPU budgets,
-  execution deadlines and memory wait deadlines, with exact child argument
-  passthrough. Retain Impact base/head, explanation, force and retention controls.
-- Support explicit prerequisite paths, additional evidence inputs, semantic
-  identities, required outputs and optional inherited-environment input scopes
-  as extensions to automatic discovery.
-- Add native comparative benchmark tooling and focused regression coverage.
+- Impact starts a fresh evidence store in `.blitz/state`. The first run must
+  establish new passes. Blitz does not read or migrate `.blitz/test_state_v1`.
+  If you set `store_dir:`, choose an empty directory or an existing 0.6.0 store.
+  Relative store paths now resolve from the workspace root.
+- The stage API and grouped results from 0.5.0 still apply. Ordinary workspace
+  runs execute without reading or updating Impact evidence. Elixir `~> 1.18`
+  is required. Blitz uses OTP ports and has no third-party runtime dependencies
+  or native compilation step.
 
-### Changed
+### Impact and workspace tasks
 
-- Keep a single static stage scheduler; skip verified commands before resource
-  admission. Hand immediate dirty observations to the admitted worker, discard
-  observations across admission waits, and stop manifest verification at the
-  first mismatch. Safely drain active work and retry newly discovered writers
-  exclusively before launch, keeping predecessor ordering and grouped results.
-  Ordinary workspace execution does not use Impact evidence.
-- Separate subprocess execution from scheduling. Resolve the executable against
-  the child's working directory and effective PATH, preserve exact argv,
-  pass environment overrides and removals to the port, retain bounded output
-  tails and complete optional logs,
-  and preserve the progress heartbeat. Use child-local ANSI configuration
-  rather than rewriting Mix invocations.
-- Retain conditional GNU timeout/kill support for finite deadlines and group
-  cancellation on supported hosts; ordinary execution works with OTP ports
-  when those tools are absent. No third-party runtime dependency or native
-  compilation requirement is introduced.
-- Discover conventional literal Mix dependencies without evaluating project code
-  in the coordinator, including data-only helpers and common literal attributes.
-  Default ordinary planning to literal and filesystem preflight, including the
-  fixed-path bootstrap case. Evaluate dynamic configuration in a fresh child
-  for Impact or explicitly inspected ordinary preflight. Share one initial
-  discovery deadline across selected projects and tasks; separately bound
-  readiness observations, output and response size. Use active declarations,
-  actual dependency paths and transitive requirements when known. Unknown
-  discovery neither authorizes acquisition nor establishes passing evidence.
-  Recheck planned acquisition at readiness; use mapped target context.
-  Map original commands once each, align automatic acquisition with the mapped
-  validation, and allow unique mapped IDs without treating them as paths.
-- Read project source bytes once per observation and share content digests
-  across task profiles. Deduplicate package-closure traversal within each
-  observation and nested-project boundary checks within each file scan.
-  Use deterministic term hashing and OTP crypto.
-- Revoke exact passing evidence before execution and publish only after a
-  successful command with stable, known inputs and present prerequisites and
-  outputs. A baseline or manifest is a hint, not an independent skip authority.
-  Keep historical exact passes across source changes; verify current command
-  identity before using a clean-pipeline manifest. Use actual task semantics
-  for both reuse and writer fencing; reclassify following writer boundaries,
-  serialize genuinely opaque writers, and allow compatible candidates within
-  a mixed stage to overlap subject to actual classification.
-  Do not clear unrelated historical passes indiscriminately.
-- Use an exclusively owned, atomically written JSON state store with exact
-  digest records, optional audit streams and automatic post-write pruning. Keep
-  configurable recent passing states per project/task and valid manifests;
-  retain explicit pruning without scanning unchanged warm reads by default.
-  Retain all valid historical states and manifests by default, avoiding
-  grouping/sorting when no finite retention limit applies. Validate retained manifests and
-  baseline entries against the surviving pass set during pruning, without
-  reopening pass records for each reference. Remove invalid references without
-  resurrecting revoked evidence. Support
-  workspace-wide and per-task inherited-environment exclusion scopes. **Breaking:**
-  the fresh store at `.blitz/state` does not read or migrate older evidence.
+- A skip now requires a current, exact passing record. Clean baselines and
+  pipeline manifests refer to those records. Impact rechecks the actual
+  command, inputs, dependency materialization and declared output paths before
+  accepting a clean manifest. It revokes a pass before execution and publishes
+  a new one only after the command succeeds with stable, known inputs.
+- Historical passes survive a change from A to B and back to A. When inputs
+  are unknown at launch, Impact revokes passes for the matching command
+  family. Compact mode keeps all valid passes and manifests by default.
+  Set `keep_per_task` or `keep_manifests` to retain only recent entries.
+  Pruning removes invalid references after recorded work or manifest
+  publication and normally leaves unchanged warm runs alone. Writers and
+  pruning take an exclusive store lock. Audit streams remain opt-in.
+- Evidence now includes the effective child environment, executable and
+  toolchain observations. Resource estimates no longer invalidate passes.
+  Workspace or task `env_inputs` can narrow the inherited environment in the
+  hash. Explicit overrides, removals and protected toolchain variables still
+  participate. Use `inputs` for extra files, `requires` for launch prerequisites
+  and `required_outputs` for paths that must exist to publish or reuse a pass.
+- Ordinary preflight reads literal Mix configuration and checks the filesystem,
+  including the fixed-path bootstrap case. Set `preflight?: :inspect` for
+  ordinary tasks that need dynamic discovery. Impact evaluates dynamic
+  configuration in a fresh child with a bounded inspection deadline. Failed
+  discovery alone never authorizes automatic acquisition. Impact rechecks a
+  planned acquisition when it becomes ready.
+- Dependency checks follow active declarations, transitive path dependencies
+  and reachable locked packages, including pinned Git checkouts. Input
+  profiles cover ignored conventional source and test files, configured
+  compiler and test paths, docs extras and supported formatter and Credo
+  selectors. Git change paths now use workspace coordinates in nested
+  repositories and worktree subdirectories.
+- Impact classifies the mapped command before reusing a result or allowing
+  overlap. Mutating format commands, overridden aliases and opaque writers
+  normally run alone. A newly discovered writer waits for active work to drain
+  and retries exclusively before launch. A custom validation can declare
+  `read_only?: true` and identify its semantics with an `evidence` string.
+- Impact maps each original command once. Automatic acquisition uses the
+  validation's mapped ID, working directory and environment overrides.
+  Acquisition-specific environment keys survive. A mapper can rename a project
+  ID without turning it into a path.
 
-- Preserve executable-only `Command.demand!/2`, resolved command resource
-  estimates, persisted Impact result records and positional child arguments.
-  Reprofile inferred demand after mapping; retain explicit overrides. Restore
-  serial admission when initial optional memory telemetry is unavailable,
-  without bypassing unreadable finite limits or lost required telemetry.
-- Validate benchmark fixture options, reject nonempty options in default
-  workspace mode and align explicit planning's execution fail-fast default.
-  Bound the external measurement watchdog and keep its stdin noninteractive.
-- Redirect Unix command and inspector stdin through a fixed exec redirection.
-  Document environment normalization and executable-text fallback.
-  Bound optional supervision probes and preserve queued output on timeout.
-- Normalize nested Git scope and changed-file coordinates, observe ignored
-  conventional inputs and configured source/test/config paths, and check
-  reachable pinned Git package closure before treating it as materialized.
-  Scope unknown-state revocation to a conservative command family.
-- Isolate private test fixtures outside the checkout, split independent
-  discovery/lifecycle cases, reduce pure output child-VM launches, and use
-  bounded fixture watchdogs and real peer-closure assertions where supported.
-  Document planning differences instead of silently dropping options.
-- Run every ExUnit case asynchronously. Isolate tests needing VM-global
-  settings in child BEAMs, reuse explicit benchmark fixture execution, and
-  synchronize lifecycle tests using observable readiness and monitors rather
-  than sleeps, PID polling or elapsed-time thresholds.
+### Command execution and resources
 
-### Removed
+- CPU quotas, budget ceilings and command estimates can be fractional. Mix
+  task estimates now depend on argv. Mapped commands keep explicit overrides
+  and get new defaults for inferred demand. Read the resolved estimates
+  from the command struct's `resources` field.
+- Memory admission accounts for outstanding reservations and visible finite
+  limits. The idle scheduler waits up to `memory_wait_timeout` (default
+  5,000 ms) for transient pressure to ease. Missing optional telemetry at
+  startup permits serial work. Losing a required reading blocks new work.
+- `Blitz.MixWorkspace.run!/4` accepts runner options directly. Both workspace
+  CLIs accept `--blitz-*` runner switches, including CPU and memory ceilings
+  and separate execution and memory-wait deadlines. Bare child arguments
+  are preserved. Put child flags after `--` on the Impact CLI.
+- Executable lookup respects the child's working directory and requested
+  `PATH`. Streamed Mix commands preserve argv and use child-local ANSI
+  settings. Unix commands and inspectors receive EOF on stdin via a fixed
+  shell redirection. Shell environment normalization and executable-text
+  fallback can apply. Timeout handling preserves queued output and bounds
+  helper probes and signaling. Finite deadlines still require GNU `timeout`
+  and an external `kill` on Unix.
 
-- Remove old-format evidence readers, custom JSON encoding and append-index
-  scans. Do not restore retained Mix inspectors, dynamic preparation jobs,
-  observation-cache frameworks, CPU elasticity or compatibility implementations
-  from development experiments.
+### Performance
+
+In seven matched pairs per scenario, the batch of 100 short commands took
+30.8% less time with default admission and 34.4% less with an explicit budget.
+Ordinary compilation and pinned acquisition remained broadly comparable.
+Fresh Impact verification added latency. Median warm time rose from 9.3 to
+51.5 ms in the literal fixture and from 8.0 to 606.2 ms in the fixture that
+needed dynamic inspection. The revisions ran the same observed compiles under
+different verification guarantees. See [Benchmarking](guides/benchmarking.md)
+for the fixtures, timings and reproduction procedure.
+
+### Known limitation
+
+A parent project's input scan excludes nested Mix projects. If its own
+`mix test` also runs tests inside one of those projects, a change there can
+incorrectly reuse the parent's pass. Declare the consumed files or directories
+in the parent task's `inputs`, or force the run. See [Impact CI](guides/impact_ci.md).
 
 ## [0.5.0] - 2026-11-27
 
